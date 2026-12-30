@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Preview queued FIFO tasks and next action per project before starting runner.py.
+
+By default this makes ZERO LLM calls. Pass --discover to invoke tr-orchestrator
+read-only for enabled clean repos whose FIFO queue is currently empty.
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+from typing import Any
+
+BASE_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR))
+
+import runner  # noqa: E402
+
+
+def fmt_task(task: dict[str, Any], idx: int) -> str:
+    tid = task["task_id"]
+    status = task.get("status", "pending")
+    title = task.get("title", tid)
+    marker = "→ NEXT" if idx == 0 and status == "pending" else f"  #{idx + 1} "
+    return f"    {marker} [{status}] {tid}: {title}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Show task queues and next task per project.")
+    parser.add_argument("--config", default=str(runner.CONFIG_PATH))
+    parser.add_argument("--project", help="Inspect only one project")
+    parser.add_argument("--all", action="store_true", help="Include disabled projects")
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="For enabled clean repos with an empty queue, ask tr-orchestrator (read-only) what it would pick",
+    )
+    args = parser.parse_args()
+
+    cfg = runner.load_json(pathlib.Path(args.config), {})
+    state = runner.load_json(
+        runner.STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False}
+    )
+
+    projects = cfg.get("projects", [])
+    if args.project:
+        projects = [p for p in projects if p["name"] == args.project]
+        if not projects:
+            print(f"Project '{args.project}' not found in {args.config}", file=sys.stderr)
+            return 2
+    elif not args.all:
+        projects = [p for p in projects if p.get("enabled", False)]
+
+    if args.discover:
+        proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
+        if not runner.check_proxy_health(proxy_url):
+            print(f"ERROR: --discover needs the proxy running at {proxy_url}/health", file=sys.stderr)
+            return 1
+
+    print(f"Idle notified: {state.get('idle_notified', False)}")
+    print(f"Primary model: {cfg.get('primary_model')}")
+    print()
+
+    for proj in projects:
+        name = proj["name"]
+        repo = pathlib.Path(proj["path"])
+        expected_branch = proj.get("branch", "staging")
+        enabled = proj.get("enabled", False)
+        pstate = state.get("projects", {}).get(name, {})
+        completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
+        blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
+
+        qpath = runner.resolve_queue_path(proj, cfg)
+        queue = runner.load_queue(qpath)
+        pending_entries = [
+            runner.normalize_task(t, proj)
+            for t in queue
+            if (t.get("status", "pending") if isinstance(t, dict) else "pending") == "pending"
+        ]
+        pending = [
+            nt for nt in pending_entries
+            if nt["task_id"] not in completed_ids and nt["task_id"] not in blocked_ids
+        ]
+        other_items = [
+            runner.normalize_task(t, proj)
+            for t in queue
+            if (t.get("status", "pending") if isinstance(t, dict) else "pending") != "pending"
+        ]
+
+        print(f"=== {name} ({'enabled' if enabled else 'disabled'}) ===")
+        print(f"  path:      {repo}")
+        print(f"  queue:     {qpath} ({len(pending)} pending / {len(queue)} total)")
+        print(
+            f"  state:     {pstate.get('last_status', 'idle')} | "
+            f"completed={len(completed_ids)} | blocked={len(blocked_ids)}"
+        )
+
+        if not repo.exists():
+            print("  next:      SKIP (path missing)")
+            print()
+            continue
+
+        branch = runner.git_branch(repo)
+        dirty = runner.git_is_dirty(repo)
+        head = runner.git_head(repo)
+        print(
+            f"  git:       branch={branch or '?'} (expect {expected_branch}) | "
+            f"dirty={dirty} | HEAD={head[:8] if head else '?'}"
+        )
+
+        if pending:
+            print("  pending queue (FIFO order):")
+            for i, nt in enumerate(pending):
+                print(fmt_task(nt, i))
+            next_tid = pending[0]["task_id"]
+            if not enabled:
+                print(f"  next:      DISABLED (would pop '{next_tid}' when enabled)")
+            elif branch != expected_branch:
+                print(f"  next:      SKIP (wrong branch '{branch}')")
+            elif dirty:
+                print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+            else:
+                print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
+        else:
+            idle_skip, idle_reason = runner.should_skip_idle_orchestrator(repo, pstate, cfg)
+            if not enabled:
+                print("  next:      DISABLED")
+            elif branch != expected_branch:
+                print(f"  next:      SKIP (wrong branch '{branch}')")
+            elif dirty:
+                print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+            elif idle_skip:
+                print(f"  next:      IDLE (skipping tr-orchestrator: {idle_reason})")
+            elif args.discover:
+                print("  next:      Querying tr-orchestrator (read-only)...")
+                ok, plan = runner.ask_orchestrator(repo, proj, cfg, state, pstate)
+                if not ok:
+                    print("             (tr-orchestrator invocation failed)")
+                elif not plan:
+                    print("             (no valid JSON returned)")
+                elif plan.get("action") == "NONE":
+                    print(f"             NONE ({plan.get('reason', '')})")
+                else:
+                    print(f"             → SUGGESTED: {plan.get('task_id')}: {plan.get('title')}")
+                    if plan.get("rationale"):
+                        print(f"               rationale: {plan.get('rationale')}")
+            else:
+                print("  next:      Queue empty → fallback to tr-orchestrator on roadmap (pass --discover to preview)")
+
+        if other_items:
+            print("  non-pending queue entries:")
+            for nt in other_items[-5:]:
+                print(f"      [{nt.get('status', '?')}] {nt['task_id']}: {nt['title']}")
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

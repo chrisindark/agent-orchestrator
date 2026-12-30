@@ -1,0 +1,37 @@
+{
+  "primary_model": "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+  "fallback_models": ["opencode/deepseek-v4.1-flash-free"],
+  "max_opencode_free_calls_per_day": 30,
+  "max_review_rounds": 3,
+  "pause_between_tasks_sec": 15,
+  "pause_when_idle_sec": 300,
+  "idle_recheck_sec": 0,
+  "opencode_timeout_sec": 1800,
+  "proxy_url": "http://127.0.0.1:47821",
+  "projects": [
+    {
+      "name": "project-1",
+      "path": "/Users/<username>/projects/project-1",
+      "branch": "staging",
+      "enabled": true,
+      "test_cmd": "npm run lint && npm run typecheck && npm run test",
+      "notes": "Clean staging branch. Has ROADMAP.md, AGENTS.md, package.json, pyproject.toml."
+    },
+    {
+      "name": "project-2",
+      "path": "/Users/<username>/projects/project-2",
+      "branch": "staging",
+      "enabled": true,
+      "test_cmd": "pnpm run lint && pnpm run test",
+      "notes": "Clean staging branch. Has roadmap.md, AGENTS.md, package.json."
+    },
+    {
+      "name": "project-3",
+      "path": "/Users/<username>/projects/project-3",
+      "branch": "staging",
+      "enabled": false,
+      "test_cmd": "",
+      "notes": "Disabled: had 54 dirty files on staging at setup time. Commit or stash WIP before setting enabled=true."
+    }
+  ]
+}
