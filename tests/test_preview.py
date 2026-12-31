@@ -38,6 +38,24 @@ class TestPreviewHelpers(unittest.TestCase):
             preview.fmt_task(done_task, 0),
             "      #1  [done] third: third",
         )
+        gated_task = {
+            "task_id": "gated",
+            "title": "Gated task",
+            "status": "pending",
+            "depends_on": ["first", "second"],
+        }
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1),
+            "      #2  [pending] gated: Gated task (waiting on: first, second)",
+        )
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1, {"first"}),
+            "      #2  [pending] gated: Gated task (waiting on: second)",
+        )
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1, {"first", "second"}),
+            "      #2  [pending] gated: Gated task",
+        )
 
 
 class TestPreviewCLI(unittest.TestCase):
@@ -168,6 +186,78 @@ class TestPreviewCLI(unittest.TestCase):
         self.assertIn("non-pending queue entries:", out)
         self.assertIn("[in_progress] running: Running task", out)
         self.assertNotIn("=== disabled", out)
+
+    def test_pending_queue_shows_waiting_on_for_unmet_dependencies(self) -> None:
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {"task_id": "done-task", "title": "Already done"},
+                    {
+                        "task_id": "ready-task",
+                        "title": "Ready task",
+                        "status": "pending",
+                        "depends_on": ["done-task"],
+                    },
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["done-task", "later-task"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("ready-task: Ready task", out)
+        self.assertNotIn("ready-task: Ready task (waiting on:", out)
+        self.assertIn("gated-task: Gated task (waiting on: later-task)", out)
+
+    def test_gated_first_task_does_not_take_next_marker_or_pop_slot(self) -> None:
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["later-task"],
+                    },
+                    {"task_id": "ready-task", "title": "Ready task", "status": "pending"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("#1  [pending] gated-task: Gated task (waiting on: later-task)", out)
+        self.assertNotIn("→ NEXT [pending] gated-task", out)
+        self.assertIn("→ NEXT [pending] ready-task: Ready task", out)
+        self.assertIn("POP FIFO task 'ready-task'", out)
+        self.assertNotIn("POP FIFO task 'gated-task'", out)
+
+        # All pending tasks gated: no NEXT marker and explicit WAITING next line.
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["later-task"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("→ NEXT", out)
+        self.assertIn("WAITING (all pending tasks are waiting on dependencies)", out)
 
     def test_disabled_pending_queue_reports_disabled_next(self) -> None:
         (self.queues_dir / "disabled.json").write_text(
