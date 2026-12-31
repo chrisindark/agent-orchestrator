@@ -1080,6 +1080,174 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
 
+    def test_scope_guardrail_violation_blocks_round_before_reviewer(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "scope-task",
+                    "title": "Scope task",
+                    "max_files_changed": 1,
+                }
+            ]
+        )
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED"}), "model"),
+            ]
+        )
+        violation = ["Diff scope guardrail: 2 changed file(s) exceeds max_files_changed=1"]
+        with (
+            self._run_cmd_patch(test_codes=[0, 0]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(
+                runner, "check_diff_scope_guardrails", side_effect=[[violation[0]], []]
+            ),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=3), state, False, True, True
+            )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(invoke.call_count, 3)
+        agents = [c.args[1] for c in invoke.call_args_list]
+        self.assertEqual(agents, ["ao-coder", "ao-coder", "ao-reviewer"])
+        second_coder_prompt = invoke.call_args_list[1].args[2]
+        self.assertIn(violation[0], second_coder_prompt)
+
+    def test_scope_guardrail_failure_exhausts_rounds(self) -> None:
+        self._write_queue([{"task_id": "scope-block", "title": "Scope block"}])
+        state = self._state()
+        invoke = mock.Mock(side_effect=[(True, "", "model")])
+        with (
+            self._run_cmd_patch(test_codes=[0]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(
+                runner, "check_diff_scope_guardrails", return_value=["scope violation"]
+            ),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=1), state, False, True, True
+            )
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(invoke.call_count, 1)
+        self.assertIn("scope violation", state["projects"]["demo"]["blocked"][0]["issues"])
+
+
+class TestDiffScopeGuardrails(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "scope-repo"
+        _init_repo(self.repo)
+
+    def test_disabled_defaults_return_no_violations(self) -> None:
+        (self.repo / "base.txt").write_text("v1\nv2\nv3\n", encoding="utf-8")
+        (self.repo / "untracked.txt").write_text("a\nb\nc\n", encoding="utf-8")
+        self.assertEqual(runner.check_diff_scope_guardrails(self.repo, {}, {}, {}), [])
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(
+                self.repo,
+                {"max_files_changed": 0, "max_lines_changed": 0, "allowed_paths": [], "forbidden_paths": []},
+                {},
+                {},
+            ),
+            [],
+        )
+
+    def test_max_files_changed(self) -> None:
+        (self.repo / "base.txt").write_text("changed\n", encoding="utf-8")
+        (self.repo / "untracked.txt").write_text("new\n", encoding="utf-8")
+        violations = runner.check_diff_scope_guardrails(
+            self.repo, {"max_files_changed": 1}, {}, {}
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("max_files_changed=1", violations[0])
+        self.assertIn("2 changed file(s)", violations[0])
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(self.repo, {"max_files_changed": 2}, {}, {}), []
+        )
+
+    def test_max_lines_changed_counts_numstat_and_untracked(self) -> None:
+        # 2 added lines in tracked file, 3 lines in untracked file => 5 total
+        (self.repo / "base.txt").write_text("v1\nline2\nline3\n", encoding="utf-8")
+        (self.repo / "untracked.txt").write_text("u1\nu2\nu3\n", encoding="utf-8")
+        violations = runner.check_diff_scope_guardrails(
+            self.repo, {"max_lines_changed": 4}, {}, {}
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("max_lines_changed=4", violations[0])
+        self.assertIn("5 changed line(s)", violations[0])
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(self.repo, {"max_lines_changed": 5}, {}, {}), []
+        )
+
+    def test_allowed_paths_prefix_and_glob(self) -> None:
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "a.py").write_text("print('a')\n", encoding="utf-8")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "x.md").write_text("# doc\n", encoding="utf-8")
+        violations = runner.check_diff_scope_guardrails(
+            self.repo, {"allowed_paths": ["src/"]}, {}, {}
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("docs/x.md", violations[0])
+        self.assertIn("allowed_paths", violations[0])
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(
+                self.repo, {"allowed_paths": ["src/", "docs/"]}, {}, {}
+            ),
+            [],
+        )
+        glob_violations = runner.check_diff_scope_guardrails(
+            self.repo, {"allowed_paths": ["*.md"]}, {}, {}
+        )
+        self.assertEqual(len(glob_violations), 1)
+        self.assertIn("src/a.py", glob_violations[0])
+
+    def test_forbidden_paths_prefix_and_glob(self) -> None:
+        (self.repo / "secrets").mkdir()
+        (self.repo / "secrets" / "key.txt").write_text("shh\n", encoding="utf-8")
+        (self.repo / "notes.key").write_text("shh\n", encoding="utf-8")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "ok.py").write_text("ok\n", encoding="utf-8")
+        violations = runner.check_diff_scope_guardrails(
+            self.repo, {"forbidden_paths": ["secrets/", "*.key"]}, {}, {}
+        )
+        joined = "\n".join(violations)
+        self.assertIn("secrets/key.txt", joined)
+        self.assertIn("notes.key", joined)
+        self.assertNotIn("src/ok.py", joined)
+        self.assertTrue(all("forbidden_paths" in v for v in violations))
+
+    def test_task_overrides_project_overrides_global(self) -> None:
+        (self.repo / "base.txt").write_text("a\nb\nc\n", encoding="utf-8")
+        (self.repo / "extra.txt").write_text("x\n", encoding="utf-8")
+        # global limit 1, project overrides to 5 -> ok
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(
+                self.repo, {}, {"max_files_changed": 5}, {"max_files_changed": 1}
+            ),
+            [],
+        )
+        # task overrides project to 1 -> violation
+        violations = runner.check_diff_scope_guardrails(
+            self.repo,
+            {"max_files_changed": 1},
+            {"max_files_changed": 5},
+            {"max_files_changed": 1},
+        )
+        self.assertEqual(len(violations), 1)
+        # task empty disables even with project set (unset/empty disables)
+        self.assertEqual(
+            runner.check_diff_scope_guardrails(
+                self.repo, {"max_files_changed": 0}, {"max_files_changed": 1}, {}
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

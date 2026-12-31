@@ -29,6 +29,7 @@ Configuration is split across three files:
 | `REQUEST_TIMEOUT_SEC` | `proxy.py` | `300.0` | `300.0` | `httpx` request timeout in seconds (connect timeout is fixed at `30.0s`). |
 | `OPENCODE_BIN` | `runner.py` | auto (`PATH`, else `~/.opencode/bin/opencode`) | *(not set)* | Override path to the OpenCode CLI executable. |
 | `AO_NO_STDOUT_LOG` | `runner.py` / `start.sh` | *(unset)* | *(not set)* | When `1`, suppresses echoing `runner.log` lines to stdout (used by `start.sh` to avoid duplicating every line in `logs/watchdog.log`; errors/tracebacks still land there via stderr). |
+| `AO_SKIP_GITLEAKS` | `git_push_staging.sh` | *(unset)* | *(not set)* | When `1`, skips the optional `gitleaks protect --staged --no-banner --redact` scan even if `gitleaks` is installed. The filename blocklist and built-in regex secret scan still run. |
 
 ---
 
@@ -43,6 +44,10 @@ Configuration is split across three files:
 | `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
 | `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
 | `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
+| `max_files_changed` | `int` | `0` | Optional diff-scope guardrail: maximum changed/untracked files allowed after the test gate passes, checked before `ao-reviewer`. `0` disables the check. |
+| `max_lines_changed` | `int` | `0` | Optional diff-scope guardrail: maximum total changed lines (additions + deletions, including untracked file lines) allowed. `0` disables the check. |
+| `allowed_paths` | `string[]` | `[]` | Optional diff-scope allowlist: changed/untracked paths must match at least one `fnmatch` glob or directory prefix ending with `/` (e.g., `src/`, `tests/`, `*.md`). Empty disables the check. |
+| `forbidden_paths` | `string[]` | `[]` | Optional diff-scope denylist: changed/untracked paths matching any `fnmatch` glob or directory prefix ending with `/` are rejected. Empty disables the check. |
 | `pause_between_tasks_sec` | `int` | `15` | Sleep duration (seconds, clamped `>= 1`) between active project cycles in continuous mode. Skipped for `idle`/`skip` outcomes. |
 | `pause_when_idle_sec` | `int` | `300` | Maximum idle wait (seconds, clamped `>= 60`) when a full pass makes no progress. With `watch_queues: true`, queue edits wake earlier (kqueue on macOS/BSD, ~1s poll fallback on Linux) and this acts as the fallback sweep interval (e.g., `900`–`1800`). |
 | `idle_log_interval_sec` | `int` | `3600` | Minimum interval (seconds, clamped `>= 60`) between repeated idle/guard log lines. Guard reason details (e.g., changing disk %) are deduplicated by reason kind. |
@@ -71,6 +76,10 @@ Configuration is split across three files:
 | `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
 | `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
 | `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `max_files_changed` | `int` | *(inherits global)* | Optional per-project override of global `max_files_changed`. |
+| `max_lines_changed` | `int` | *(inherits global)* | Optional per-project override of global `max_lines_changed`. |
+| `allowed_paths` | `string[]` | *(inherits global)* | Optional per-project override of global `allowed_paths`. |
+| `forbidden_paths` | `string[]` | *(inherits global)* | Optional per-project override of global `forbidden_paths`. |
 | `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
 
 ---
@@ -95,6 +104,10 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
     "test_cmd": "",
     "branch": "",
     "base_branch": "",
+    "max_files_changed": 0,
+    "max_lines_changed": 0,
+    "allowed_paths": [],
+    "forbidden_paths": [],
     "status": "pending"
   }
 ]
@@ -104,6 +117,7 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
 - Optional `branch` targets a specific branch for this task (e.g., `feat/payments` or `test/self-suite`). Protected branches (`main`, `master`, `production`, `prod`) are refused as per-task overrides.
 - Optional `base_branch` specifies where to branch from when `branch` does not yet exist locally or on `origin` (defaults to the project's configured `branch`, usually `staging`). After pushing or stashing on a task branch, `runner.py` switches cleanly back to the project's default branch.
 - If `test_cmd` is empty or omitted, the project's default `test_cmd` is used.
+- Optional diff-scope guardrails (`max_files_changed`, `max_lines_changed`, `allowed_paths`, `forbidden_paths`) may be set globally, per project, or per task. Task overrides project overrides global; unset or empty values disable the check. After the deterministic `test_cmd` gate passes and before `ao-reviewer` runs, violations are appended to the coder's review issues and the round continues so `ao-coder` can trim or fix scope (still bounded by `max_review_rounds`).
 - `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`.
 - `discover.py --enqueue` also attaches `"source": "discovery"`, `"discovered_at"`, and `"rationale"` (when provided by `ao-orchestrator`).
 - Items whose `task_id` already appears in `state/state.json` `completed` or `blocked` lists are skipped even if marked `pending`.

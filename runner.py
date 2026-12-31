@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -418,6 +419,172 @@ def git_is_dirty(repo: pathlib.Path) -> bool:
     return bool(r.stdout.strip())
 
 
+_SCOPE_GUARD_KEYS = ("max_files_changed", "max_lines_changed", "allowed_paths", "forbidden_paths")
+
+
+def _scope_setting(task_cfg: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any], key: str) -> Any:
+    for source in (task_cfg, proj, cfg):
+        if isinstance(source, dict) and key in source:
+            return source.get(key)
+    return None
+
+
+def _scope_int_setting(value: Any) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _scope_path_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [value.strip()]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item).strip() for item in value]
+    else:
+        parts = [str(value).strip()]
+    return [part for part in parts if part]
+
+
+def _scope_path_matches(path: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            prefix = pattern.rstrip("/")
+            if path == prefix or path.startswith(pattern):
+                return True
+        elif fnmatch.fnmatch(path, pattern):
+            return True
+    return False
+
+
+def _diff_scope_changed_files(repo: pathlib.Path) -> tuple[list[str], list[str]]:
+    r = run_cmd(["git", "status", "--porcelain", "-z", "--untracked-files=all"], repo, 30)
+    if r.returncode != 0:
+        return [], []
+    changed: list[str] = []
+    untracked: list[str] = []
+    seen: set[str] = set()
+    tokens = (r.stdout or "").split("\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        path = entry[3:]
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            i += 1  # skip the original path token for rename/copy entries
+        if path and path not in seen:
+            seen.add(path)
+            changed.append(path)
+        if xy == "??" and path:
+            untracked.append(path)
+    return changed, untracked
+
+
+def _diff_scope_line_total(repo: pathlib.Path, untracked: list[str]) -> int:
+    adds = 0
+    dels = 0
+    r = run_cmd(["git", "diff", "--numstat", "-z", "HEAD"], repo, 30)
+    if r.returncode != 0:
+        r = run_cmd(["git", "diff", "--numstat", "-z"], repo, 30)
+    if r.returncode == 0 and r.stdout:
+        tokens = r.stdout.split("\0")
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            i += 1
+            if not tok:
+                continue
+            parts = tok.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            add_s, del_s, path = parts
+            if path == "":
+                i += 2  # rename/copy: old and new path tokens follow
+                continue
+            try:
+                adds += int(add_s)
+            except ValueError:
+                pass  # binary files report "-"
+            try:
+                dels += int(del_s)
+            except ValueError:
+                pass
+    for rel in untracked:
+        try:
+            data = (repo / rel).read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data:
+            continue
+        adds += len(data.splitlines())
+    return adds + dels
+
+
+def check_diff_scope_guardrails(
+    repo: pathlib.Path,
+    task_cfg: dict[str, Any] | None,
+    proj: dict[str, Any] | None,
+    cfg: dict[str, Any] | None,
+) -> list[str]:
+    """Return scope-guardrail violation messages for the current worktree diff.
+
+    Settings resolve task -> project -> global; unset/empty values disable a check.
+    Pure helper: only reads git/worktree state, never mutates the repo.
+    """
+    task_cfg = task_cfg if isinstance(task_cfg, dict) else {}
+    proj = proj if isinstance(proj, dict) else {}
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    max_files = _scope_int_setting(_scope_setting(task_cfg, proj, cfg, "max_files_changed"))
+    max_lines = _scope_int_setting(_scope_setting(task_cfg, proj, cfg, "max_lines_changed"))
+    allowed_paths = _scope_path_list(_scope_setting(task_cfg, proj, cfg, "allowed_paths"))
+    forbidden_paths = _scope_path_list(_scope_setting(task_cfg, proj, cfg, "forbidden_paths"))
+
+    if max_files <= 0 and max_lines <= 0 and not allowed_paths and not forbidden_paths:
+        return []
+
+    files, untracked = _diff_scope_changed_files(repo)
+    violations: list[str] = []
+
+    if max_files > 0 and len(files) > max_files:
+        preview = ", ".join(files[:10]) + ("..." if len(files) > 10 else "")
+        violations.append(
+            f"Diff scope guardrail: {len(files)} changed file(s) exceeds "
+            f"max_files_changed={max_files} ({preview})"
+        )
+
+    if max_lines > 0:
+        total_lines = _diff_scope_line_total(repo, untracked)
+        if total_lines > max_lines:
+            violations.append(
+                f"Diff scope guardrail: {total_lines} changed line(s) "
+                f"(additions+deletions) exceeds max_lines_changed={max_lines}"
+            )
+
+    if allowed_paths:
+        for path in files:
+            if not _scope_path_matches(path, allowed_paths):
+                violations.append(
+                    f"Diff scope guardrail: changed path '{path}' is outside allowed_paths"
+                )
+
+    if forbidden_paths:
+        for path in files:
+            if _scope_path_matches(path, forbidden_paths):
+                violations.append(
+                    f"Diff scope guardrail: changed path '{path}' matches forbidden_paths"
+                )
+
+    return violations
+
+
 def validate_task_branch(task_branch: str, default_branch: str) -> tuple[bool, str]:
     branch = task_branch.strip()
     if not branch or branch == default_branch:
@@ -549,7 +716,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         }
     title = str(entry.get("title") or entry.get("task_id") or "task").strip()
     tid = slugify_task_id(str(entry.get("task_id") or title))
-    return {
+    normalized = {
         "task_id": tid,
         "title": title,
         "instructions": str(entry.get("instructions") or title),
@@ -560,6 +727,10 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
         "status": str(entry.get("status") or "pending"),
     }
+    for key in _SCOPE_GUARD_KEYS:
+        if key in entry:
+            normalized[key] = entry[key]
+    return normalized
 
 
 def pop_next_queued_task(
@@ -1428,6 +1599,15 @@ def run_project_cycle(
         if not tests_passed:
             review_issues = [f"Test gate failed:\n{test_summary}"]
             log(f"[{name}] test gate FAILED on round {rnd}/{max_rounds}")
+            continue
+
+        scope_violations = check_diff_scope_guardrails(repo, plan, proj, cfg)
+        if scope_violations:
+            for violation in scope_violations:
+                if violation not in review_issues:
+                    review_issues.append(violation)
+                log(f"[{name}] {violation} (round {rnd}/{max_rounds})")
+            log(f"[{name}] diff scope guardrail FAILED on round {rnd}/{max_rounds}")
             continue
 
         # Reviewer step
