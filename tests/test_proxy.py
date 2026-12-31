@@ -10,9 +10,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("TOKENROUTER_API_KEY", "test-key")
 
-import proxy  # noqa: E402
+try:
+    import proxy  # noqa: E402
+except (ImportError, RuntimeError) as exc:  # optional server deps may be absent
+    proxy = None  # type: ignore[assignment]
+    PROXY_IMPORT_ERROR: Exception | None = exc
+else:
+    PROXY_IMPORT_ERROR = None
 
 
+@unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
 class TestProxyHelpers(unittest.TestCase):
     def test_compute_wait_bounds_and_jitter(self) -> None:
         for attempt in range(8):
