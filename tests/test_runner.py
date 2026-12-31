@@ -683,6 +683,188 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
 
 
+class TestRoleModelRouting(unittest.TestCase):
+    def _state(self, **day_overrides: object) -> dict:
+        state: dict = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+        if day_overrides:
+            state["daily_usage"][runner.today_str()] = day_overrides
+        return state
+
+    def test_pick_models_defaults_and_unset_roles_use_primary_and_fallbacks(self) -> None:
+        cfg = {"primary_model": "primary", "fallback_models": ["fb1", "fb2"]}
+        state = self._state()
+        self.assertEqual(runner.pick_models(cfg, state), ["primary", "fb1", "fb2"])
+        for role in ("coder", "reviewer", "orchestrator"):
+            self.assertEqual(
+                runner.pick_models(cfg, state, role=role), ["primary", "fb1", "fb2"]
+            )
+            self.assertEqual(
+                runner.pick_models(cfg, state, role, {}), ["primary", "fb1", "fb2"]
+            )
+
+    def test_pick_models_distinct_role_models_and_fallbacks(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "coder-m",
+            "coder_fallback_models": ["coder-fb"],
+            "reviewer_model": "reviewer-m",
+            "reviewer_fallback_models": ["reviewer-fb"],
+            "orchestrator_model": "orchestrator-m",
+        }
+        state = self._state()
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder"), ["coder-m", "coder-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer"),
+            ["reviewer-m", "reviewer-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator"),
+            ["orchestrator-m", "global-fb"],
+        )
+
+    def test_pick_models_per_project_override_precedence(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "global-coder",
+            "coder_fallback_models": ["global-coder-fb"],
+            "reviewer_model": "global-reviewer",
+            "reviewer_fallback_models": ["global-reviewer-fb"],
+        }
+        proj = {
+            "coder_model": "project-coder",
+            "coder_fallback_models": ["project-coder-fb"],
+            "reviewer_model": "",
+            "reviewer_fallback_models": [],
+        }
+        state = self._state()
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder", proj=proj),
+            ["project-coder", "project-coder-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer", proj=proj),
+            ["global-reviewer", "global-reviewer-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator", proj=proj),
+            ["primary", "global-fb"],
+        )
+
+    def test_pick_models_empty_string_overrides_fall_back_cleanly(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "",
+            "reviewer_model": "   ",
+            "coder_fallback_models": [],
+            "reviewer_fallback_models": "",
+        }
+        proj = {"coder_model": "", "reviewer_fallback_models": []}
+        state = self._state()
+        for role in ("coder", "reviewer", "orchestrator"):
+            self.assertEqual(
+                runner.pick_models(cfg, state, role=role, proj=proj),
+                ["primary", "global-fb"],
+            )
+
+    def test_pick_models_cooldown_and_daily_cap_apply_to_each_role(self) -> None:
+        future = time.time() + 300
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb", "opencode/global-free"],
+            "max_opencode_free_calls_per_day": 2,
+            "coder_model": "coder-m",
+            "coder_fallback_models": ["coder-cooled", "coder-fb", "opencode/coder-free"],
+            "reviewer_model": "reviewer-m",
+            "reviewer_fallback_models": ["reviewer-fb", "opencode/reviewer-free"],
+            "orchestrator_model": "orch-m",
+            "orchestrator_fallback_models": ["orch-cooled", "opencode/orch-free"],
+        }
+        state = self._state(opencode_free_calls=2)
+        state["model_cooldowns"] = {"coder-cooled": future, "orch-cooled": future}
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder"), ["coder-m", "coder-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer"), ["reviewer-m", "reviewer-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator"), ["orch-m"]
+        )
+
+        # Below the daily cap, opencode/* role fallbacks are allowed again.
+        state_under_cap = self._state(opencode_free_calls=1)
+        state_under_cap["model_cooldowns"] = {"coder-cooled": future}
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="coder"),
+            ["coder-m", "coder-fb", "opencode/coder-free"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="reviewer"),
+            ["reviewer-m", "reviewer-fb", "opencode/reviewer-free"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="orchestrator"),
+            ["orch-m", "orch-cooled", "opencode/orch-free"],
+        )
+
+    def test_invoke_opencode_routes_agents_to_role_models_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs, orig_state, orig_lock = (
+                runner.LOGS_DIR,
+                runner.STATE_PATH,
+                runner.STATE_LOCK_PATH,
+            )
+            runner.LOGS_DIR = t / "logs"
+            runner.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            runner.STATE_PATH = t / "state" / "state.json"
+            runner.STATE_LOCK_PATH = t / "state" / "state.lock"
+            repo = t / "demo-repo"
+            try:
+                cfg = {
+                    "primary_model": "primary",
+                    "fallback_models": ["global-fb"],
+                    "coder_model": "coder-m",
+                    "reviewer_model": "reviewer-m",
+                    "orchestrator_model": "orchestrator-m",
+                    "opencode_timeout_sec": 5,
+                }
+                proj = {"name": "demo", "coder_model": "project-coder-m"}
+                fake = subprocess.CompletedProcess([], 0, "ok\n", "")
+                cases = [
+                    ("ao-coder", "project-coder-m", "role=coder"),
+                    ("ao-reviewer", "reviewer-m", "role=reviewer"),
+                    ("ao-orchestrator", "orchestrator-m", "role=orchestrator"),
+                ]
+                for agent, expected_model, role_log in cases:
+                    state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+                    with mock.patch.object(runner, "run_cmd", return_value=fake) as run_mock, mock.patch.object(
+                        runner, "log"
+                    ) as log_mock:
+                        ok, _, used_model = runner.invoke_opencode(
+                            repo, agent, "prompt", cfg, state, f"label-{agent}", proj=proj
+                        )
+                    self.assertTrue(ok)
+                    self.assertEqual(used_model, expected_model)
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("-m") + 1], expected_model)
+                    self.assertEqual(cmd[cmd.index("--agent") + 1], agent)
+                    logged = " ".join(str(c.args[0]) for c in log_mock.call_args_list)
+                    self.assertIn(role_log, logged)
+                    self.assertIn(expected_model, logged)
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = (
+                    orig_logs,
+                    orig_state,
+                    orig_lock,
+                )
+
+
 class TestRunnerProjectCycle(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

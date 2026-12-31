@@ -68,7 +68,7 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
   - `/v1/{path}` routes to `tokenrouter` (patient retry loop, `fail_fast_429=False`).
   - `/providers/{provider}/v1/{path}` supports `tokenrouter`, `openrouter`, and `groq`.
   - `openrouter` and `groq` run with `fail_fast_429=True`: on HTTP `429`, `proxy.py` records `cooldown_until = now + Retry-After (or PROVIDER_COOLDOWN_SEC)` and returns `429` (`type: "proxy_provider_cooldown"`) immediately so callers fall back without blocking. Subsequent calls during cooldown short-circuit with `429`.
-- **Fallback chain, cooldowns & budget:** In `runner.py`, `pick_models()` tries `primary_model` first, skips `opencode/*` fallbacks once `max_opencode_free_calls_per_day` is reached, and skips any fallback currently in `state["model_cooldowns"]` (populated for `fallback_cooldown_sec` when a fallback fails with a rate-limit/429 error).
+- **Fallback chain, cooldowns & budget:** In `runner.py`, `pick_models()` resolves the active role's primary model (`<role>_model` or `primary_model`, with per-project overrides) and fallback list, tries the primary first, skips `opencode/*` fallbacks once `max_opencode_free_calls_per_day` is reached, and skips any fallback currently in `state["model_cooldowns"]` (populated for `fallback_cooldown_sec` when a fallback fails with a rate-limit/429 error).
 
 ## State, Locking & Crash Recovery
 
