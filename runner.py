@@ -796,8 +796,48 @@ def is_rate_limit_error(output: str) -> bool:
     )
 
 
-def pick_models(cfg: dict[str, Any], state: dict[str, Any]) -> list[str]:
-    primary = cfg["primary_model"]
+AGENT_ROLES = {
+    "ao-coder": "coder",
+    "ao-reviewer": "reviewer",
+    "ao-orchestrator": "orchestrator",
+}
+ROLE_NAMES = ("coder", "reviewer", "orchestrator")
+
+
+def agent_role(agent: str) -> str | None:
+    return AGENT_ROLES.get(agent)
+
+
+def _first_nonempty_str(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def pick_models(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    role: str | None = None,
+    proj: dict[str, Any] | None = None,
+) -> list[str]:
+    role = (role or "").strip().lower() or None
+    proj_cfg = proj if isinstance(proj, dict) else {}
+
+    primary = ""
+    fallbacks: list[str] = []
+    if role:
+        primary = _first_nonempty_str(
+            proj_cfg.get(f"{role}_model"),
+            cfg.get(f"{role}_model"),
+        )
+        fallbacks = _to_str_list(proj_cfg.get(f"{role}_fallback_models"))
+        if not fallbacks:
+            fallbacks = _to_str_list(cfg.get(f"{role}_fallback_models"))
+    primary = primary or cfg["primary_model"]
+    if not fallbacks:
+        fallbacks = _to_str_list(cfg.get("fallback_models"))
+
     models = [primary]
     with _STATE_MEM_LOCK:
         daily = state.setdefault("daily_usage", {})
@@ -817,7 +857,8 @@ def pick_models(cfg: dict[str, Any], state: dict[str, Any]) -> list[str]:
         if not isinstance(cooldowns, dict):
             cooldowns = {}
         now_ts = time.time()
-        for fb in cfg.get("fallback_models", []) or []:
+
+        for fb in fallbacks:
             if fb in models:
                 continue
             if is_opencode_free_model(fb) and opencode_used >= cap:
@@ -872,10 +913,14 @@ def invoke_opencode(
     cfg: dict[str, Any],
     state: dict[str, Any],
     label: str,
+    proj: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries."""
     timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
-    models = pick_models(cfg, state)
+    role = agent_role(agent)
+    models = pick_models(cfg, state, role=role, proj=proj)
+    primary_model = models[0]
+    role_label = role or "default"
 
     last_out = ""
     for model in models:
@@ -894,20 +939,23 @@ def invoke_opencode(
             label,
             prompt,
         ])
-        log(f"[{repo.name}] invoking {agent} ({model}) for {label}")
+        log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
         try:
             proc = run_cmd(cmd, repo, timeout)
             output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
             last_out = output
 
             step_log = LOGS_DIR / f"{repo.name}-{label}.log"
-            step_log.write_text(f"MODEL: {model}\nRC: {proc.returncode}\n\n{output}", encoding="utf-8")
+            step_log.write_text(
+                f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
+                encoding="utf-8",
+            )
 
             if proc.returncode == 0 and output.strip():
                 return True, output, model
 
             lower = output.lower()
-            if model != cfg["primary_model"] and is_rate_limit_error(output):
+            if model != primary_model and is_rate_limit_error(output):
                 cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                 record_model_cooldown(state, model, cooldown_sec)
                 log(f"[{repo.name}] {agent} hit 429/rate-limit on fallback {model}; cooling down {cooldown_sec}s")
@@ -946,7 +994,9 @@ def ask_orchestrator(
         f"Blocked task_ids (do NOT repeat): {json.dumps(blocked_ids)}\n\n"
         "Inspect the repo docs/roadmap/git log and output the single next small task JSON (or action=NONE)."
     )
-    ok, out, _ = invoke_opencode(repo, "ao-orchestrator", orch_prompt, cfg, state, "orchestrator")
+    ok, out, _ = invoke_opencode(
+        repo, "ao-orchestrator", orch_prompt, cfg, state, "orchestrator", proj=proj
+    )
     if not ok:
         return False, None
     return True, extract_json_object(out)
@@ -1522,7 +1572,9 @@ def run_project_cycle(
             + restored_section
             + rework_section
         )
-        ok, _, _ = invoke_opencode(repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}")
+        ok, _, _ = invoke_opencode(
+            repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}", proj=proj
+        )
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
@@ -1566,7 +1618,9 @@ def run_project_cycle(
             + f"\n\nTEST GATE RESULT:\n{test_summary}\n\n"
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
-        ok, rev_out, _ = invoke_opencode(repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}")
+        ok, rev_out, _ = invoke_opencode(
+            repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}", proj=proj
+        )
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")

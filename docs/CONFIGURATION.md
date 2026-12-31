@@ -38,8 +38,14 @@ Configuration is split across three files:
 
 | Key | Type | Default in code | Purpose |
 | :--- | :--- | :--- | :--- |
-| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). |
-| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if `primary_model` fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. |
+| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). Used for any role without a role-specific model. |
+| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if the active primary model fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. Used for any role without a role-specific fallback list. |
+| `coder_model` | `string` | *(optional)* | Optional model override for `ao-coder`. Empty/unset falls back to `primary_model`. |
+| `reviewer_model` | `string` | *(optional)* | Optional model override for `ao-reviewer`. Empty/unset falls back to `primary_model`. |
+| `orchestrator_model` | `string` | *(optional)* | Optional model override for `ao-orchestrator` (including `discover.py` via `ask_orchestrator`). Empty/unset falls back to `primary_model`. |
+| `coder_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-coder`. Empty/unset falls back to `fallback_models`. |
+| `reviewer_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-reviewer`. Empty/unset falls back to `fallback_models`. |
+| `orchestrator_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-orchestrator`. Empty/unset falls back to `fallback_models`. |
 | `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
 | `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
 | `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
@@ -72,6 +78,8 @@ Configuration is split across three files:
 | `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
 | `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
 | `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `coder_model` / `reviewer_model` / `orchestrator_model` | `string` | *(inherits global role key, then `primary_model`)* | Optional per-project role model overrides. Precedence: per-project role key → global role key → `primary_model`. |
+| `coder_fallback_models` / `reviewer_fallback_models` / `orchestrator_fallback_models` | `string[]` | *(inherits global role key, then `fallback_models`)* | Optional per-project role fallback lists. Precedence: per-project role list → global role list → `fallback_models`. The `opencode/*` daily cap and `model_cooldowns` filtering apply identically across all roles. |
 | `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
 
 ---
