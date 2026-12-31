@@ -7,11 +7,11 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 | Component | Role |
 | :--- | :--- |
 | `proxy.py` | Local FastAPI OpenAI-compatible proxy (`http://127.0.0.1:47821/v1`). Serializes upstream calls via `asyncio.Lock`, enforces minimum spacing and `-free` model guard, retries transient failures with backoff/jitter, tracks token usage (streaming SSE & JSON), and serves `GET /health`. |
-| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`, and sends a one-shot macOS notification on busy → idle. |
+| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`/signals, enforces pre-flight guards, watches all resolved queue locations for idle wake-up, rotates/prunes logs, and sends a one-shot macOS notification on busy → idle. |
 | `discover.py` | Standalone, manual task discovery script. Runs `ao-orchestrator` read-only against target repos, deduplicates proposals against queues/history, prints candidate tasks, and optionally appends them as `pending` via `--enqueue`. Never edits repos or pushes git. |
 | `preview.py` | Zero-LLM queue inspector showing pending FIFO items, git status, and next action per project. Optionally supports `--discover` for a single read-only preview on empty queues. |
 | `git_push_staging.sh` | Deterministic commit and push guard. Enforces branch check, remote existence, blocked secret/local-agent file list, staged diff secret regex scan, `git pull --rebase`, and no force-push. |
-| `start.sh` / `stop.sh` / `status.sh` | Background lifecycle scripts managing `proxy.py` (via `.venv/bin/uvicorn`) and a watchdog loop restarting `runner.py` if it exits unexpectedly without `state/stop.requested`. |
+| `start.sh` / `stop.sh` / `status.sh` | Background lifecycle scripts managing `proxy.py` (via `.venv/bin/uvicorn`) and a watchdog loop restarting `runner.py` if it exits unexpectedly without `state/stop.requested` or exit code `10` (`max_tasks_per_run` reached). |
 | `ao-orchestrator`, `ao-coder`, `ao-reviewer` | Bundled OpenCode agent templates in `agents/` (copied to `~/.config/opencode/agents/`). |
 
 ## Execution Flow
@@ -52,6 +52,13 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 2. **Queue-only mode (`"queue_only": true`, default):** When no pending tasks remain, `runner.py` records `last_status: "idle_queue_empty"`, skips calling `ao-orchestrator`, and waits until a new `pending` entry is added.
 3. **Optional roadmap fallback (`"queue_only": false`):** Only when explicitly disabled, `runner.py` calls `ao-orchestrator` on empty queues. If it returns `{"action": "NONE"}`, `runner.py` caches `idle_head` (commit SHA), `idle_docs_sig` (SHA-256 of size/mtime across `ROADMAP.md`, `roadmap.md`, `PRIORITIES.md`, `priorities.md`, `TODO.md`, `TASKS.md`), and `idle_since`, skipping further calls until `HEAD` or planning docs change, `idle_recheck_sec` elapses, a queue item is added, or `--force-orchestrator` is passed.
 
+## Pre-Flight Guards, Queue Watching & Logging
+
+- **Pre-flight guards (`check_preflight_guards`):** Checked before each pass and between projects (with shared state refreshed from disk under `state.lock` first). Guards pause when free disk drops below `min_free_disk_pct` on the orchestrator directory or any enabled project repo (unreadable paths skipped), when `pause_on_battery` is enabled and the host is on battery (macOS `pmset`; Linux sysfs `power_supply` including USB/Wireless online supplies), or when `max_calls_per_day` is reached. Guard pauses re-check every 60s and wake immediately on stop signal/sentinel. With `--once`, an active guard exits with status `1` and runs no tasks. An in-flight task may finish slightly above `max_calls_per_day`.
+- **Queue watching (`wait_for_queue_or_stop`):** Idle waits watch the global `queues_dir`, each project's `tasks_file`, `<queues_dir>/<project>.json`, `<repo>/tasks.json`, and `state/`. On macOS/BSD, `kqueue` watches parent directories plus a self-pipe for SIGTERM/SIGINT wake-up; on Linux/other platforms, `Event.wait` polls every 1s. Idle log lines and repeated guard/disk log lines are rate-limited by `idle_log_interval_sec` (guard reasons normalized by kind).
+- **Log rotation & retention:** `log()` appends under an exclusive `logs/runner.log.lock` (`fcntl.flock`) and rotates `runner.log` at 5 MB × 3 backups, so `runner.py`, `discover.py`, and `--prune-logs` can share the file safely. Per-step logs and `.patch` files older than `log_retention_days` are pruned at startup and every 24h while the main loop is active; core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved. `AO_NO_STDOUT_LOG=1` suppresses stdout echo (used by `start.sh` so lines are not duplicated into `watchdog.log`).
+- **Bounded runs:** `max_tasks_per_run`/`--max-tasks` exits cleanly with status `10` after N `done`/`blocked` outcomes; `start.sh` recognizes `10` and stops the watchdog instead of restarting.
+
 ## Local Proxy Internals (`proxy.py`)
 
 - **Serialization:** A single global `asyncio.Lock` ensures at most one upstream HTTP request is in flight at a time, spaced by at least `MIN_INTERVAL_SEC`.
@@ -66,11 +73,11 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 ## State, Locking & Crash Recovery
 
 - **Runtime files (gitignored):**
-  - `state/state.json` — per-project `completed`/`blocked` history, `active_task`, `last_status`, `idle_*` cache fields, `daily_usage`, `model_cooldowns`, and `idle_notified`. Written atomically via `.tmp` + `rename`.
+  - `state/state.json` — per-project `completed`/`blocked` history, `active_task`, `last_status`, `idle_*` cache fields, `daily_usage`, `model_cooldowns`, and `idle_notified`. Written atomically via `.tmp` + `rename`; `save_state()` merges concurrent disk `daily_usage`/`model_cooldowns` and prunes expired cooldowns.
   - `state/state.lock` — exclusive `fcntl.flock` serializing read-modify-write updates to `state/state.json` so concurrent `discover.py` and `runner.py` runs cannot overwrite each other's updates.
   - `state/runner.lock` — exclusive non-blocking `fcntl.flock` preventing two `runner.py` instances from colliding.
   - `state/stop.requested` — sentinel created by `stop.sh` for graceful exit between tasks/projects.
-  - `logs/` — `proxy.log`, `runner.log`, `watchdog.log`, per-step OpenCode logs (`<repo>-<label>.log`), and diff backups (`<repo>-blocked-<task_id>.patch`, `<repo>-interrupted-<task_id>-<timestamp>.patch`).
+  - `logs/` — `proxy.log`, `runner.log` (+ `.1`–`.3` rotated backups and `runner.log.lock`), `watchdog.log`, per-step OpenCode logs (`<repo>-<label>.log`), and diff backups (`<repo>-blocked-<task_id>.patch`, `<repo>-interrupted-<task_id>-<timestamp>.patch`).
   - `proxy.pid` / `watchdog.pid` — PID files managed by `start.sh` / `stop.sh`.
 - **Startup recovery (`recover_interrupted_state`):** After acquiring `state/runner.lock`, any `in_progress` queue item is guaranteed orphaned and is reconciled back to `done` (if in `completed`), `blocked` (if in `blocked`), or `pending` (`last_error: "interrupted_before_completion"`). If a project had an `active_task` recorded and its worktree is dirty on the expected branch (and `--allow-dirty` is false), `runner.py` saves `git diff` to `logs/` and runs `git stash push -u -m "ao-interrupted-<task_id>"` before clearing `active_task`.
 

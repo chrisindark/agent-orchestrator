@@ -24,10 +24,12 @@ import json
 import os
 import pathlib
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +50,14 @@ OPENCODE_BIN = (
 )
 PLANNING_DOCS = ("ROADMAP.md", "roadmap.md", "PRIORITIES.md", "priorities.md", "TODO.md", "TASKS.md")
 PROTECTED_BRANCHES = {"main", "master", "production", "prod"}
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_BACKUP_COUNT = 3
+_CORE_LOG_PREFIXES = ("runner.log", "proxy.log", "watchdog.log")
+_LOGGER_LOCK = threading.RLock()
+_GUARD_RECHECK_SEC = 60
+_FALLBACK_POLL_SEC = 1.0
+EXIT_MAX_TASKS = 10
+_LAST_LOGGED_SKIP: dict[str, str] = {}
 
 
 def now_iso() -> str:
@@ -58,12 +68,78 @@ def today_str() -> str:
     return dt.date.today().isoformat()
 
 
+def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
+    try:
+        value = cfg.get(key, default)
+        return default if value is None else int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _rotate_log_if_needed(log_path: pathlib.Path) -> None:
+    try:
+        size = log_path.stat().st_size
+    except FileNotFoundError:
+        return
+    if size < _LOG_MAX_BYTES:
+        return
+    for idx in range(_LOG_BACKUP_COUNT, 1, -1):
+        src = log_path.with_name(f"{log_path.name}.{idx - 1}")
+        if src.exists():
+            os.replace(src, log_path.with_name(f"{log_path.name}.{idx}"))
+    if _LOG_BACKUP_COUNT >= 1:
+        os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+    else:
+        log_path.unlink(missing_ok=True)
+
+
+def _append_log_line(line: str) -> None:
+    """Append one log line with cross-process locking and size-based rotation."""
+    with _LOGGER_LOCK:
+        if not LOGS_DIR.is_dir():
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = LOGS_DIR / "runner.log"
+        lock_path = LOGS_DIR / "runner.log.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                _rotate_log_if_needed(log_path)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def log(msg: str) -> None:
     line = f"[{now_iso()}] {msg}"
-    print(line, flush=True)
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    with (LOGS_DIR / "runner.log").open("a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    if os.environ.get("AO_NO_STDOUT_LOG") != "1":
+        print(line, flush=True)
+    _append_log_line(line)
+
+
+def prune_old_logs(logs_dir: pathlib.Path, retention_days: int = 14) -> int:
+    """Remove per-step logs and patch files older than retention_days.
+
+    Preserves core logs (runner.log*, proxy.log*, watchdog.log*).
+    """
+    if retention_days <= 0 or not logs_dir.is_dir():
+        return 0
+    cutoff = time.time() - (retention_days * 86400)
+    removed = 0
+    for entry in logs_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.name.startswith(_CORE_LOG_PREFIXES):
+            continue
+        if entry.suffix not in {".log", ".patch"}:
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def notify_desktop(title: str, message: str) -> None:
@@ -116,9 +192,186 @@ def state_lock() -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _parse_total_calls(entry: Any) -> int:
+    if not isinstance(entry, dict):
+        return 0
+    try:
+        return int(entry.get("total_calls", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
+    """Merge disk-owned daily_usage/model_cooldowns into in-memory state safely."""
+    if not isinstance(latest, dict):
+        return
+    disk_daily = latest.get("daily_usage")
+    if isinstance(disk_daily, dict):
+        mem_daily = state.get("daily_usage")
+        if not isinstance(mem_daily, dict):
+            mem_daily = {}
+            state["daily_usage"] = mem_daily
+        for day_k, day_v in disk_daily.items():
+            if not isinstance(day_v, dict):
+                continue
+            cur = mem_daily.get(day_k)
+            if not isinstance(cur, dict) or _parse_total_calls(day_v) > _parse_total_calls(cur):
+                mem_daily[day_k] = day_v
+    disk_cd = latest.get("model_cooldowns")
+    if isinstance(disk_cd, dict):
+        mem_cd = state.get("model_cooldowns")
+        if not isinstance(mem_cd, dict):
+            mem_cd = {}
+        now_ts = time.time()
+        cleaned_cd: dict[str, float] = {}
+        for model_k, until_v in mem_cd.items():
+            try:
+                val = float(until_v or 0)
+            except (TypeError, ValueError):
+                continue
+            if val > now_ts:
+                cleaned_cd[model_k] = val
+        for model_k, until_v in disk_cd.items():
+            try:
+                val = float(until_v or 0)
+            except (TypeError, ValueError):
+                continue
+            if val > now_ts:
+                cleaned_cd[model_k] = max(cleaned_cd.get(model_k, 0.0), val)
+        state["model_cooldowns"] = cleaned_cd
+
+
+def sync_shared_state_from_disk(state: dict[str, Any]) -> None:
+    """Refresh shared counters/cooldowns written by other processes (e.g., discover.py)."""
+    if not STATE_PATH.exists():
+        return
+    try:
+        latest = load_json(STATE_PATH, {})
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return
+    _merge_shared_state(state, latest)
+
+
 def save_state(state: dict[str, Any]) -> None:
+    """Atomically save state while preserving concurrent daily_usage/model_cooldowns updates."""
     with state_lock():
+        if STATE_PATH.exists():
+            try:
+                latest = load_json(STATE_PATH, {})
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                latest = {}
+            _merge_shared_state(state, latest)
         save_json_atomic(STATE_PATH, state)
+
+
+def disk_free_percent(path: pathlib.Path) -> float:
+    target = path if path.exists() else path.parent
+    usage = shutil.disk_usage(target)
+    if usage.total <= 0:
+        return 100.0
+    return (usage.free / usage.total) * 100.0
+
+
+def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
+    """Inspect Linux sysfs power_supply entries; returns None when undetermined."""
+    if not ps_dir.is_dir():
+        return None
+    saw_battery = False
+    external_online = False
+    battery_charging = False
+    for dev in ps_dir.iterdir():
+        dtype = dev / "type"
+        if not dtype.is_file():
+            continue
+        try:
+            kind = dtype.read_text(encoding="utf-8", errors="ignore").strip()
+            if kind == "Battery":
+                saw_battery = True
+                status_file = dev / "status"
+                if status_file.is_file():
+                    status = status_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    if status in {"charging", "full"}:
+                        battery_charging = True
+            else:
+                online_file = dev / "online"
+                if online_file.is_file() and online_file.read_text(encoding="utf-8", errors="ignore").strip() == "1":
+                    external_online = True
+        except OSError:
+            continue
+    if external_online or battery_charging:
+        return False
+    if saw_battery:
+        return True
+    return None
+
+
+def is_on_battery() -> bool | None:
+    """Return True if running on battery power, False on AC, or None if unknown."""
+    try:
+        if sys.platform == "darwin" and shutil.which("pmset"):
+            r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                out = r.stdout
+                if "Battery Power" in out:
+                    return True
+                if "AC Power" in out:
+                    return False
+        elif sys.platform.startswith("linux"):
+            result = _linux_power_supply_on_battery(pathlib.Path("/sys/class/power_supply"))
+            if result is not None:
+                return result
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def guard_reason_key(reason: str) -> str:
+    """Normalize guard reason details (e.g. fluctuating disk %) for log deduplication."""
+    return reason.split(":", 1)[0]
+
+
+def check_preflight_guards(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    check_path: pathlib.Path | list[pathlib.Path],
+) -> tuple[bool, str]:
+    """Check hardware and budget guards before running tasks.
+
+    Returns (ok_to_run, reason_if_paused).
+    """
+    paths = [check_path] if isinstance(check_path, (str, pathlib.Path)) else list(check_path)
+    try:
+        min_free_pct = float(cfg.get("min_free_disk_pct", 15) or 0)
+    except (TypeError, ValueError):
+        min_free_pct = 15.0
+    if min_free_pct > 0:
+        for path in paths:
+            try:
+                free_pct = disk_free_percent(pathlib.Path(path))
+            except OSError:
+                continue
+            if free_pct < min_free_pct:
+                return False, f"low_disk:{free_pct:.1f}%<{min_free_pct:.1f}%"
+
+    if bool(cfg.get("pause_on_battery", False)):
+        if is_on_battery() is True:
+            return False, "on_battery"
+
+    try:
+        max_calls = int(cfg.get("max_calls_per_day", 0) or 0)
+    except (TypeError, ValueError):
+        max_calls = 0
+    if max_calls > 0:
+        daily = state.get("daily_usage")
+        day = daily.get(today_str(), {}) if isinstance(daily, dict) else {}
+        try:
+            used = int(day.get("total_calls", 0) or 0) if isinstance(day, dict) else 0
+        except (TypeError, ValueError):
+            used = 0
+        if used >= max_calls:
+            return False, f"daily_call_cap:{used}/{max_calls}"
+
+    return True, ""
 
 
 def check_proxy_health(proxy_url: str) -> dict[str, Any] | None:
@@ -486,10 +739,10 @@ def invoke_opencode(
     last_out = ""
     for model in models:
         record_model_call(state, model)
-        cmd = [
-            OPENCODE_BIN,
-            "run",
-            "--standalone",
+        cmd = [OPENCODE_BIN, "run"]
+        if bool(cfg.get("opencode_standalone", False)):
+            cmd.append("--standalone")
+        cmd.extend([
             "--auto",
             "--archived",
             "--agent",
@@ -499,7 +752,7 @@ def invoke_opencode(
             "--title",
             label,
             prompt,
-        ]
+        ])
         log(f"[{repo.name}] invoking {agent} ({model}) for {label}")
         try:
             proc = run_cmd(cmd, repo, timeout)
@@ -554,16 +807,195 @@ def ask_orchestrator(
 
 
 _STOP_SIGNALED = False
+_STOP_EVENT = threading.Event()
+_STOP_PIPE: tuple[int, int] | None = None
+_STOP_PIPE_LOCK = threading.Lock()
 
 
-def _handle_stop_signal(signum: int, _frame: Any) -> None:
+def _get_stop_pipe() -> tuple[int, int]:
+    global _STOP_PIPE
+    with _STOP_PIPE_LOCK:
+        if _STOP_PIPE is None:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            _STOP_PIPE = (read_fd, write_fd)
+        return _STOP_PIPE
+
+
+def _drain_fd(fd: int) -> None:
+    while True:
+        try:
+            if not os.read(fd, 256):
+                return
+        except (BlockingIOError, OSError):
+            return
+
+
+def _handle_stop_signal(_signum: int, _frame: Any) -> None:
     global _STOP_SIGNALED
     _STOP_SIGNALED = True
-    log(f"Received signal {signum}; will exit cleanly after the current step/task finishes.")
+    _STOP_EVENT.set()
+    pipe = _STOP_PIPE
+    if pipe is not None:
+        try:
+            os.write(pipe[1], b"\0")
+        except OSError:
+            pass
 
 
 def stop_requested() -> bool:
     return _STOP_SIGNALED or STOP_SENTINEL.exists()
+
+
+def queue_watch_paths(projects: list[dict[str, Any]], cfg: dict[str, Any]) -> list[pathlib.Path]:
+    """Return queue directories/files that can affect scheduling for the active projects."""
+    queues_dir = pathlib.Path(cfg.get("queues_dir", str(QUEUES_DIR))).expanduser()
+    paths: list[pathlib.Path] = [queues_dir]
+    for proj in projects:
+        if proj.get("tasks_file"):
+            paths.append(pathlib.Path(proj["tasks_file"]).expanduser())
+        elif proj.get("name"):
+            paths.append(queues_dir / f"{proj['name']}.json")
+            if proj.get("path"):
+                paths.append(pathlib.Path(proj["path"]) / "tasks.json")
+    deduped: list[pathlib.Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
+
+
+def queue_snapshot(paths: list[pathlib.Path]) -> tuple[tuple[str, int, int], ...]:
+    """Return a lightweight (path, mtime_ns, size) snapshot of watched queue locations."""
+    entries: dict[str, tuple[int, int]] = {}
+    for path in paths:
+        try:
+            if path.is_dir():
+                for item in path.iterdir():
+                    if item.suffix != ".json" or not item.is_file():
+                        continue
+                    try:
+                        st = item.stat()
+                    except OSError:
+                        continue
+                    entries[str(item)] = (st.st_mtime_ns, st.st_size)
+            else:
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    entries[str(path)] = (-1, -1)
+                except OSError:
+                    continue
+                else:
+                    if path.is_file():
+                        entries[str(path)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return tuple(sorted((name, mtime, size) for name, (mtime, size) in entries.items()))
+
+
+def _watch_roots(paths: list[pathlib.Path]) -> list[pathlib.Path]:
+    roots: set[pathlib.Path] = set()
+    for path in paths:
+        target = path if path.is_dir() else path.parent
+        while not target.is_dir() and target != target.parent:
+            target = target.parent
+        if target.is_dir():
+            roots.add(target)
+    return sorted(roots)
+
+
+def wait_for_queue_or_stop(
+    wait_sec: int,
+    watch_paths: pathlib.Path | list[pathlib.Path] | None,
+    watch_queues: bool = True,
+) -> bool:
+    """Sleep up to wait_sec, waking promptly on stop signal/sentinel or queue edits.
+
+    Uses stdlib kqueue on macOS/BSD when available; falls back to short-interval
+    Event.wait polling on Linux/other platforms.
+    Returns True if a stop was requested, False on queue change or timeout.
+    """
+    if watch_paths is None:
+        paths: list[pathlib.Path] = []
+    elif isinstance(watch_paths, (str, pathlib.Path)):
+        paths = [pathlib.Path(watch_paths)]
+    else:
+        paths = [pathlib.Path(p) for p in watch_paths]
+    deadline = time.monotonic() + max(1, wait_sec)
+    baseline = queue_snapshot(paths) if watch_queues else ()
+
+    if watch_queues and hasattr(select, "kqueue"):
+        pipe_read_fd = -1
+        fds: list[int] = []
+        kq = None
+        try:
+            pipe_read_fd, _ = _get_stop_pipe()
+            watch_dirs = _watch_roots(paths + [STATE_PATH])
+            evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
+            kq = select.kqueue()
+            events: list[select.kevent] = []
+            flags = select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR
+            fflags = (
+                select.KQ_NOTE_WRITE
+                | select.KQ_NOTE_EXTEND
+                | select.KQ_NOTE_RENAME
+                | select.KQ_NOTE_DELETE
+                | select.KQ_NOTE_ATTRIB
+            )
+            for d in watch_dirs:
+                fd = os.open(str(d), evtonly)
+                fds.append(fd)
+                events.append(select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=flags, fflags=fflags))
+            events.append(select.kevent(pipe_read_fd, filter=select.KQ_FILTER_READ, flags=flags))
+            kq.control(events, 0, 0)
+            if stop_requested():
+                return True
+            if queue_snapshot(paths) != baseline:
+                return False
+
+            while True:
+                if stop_requested():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    kq.control(None, 8, min(remaining, 60.0))
+                except InterruptedError:
+                    continue
+                _drain_fd(pipe_read_fd)
+                if stop_requested():
+                    return True
+                if queue_snapshot(paths) != baseline:
+                    return False
+        except OSError:
+            pass
+        finally:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if kq is not None:
+                kq.close()
+
+    while True:
+        if stop_requested():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _STOP_EVENT.wait(timeout=min(remaining, _FALLBACK_POLL_SEC)):
+            return True
+        if stop_requested():
+            return True
+        if watch_queues and queue_snapshot(paths) != baseline:
+            return False
 
 
 def stash_worktree_changes(repo: pathlib.Path, task_id: str, prefix: str = "blocked") -> None:
@@ -732,26 +1164,47 @@ def run_project_cycle(
     pstate = state.setdefault("projects", {}).setdefault(
         name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
     )
-    pstate["last_run"] = now_iso()
+    prev_status = pstate.get("last_status")
 
     if not repo.exists():
-        pstate["last_status"] = "missing_path"
-        save_state(state)
-        log(f"[{name}] SKIP: path does not exist: {repo}")
+        status = "missing_path"
+        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
+            pstate["last_status"] = status
+            pstate["last_run"] = now_iso()
+            _LAST_LOGGED_SKIP[name] = status
+            save_state(state)
+            log(f"[{name}] SKIP: path does not exist: {repo}")
+        elif dry_run:
+            log(f"[{name}] SKIP: path does not exist: {repo}")
         return "skip"
 
     branch = git_branch(repo)
     if branch != expected_branch:
-        pstate["last_status"] = f"wrong_branch:{branch}"
-        save_state(state)
-        log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
+        status = f"wrong_branch:{branch}"
+        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
+            pstate["last_status"] = status
+            pstate["last_run"] = now_iso()
+            _LAST_LOGGED_SKIP[name] = status
+            save_state(state)
+            log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
+        elif dry_run:
+            log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
         return "skip"
 
     if not allow_dirty and git_is_dirty(repo):
-        pstate["last_status"] = "dirty_worktree"
-        save_state(state)
-        log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
+        status = "dirty_worktree"
+        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
+            pstate["last_status"] = status
+            pstate["last_run"] = now_iso()
+            _LAST_LOGGED_SKIP[name] = status
+            save_state(state)
+            log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
+        elif dry_run:
+            log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
         return "skip"
+
+    if not dry_run:
+        pstate["last_run"] = now_iso()
 
     qpath = resolve_queue_path(proj, cfg)
     queued = pop_next_queued_task(qpath, proj, pstate)
@@ -790,7 +1243,7 @@ def run_project_cycle(
         if pstate.get("last_status") != "idle_queue_empty":
             pstate["last_status"] = "idle_queue_empty"
             save_state(state)
-        log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
+            log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
         return "idle"
     else:
         if not force_orchestrator:
@@ -1048,12 +1501,39 @@ def main() -> int:
         action="store_true",
         help="Bypass cached idle_none HEAD/roadmap check and invoke ao-orchestrator anyway",
     )
+    parser.add_argument(
+        "--max-tasks",
+        type=int,
+        default=None,
+        help="Maximum number of completed/blocked tasks to process in this run (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--prune-logs",
+        action="store_true",
+        help="Delete expired per-step logs and patch files from logs/ and exit",
+    )
     args = parser.parse_args()
 
     cfg = load_json(pathlib.Path(args.config), {})
+    retention_days = max(0, _cfg_int(cfg, "log_retention_days", 14))
+    if args.prune_logs:
+        if retention_days <= 0:
+            log(f"Log pruning disabled (log_retention_days={retention_days}); nothing to prune.")
+            return 0
+        removed = prune_old_logs(LOGS_DIR, retention_days)
+        log(f"Pruned {removed} expired log/patch file(s) older than {retention_days} day(s) from {LOGS_DIR}.")
+        return 0
+
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
     proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
+    watch_queues = bool(cfg.get("watch_queues", True))
+    max_tasks_per_run = (
+        max(0, args.max_tasks)
+        if args.max_tasks is not None
+        else max(0, _cfg_int(cfg, "max_tasks_per_run", 0))
+    )
+    idle_log_interval_sec = max(60, _cfg_int(cfg, "idle_log_interval_sec", 3600))
 
     lock_fh = None
     if not args.dry_run:
@@ -1090,20 +1570,65 @@ def main() -> int:
     if not projects:
         log("No enabled projects in projects.json.")
         return 0
+    watch_paths = queue_watch_paths(projects, cfg)
+    guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"]) for proj in projects]
 
+    last_prune_at = 0.0
     if not args.dry_run:
         recover_interrupted_state(projects, cfg, state, allow_dirty=args.allow_dirty)
+        removed = prune_old_logs(LOGS_DIR, retention_days)
+        last_prune_at = time.monotonic()
+        if removed:
+            log(f"Startup log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
+
+    tasks_processed = 0
+    last_idle_log_at = 0.0
+    last_guard_reason = ""
 
     while True:
         if not args.once and not args.dry_run and stop_requested():
             log("Graceful stop requested; exiting cleanly before next pass.")
             break
+
+        if not args.dry_run:
+            now_m = time.monotonic()
+            if (now_m - last_prune_at) >= 86400:
+                removed = prune_old_logs(LOGS_DIR, retention_days)
+                last_prune_at = now_m
+                if removed:
+                    log(f"Daily log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
+
+            sync_shared_state_from_disk(state)
+            guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
+            if not guard_ok:
+                if guard_reason_key(guard_reason) != guard_reason_key(last_guard_reason) or (
+                    now_m - last_idle_log_at
+                ) >= idle_log_interval_sec:
+                    log(f"Pre-flight guard active ({guard_reason}); pausing pass.")
+                    last_guard_reason = guard_reason
+                    last_idle_log_at = now_m
+                if args.once:
+                    log("Pre-flight guard active with --once; exiting without running tasks.")
+                    return 1
+                if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                    log("Graceful stop requested during guard sleep; exiting cleanly.")
+                    return 0
+                continue
+            last_guard_reason = ""
+
         any_progress = False
         outcomes: list[str] = []
-        for proj in projects:
+        guard_paused_reason = ""
+        for idx, proj in enumerate(projects):
             if not args.once and not args.dry_run and stop_requested():
                 log("Graceful stop requested; exiting cleanly before next project.")
                 break
+            if idx > 0 and not args.dry_run:
+                sync_shared_state_from_disk(state)
+                mid_ok, mid_reason = check_preflight_guards(cfg, state, guard_paths)
+                if not mid_ok:
+                    guard_paused_reason = mid_reason
+                    break
             try:
                 outcome = run_project_cycle(
                     proj,
@@ -1117,20 +1642,44 @@ def main() -> int:
                 outcomes.append(outcome)
                 if outcome == "done":
                     any_progress = True
+                    tasks_processed += 1
+                    last_idle_log_at = 0.0
                     if state.get("idle_notified"):
                         state["idle_notified"] = False
                         save_state(state)
                 elif outcome == "blocked":
                     any_progress = True
+                    tasks_processed += 1
+                    last_idle_log_at = 0.0
             except Exception as exc:
                 outcomes.append("error")
                 log(f"[{proj['name']}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
+
+            if max_tasks_per_run and tasks_processed >= max_tasks_per_run:
+                log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
+                return EXIT_MAX_TASKS
 
             if not args.once and not args.dry_run:
                 if stop_requested():
                     log("Graceful stop requested; finished current task cleanly, exiting.")
                     break
-                time.sleep(int(cfg.get("pause_between_tasks_sec", 15)))
+                if outcome not in {"idle", "skip"}:
+                    time.sleep(max(1, _cfg_int(cfg, "pause_between_tasks_sec", 15)))
+
+        if guard_paused_reason:
+            now_m = time.monotonic()
+            if guard_reason_key(guard_paused_reason) != guard_reason_key(last_guard_reason) or (
+                now_m - last_idle_log_at
+            ) >= idle_log_interval_sec:
+                log(f"Pre-flight guard active ({guard_paused_reason}); pausing pass.")
+                last_guard_reason = guard_paused_reason
+                last_idle_log_at = now_m
+            if args.once:
+                break
+            if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                log("Graceful stop requested during guard sleep; exiting cleanly.")
+                return 0
+            continue
 
         if args.once or args.dry_run or stop_requested():
             break
@@ -1147,13 +1696,14 @@ def main() -> int:
                 save_state(state)
                 log("Transitioned busy -> idle; sent macOS notification.")
 
-            wait_sec = int(cfg.get("pause_when_idle_sec", 300))
-            log(f"No progress in pass; sleeping {wait_sec}s before next poll...")
-            for _ in range(wait_sec):
-                if stop_requested():
-                    log("Graceful stop requested during idle sleep; exiting cleanly.")
-                    return 0
-                time.sleep(1)
+            now_m = time.monotonic()
+            wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+            if (now_m - last_idle_log_at) >= idle_log_interval_sec:
+                log(f"No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                last_idle_log_at = now_m
+            if wait_for_queue_or_stop(wait_sec, watch_paths, watch_queues=watch_queues):
+                log("Graceful stop requested during idle sleep; exiting cleanly.")
+                return 0
 
     return 0
 

@@ -5,6 +5,7 @@
 - **OS:** macOS or Linux (Windows is unsupported).
 - **Python 3.10+** with a virtual environment containing `fastapi`, `uvicorn`, `httpx`, and `python-dotenv` (installed in `.venv/`).
 - **OpenCode CLI** installed (auto-detected from `PATH`, falling back to `~/.opencode/bin/opencode`, or override via `OPENCODE_BIN`).
+- **OpenCode background service** (default): with `opencode_standalone: false` (the code default), `opencode run` reuses the shared background server. Start it once with `opencode service start` (check with `opencode service status`). If you prefer self-contained runs, set `opencode_standalone: true`.
 - **OpenCode agent definitions:** copy the bundled templates from `agents/` into `~/.config/opencode/agents/`:
   - `ao-orchestrator.md` (read-only task selector returning strict JSON)
   - `ao-coder.md` (focused single-task implementer; never commits/pushes)
@@ -23,6 +24,9 @@ python3 -m venv .venv
 # 2. Install bundled OpenCode agent templates
 mkdir -p ~/.config/opencode/agents
 cp agents/ao-*.md ~/.config/opencode/agents/
+
+# 2b. Start the shared OpenCode background service (or set opencode_standalone: true)
+opencode service start
 
 # 3. Configure API key(s) and retry settings
 cp .env.example .env
@@ -73,7 +77,21 @@ python3 runner.py --dry-run                                 # Validate repos/bra
 python3 runner.py --project echo-gate --once --no-push      # Single-pass test without committing/pushing
 python3 runner.py --project echo-gate --once                # Execute one task and push to staging if approved
 python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
+python3 runner.py --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
+python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
 python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
+```
+
+### Maintenance & Disk Cleanup
+
+`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting. To prune OpenCode's own local cache/worktrees manually:
+
+```bash
+du -sh ~/.local/share/opencode/*
+# Inspect before removing old worktrees/snapshots when no opencode run is active:
+# find ~/.local/share/opencode/worktree -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +
+# find ~/.local/share/opencode/snapshot -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +
+# : > ~/.local/share/opencode/log/opencode.log
 ```
 
 ### Lifecycle scripts
@@ -81,6 +99,7 @@ python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none c
 ```bash
 ./start.sh                                 # Start proxy (if stopped) + watchdog loop running runner.py
 ./start.sh --project echo-gate             # Same, passing extra args through to runner.py
+./start.sh --max-tasks 5                   # One bounded batch; watchdog exits when runner exits 10
 ./status.sh                                # Show proxy /health, PID status, state.json summary, recent runner log
 ./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
 ./stop.sh --no-wait                        # Request graceful stop and return immediately

@@ -11,6 +11,7 @@ if ! curl -sf http://127.0.0.1:${PROXY_PORT:-47821}/health >/dev/null 2>&1; then
     --app-dir "$DIR" \
     --host 127.0.0.1 \
     --port "${PROXY_PORT:-47821}" \
+    --no-access-log \
     >> "$DIR/logs/proxy.log" 2>&1 &
   echo $! > "$DIR/proxy.pid"
   for _ in $(seq 1 15); do
@@ -41,7 +42,12 @@ nohup bash -c '
       break
     fi
     echo "[watchdog] $(date -Iseconds) starting runner.py ${*:2}" >> "$1/logs/watchdog.log"
-    python3 "$1/runner.py" "${@:2}" >> "$1/logs/watchdog.log" 2>&1 || true
+    runner_rc=0
+    AO_NO_STDOUT_LOG=1 python3 "$1/runner.py" "${@:2}" >> "$1/logs/watchdog.log" 2>&1 || runner_rc=$?
+    if [[ "$runner_rc" -eq 10 ]]; then
+      echo "[watchdog] $(date -Iseconds) runner hit max_tasks_per_run (exit 10); exiting watchdog cleanly." >> "$1/logs/watchdog.log"
+      break
+    fi
     if [[ -f "$1/state/stop.requested" ]]; then
       echo "[watchdog] $(date -Iseconds) runner stopped gracefully; exiting watchdog." >> "$1/logs/watchdog.log"
       rm -f "$1/state/stop.requested"
