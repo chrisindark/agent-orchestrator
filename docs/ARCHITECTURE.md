@@ -74,6 +74,8 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 
 - **Runtime files (gitignored):**
   - `state/state.json` — per-project `completed`/`blocked` history, `active_task`, `last_status`, `idle_*` cache fields, `daily_usage`, `model_cooldowns`, and `idle_notified`. Written atomically via `.tmp` + `rename`; `save_state()` merges concurrent disk `daily_usage`/`model_cooldowns` and prunes expired cooldowns.
+  - `state/history.jsonl` — append-only per-task analytics history written by `append_run_history()` under `state/history.jsonl.lock` (`fcntl.flock`), one compact JSON object per line for `done`/`blocked`/`retry_later` outcomes: `timestamp`, `project`, `task_id`, `source`, `branch`, `outcome`, `rounds`, `duration_sec`, `models_used`, `error`, `commit_msg`, `pushed`. Summarized by `summarize_history()` (skips blank/corrupt lines and reports per-project and overall outcome counts, average rounds/duration, and first-pass approval rate) and exposed via `runner.py --stats [--json]`, which needs neither the proxy nor `state/runner.lock`.
+  - `state/history.jsonl.lock` — exclusive lock serializing history appends across processes.
   - `state/state.lock` — exclusive `fcntl.flock` serializing read-modify-write updates to `state/state.json` so concurrent `discover.py` and `runner.py` runs cannot overwrite each other's updates.
   - `state/runner.lock` — exclusive non-blocking `fcntl.flock` preventing two `runner.py` instances from colliding.
   - `state/stop.requested` — sentinel created by `stop.sh` for graceful exit between tasks/projects.

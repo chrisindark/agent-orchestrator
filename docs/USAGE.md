@@ -79,8 +79,12 @@ python3 runner.py --project echo-gate --once                # Execute one task a
 python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
 python3 runner.py --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
 python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
+python3 runner.py --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
+python3 runner.py --stats --json                            # Same summary as machine-readable JSON
 python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
+
+`state/history.jsonl` is append-only per-task analytics: each `done`, `blocked`, or `retry_later` outcome adds one JSON line (`timestamp`, `project`, `task_id`, `source`, `branch`, `outcome`, `rounds`, `duration_sec`, `models_used`, `error`, `commit_msg`, `pushed`). The file is gitignored and survives proxy/runner restarts; `--stats` computes overall and per-project outcome counts, average rounds/duration, and first-pass approval rate (done tasks with `rounds == 1` / total done), skipping blank or corrupt lines.
 
 ### Maintenance & Disk Cleanup
 
