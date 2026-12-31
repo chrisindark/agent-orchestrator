@@ -331,6 +331,184 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(proxy.provider_stats["tokenrouter"]["cooldown_until"], 0.0)
             self.assertEqual(wrapped.call_count, 1)
 
+    def test_unknown_and_unconfigured_provider(self) -> None:
+        resp = self._post("/providers/unknown/v1/chat/completions", "any-model")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json()["error"]["type"], "unknown_provider")
+
+        with mock.patch.dict(proxy.PROVIDERS["groq"], {"api_key": ""}):
+            resp2 = self._post("/providers/groq/v1/chat/completions", "llama3-8b-8192")
+        self.assertEqual(resp2.status_code, 503)
+        self.assertEqual(resp2.json()["error"]["type"], "provider_unconfigured")
+
+    def test_non_stream_error_passthrough_and_malformed_json(self) -> None:
+        with mock.patch.object(
+            proxy.client,
+            "request",
+            new=mock.AsyncMock(return_value=httpx.Response(400, json={"error": "bad"})),
+        ):
+            resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json(), {"error": "bad"})
+
+        with mock.patch.object(
+            proxy.client,
+            "request",
+            new=mock.AsyncMock(
+                return_value=httpx.Response(
+                    200, content=b"not json", headers={"content-type": "application/json"}
+                )
+            ),
+        ):
+            resp2 = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(resp2.content, b"not json")
+
+    def test_retryable_error_then_success_prints_retry_and_sleeps(self) -> None:
+        with (
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 2),
+            mock.patch.object(
+                proxy.client,
+                "request",
+                new=mock.AsyncMock(
+                    side_effect=[
+                        httpx.Response(503, json={"error": "busy"}),
+                        self._ok_response(),
+                    ]
+                ),
+            ),
+            mock.patch.object(proxy.asyncio, "sleep", new=mock.AsyncMock()) as sleep,
+        ):
+            resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(proxy.stats["last_error"], None)
+        sleep.assert_awaited_once()
+
+    def test_http_error_retries_until_max_attempts(self) -> None:
+        with (
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 1),
+            mock.patch.object(
+                proxy.client,
+                "request",
+                new=mock.AsyncMock(side_effect=httpx.ConnectError("boom")),
+            ),
+        ):
+            resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_max_attempts")
+        self.assertIn("ConnectError", resp.json()["error"]["message"])
+
+    def test_streaming_success_records_usage_and_closes(self) -> None:
+        usage1 = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        usage2 = {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5}
+        first = f'data: {json.dumps({"choices": [], "usage": usage1})}\n\n'.encode()
+        trailing = f'data: {json.dumps({"usage": usage2})}'.encode()
+        fake = _FakeStreamResponse(
+            200, [first, trailing], {"content-type": "text/event-stream"}
+        )
+        before = proxy.stats["usage_requests"]
+        with (
+            mock.patch.object(proxy.client, "build_request", return_value=object()) as build,
+            mock.patch.object(
+                proxy.client, "send", new=mock.AsyncMock(return_value=fake)
+            ),
+        ):
+            resp = self.client.post(
+                "/v1/chat/completions",
+                json={"model": "deepseek/demo-free", "stream": True, "messages": []},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"choices", resp.content)
+        build.assert_called_once()
+        self.assertTrue(fake.closed)
+        self.assertEqual(proxy.stats["usage_requests"], before + 1)
+        self.assertEqual(
+            proxy.stats["last_tokens"],
+            {"input": 4, "cache_read": 0, "output": 1, "reasoning": 0, "total": 5},
+        )
+
+    def test_streaming_error_passthrough(self) -> None:
+        fake = _FakeStreamResponse(
+            400, [b'{"error":"bad stream"}'], {"content-type": "application/json"}
+        )
+        with (
+            mock.patch.object(proxy.client, "build_request", return_value=object()),
+            mock.patch.object(
+                proxy.client, "send", new=mock.AsyncMock(return_value=fake)
+            ),
+        ):
+            resp = self.client.post(
+                "/v1/chat/completions",
+                json={"model": "deepseek/demo-free", "stream": True, "messages": []},
+            )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json(), {"error": "bad stream"})
+        self.assertTrue(fake.closed)
+
+    def test_streaming_openrouter_fail_fast_429_enters_cooldown(self) -> None:
+        fake = _FakeStreamResponse(
+            429,
+            [b'{"error":"rate limited"}'],
+            {"content-type": "application/json", "retry-after": "3"},
+        )
+        with (
+            mock.patch.object(proxy.client, "build_request", return_value=object()),
+            mock.patch.object(
+                proxy.client, "send", new=mock.AsyncMock(return_value=fake)
+            ),
+        ):
+            resp = self.client.post(
+                "/providers/openrouter/v1/chat/completions",
+                json={"model": "meta/llama:free", "stream": True, "messages": []},
+            )
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+        self.assertTrue(fake.closed)
+
+    def test_streaming_429_retries_until_max_attempts(self) -> None:
+        fake = _FakeStreamResponse(
+            429,
+            [b'{"error":"rate limited"}'],
+            {"content-type": "application/json", "retry-after": "2"},
+        )
+        with (
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 1),
+            mock.patch.object(proxy.client, "build_request", return_value=object()),
+            mock.patch.object(
+                proxy.client, "send", new=mock.AsyncMock(return_value=fake)
+            ),
+        ):
+            resp = self.client.post(
+                "/v1/chat/completions",
+                json={"model": "deepseek/demo-free", "stream": True, "messages": []},
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_max_attempts")
+        self.assertEqual(proxy.provider_stats["tokenrouter"]["total_429"], 1)
+
+
+class _FakeStreamResponse:
+    def __init__(
+        self,
+        status_code: int,
+        chunks: list[bytes],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self._chunks = chunks
+        self.headers = httpx.Headers(headers or {})
+        self.closed = False
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aread(self) -> bytes:
+        return b"".join(self._chunks)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
 
 if __name__ == "__main__":
     unittest.main()

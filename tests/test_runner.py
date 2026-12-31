@@ -683,5 +683,403 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
 
 
+class TestRunnerProjectCycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "demo-repo"
+        _init_repo(self.repo)
+        self.queues = self.tmp / "queues"
+        self.queues.mkdir()
+        self.queue_path = self.queues / "demo.json"
+        state_path = self.tmp / "state" / "state.json"
+        state_path.parent.mkdir()
+        self.orig = (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+        )
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = state_path
+        runner.STATE_LOCK_PATH = state_path.with_name("state.lock")
+        runner._LAST_LOGGED_SKIP.clear()
+
+    def tearDown(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = self.orig
+        runner._LAST_LOGGED_SKIP.clear()
+
+    def _write_queue(self, items: list[dict[str, object]]) -> None:
+        self.queue_path.write_text(json.dumps(items), encoding="utf-8")
+
+    def _proj(self, **overrides: object) -> dict[str, object]:
+        proj: dict[str, object] = {
+            "name": "demo",
+            "path": str(self.repo),
+            "branch": "staging",
+            "test_cmd": "true",
+        }
+        proj.update(overrides)
+        return proj
+
+    def _cfg(self, **overrides: object) -> dict[str, object]:
+        cfg: dict[str, object] = {
+            "queues_dir": str(self.queues),
+            "queue_only": True,
+            "max_review_rounds": 1,
+        }
+        cfg.update(overrides)
+        return cfg
+
+    def _state(self) -> dict[str, object]:
+        return {"projects": {}, "daily_usage": {}, "idle_notified": False}
+
+    def _run_cmd_patch(
+        self,
+        *,
+        test_codes: list[int] | None = None,
+        guard_results: list[tuple[int, str]] | None = None,
+    ) -> mock.Mock:
+        orig_run_cmd = runner.run_cmd
+        test_codes = list(test_codes or [0])
+        guard_results = list(guard_results or [(0, "")])
+
+        def fake_run_cmd(
+            cmd: list[str] | str,
+            cwd: pathlib.Path,
+            timeout: int,
+            shell: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, str):
+                rc = test_codes.pop(0) if len(test_codes) > 1 else test_codes[0]
+                return subprocess.CompletedProcess([cmd], rc, f"test rc={rc}\n", "")
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                rc, out = guard_results.pop(0) if len(guard_results) > 1 else guard_results[0]
+                return subprocess.CompletedProcess(cmd, rc, out, "")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd)
+
+    def test_cycle_dry_run_and_skip_preconditions(self) -> None:
+        state = self._state()
+        cfg = self._cfg()
+        missing = self._proj(name="missing", path=str(self.tmp / "nope"))
+        with mock.patch.object(runner, "log") as log_mock:
+            self.assertEqual(
+                runner.run_project_cycle(missing, cfg, state, True, True, False), "skip"
+            )
+            self.assertIn("SKIP: path does not exist", log_mock.call_args.args[0])
+
+        wrong = self._proj(branch="main")
+        with mock.patch.object(runner, "log") as log_mock:
+            self.assertEqual(
+                runner.run_project_cycle(wrong, cfg, state, False, True, False), "skip"
+            )
+            self.assertIn("SKIP: on branch 'staging'", log_mock.call_args.args[0])
+            self.assertEqual(
+                runner.run_project_cycle(wrong, cfg, state, True, True, False), "skip"
+            )
+
+        dirty_repo = self.tmp / "dirty-repo"
+        _init_repo(dirty_repo)
+        (dirty_repo / "base.txt").write_text("dirty\n", encoding="utf-8")
+        dirty_proj = self._proj(name="dirty", path=str(dirty_repo))
+        with mock.patch.object(runner, "log") as log_mock:
+            self.assertEqual(
+                runner.run_project_cycle(dirty_proj, cfg, state, True, True, False), "skip"
+            )
+            self.assertIn("SKIP: working tree is dirty", log_mock.call_args.args[0])
+
+        self._write_queue([{"task_id": "queued", "title": "Queued", "branch": "feature"}])
+        with mock.patch.object(runner, "log") as log_mock:
+            self.assertEqual(
+                runner.run_project_cycle(self._proj(), cfg, state, True, True, False),
+                "dry_run",
+            )
+            self.assertIn("DRY RUN OK", log_mock.call_args.args[0])
+            self.assertIn("FIFO queue 'queued'", log_mock.call_args.args[0])
+
+        self._write_queue([])
+        with mock.patch.object(runner, "log") as log_mock:
+            self.assertEqual(
+                runner.run_project_cycle(self._proj(), cfg, state, True, True, False),
+                "dry_run",
+            )
+            self.assertIn("IDLE (queue-only mode", log_mock.call_args.args[0])
+
+        with (
+            mock.patch.object(
+                runner, "should_skip_idle_orchestrator", return_value=(True, "idle skip")
+            ),
+            mock.patch.object(runner, "log") as log_mock,
+        ):
+            self.assertEqual(
+                runner.run_project_cycle(
+                    self._proj(), self._cfg(queue_only=False), state, True, True, False
+                ),
+                "dry_run",
+            )
+            self.assertIn("IDLE (idle skip)", log_mock.call_args.args[0])
+
+    def test_queue_only_idle_and_orchestrator_fallback_paths(self) -> None:
+        state = self._state()
+        proj = self._proj(test_cmd="")
+        cfg = self._cfg()
+        self.assertEqual(
+            runner.run_project_cycle(proj, cfg, state, False, True, True), "idle"
+        )
+        self.assertEqual(state["projects"]["demo"]["last_status"], "idle_queue_empty")
+
+        task_plan = {
+            "task_id": "from-orchestrator",
+            "title": "From orchestrator",
+            "instructions": "Do it",
+            "acceptance_criteria": "accept",
+            "files_to_check": ["a.py", "b.py"],
+        }
+        ask = mock.Mock(
+            side_effect=[
+                (False, None),
+                (True, None),
+                (True, {"action": "NONE", "reason": "nothing left"}),
+                (True, task_plan),
+            ]
+        )
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, '{"verdict":"APPROVED"}', "model"),
+            ]
+        )
+        cfg_fallback = self._cfg(queue_only=False)
+        with (
+            mock.patch.object(runner, "should_skip_idle_orchestrator", return_value=(False, "")),
+            mock.patch.object(runner, "ask_orchestrator", ask),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            self.assertEqual(
+                runner.run_project_cycle(proj, cfg_fallback, state, False, True, True),
+                "retry_later",
+            )
+            self.assertEqual(state["projects"]["demo"]["last_status"], "orchestrator_failed")
+            self.assertEqual(
+                runner.run_project_cycle(proj, cfg_fallback, state, False, True, True),
+                "retry_later",
+            )
+            self.assertEqual(state["projects"]["demo"]["last_status"], "orchestrator_bad_json")
+            self.assertEqual(
+                runner.run_project_cycle(proj, cfg_fallback, state, False, True, True),
+                "idle",
+            )
+            self.assertEqual(state["projects"]["demo"]["last_status"], "idle_none")
+            self.assertIn("idle_head", state["projects"]["demo"])
+            self.assertEqual(
+                runner.run_project_cycle(proj, cfg_fallback, state, False, True, True),
+                "done",
+            )
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(state["projects"]["demo"]["last_status"], "approved_no_push:from-orchestrator")
+        self.assertNotIn("idle_head", state["projects"]["demo"])
+
+    def test_fifo_no_push_approved_after_failed_test_round(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "task-one",
+                    "title": "Task One",
+                    "instructions": "Implement it",
+                    "acceptance_criteria": ["tests pass"],
+                    "files_to_check": ["runner.py"],
+                }
+            ]
+        )
+        cfg = self._cfg(max_review_rounds=2)
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, "", "model"),
+                (True, '{"verdict":"APPROVED"}', "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(test_codes=[1, 0]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), cfg, state, False, True, True
+            )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(invoke.call_count, 3)
+        second_coder_prompt = invoke.call_args_list[1].args[2]
+        self.assertIn("PREVIOUS REVIEW / TEST ISSUES TO FIX", second_coder_prompt)
+        self.assertIn("test rc=1", second_coder_prompt)
+        self.assertEqual(
+            state["projects"]["demo"]["last_status"], "approved_no_push:task-one"
+        )
+        self.assertIsNone(state["projects"]["demo"]["active_task"])
+        self.assertEqual(state["projects"]["demo"]["completed"][0]["pushed"], False)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "done")
+
+    def test_fifo_push_retries_commit_hook_then_succeeds_with_branch_switch(self) -> None:
+        self._write_queue(
+            [{"task_id": "feature-task", "title": "Feature Task", "branch": "feature"}]
+        )
+        cfg = self._cfg(max_review_rounds=2)
+        state = self._state()
+        long_msg = (
+            "feat(ci): add workflow with syntax checks, secret scanning, and a "
+            "strict coverage gate for every pull request"
+        )
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": long_msg}), "model"),
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": long_msg}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(
+                guard_results=[
+                    (1, "commit-msg: header-max-length exceeded"),
+                    (0, "pushed"),
+                ]
+            ),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(
+                runner, "ensure_task_branch", return_value=(True, True, "")
+            ) as ensure_branch,
+            mock.patch.object(runner, "restore_default_branch") as restore_default,
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), cfg, state, False, False, True
+            )
+        self.assertEqual(outcome, "done")
+        ensure_branch.assert_called_once_with(self.repo, "feature", "staging")
+        restore_default.assert_called_once_with(self.repo, "staging", "demo")
+        self.assertEqual(invoke.call_count, 4)
+        completed = state["projects"]["demo"]["completed"][0]
+        self.assertEqual(completed["pushed"], True)
+        self.assertLessEqual(len(completed["commit_msg"].splitlines()[0]), 72)
+        self.assertEqual(state["projects"]["demo"]["last_status"], "pushed:feature-task")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "done")
+
+    def test_blocked_invalid_branch_and_branch_switch_failure(self) -> None:
+        state = self._state()
+        self._write_queue([{"task_id": "protected", "title": "Protected", "branch": "main"}])
+        with mock.patch.object(runner, "invoke_opencode") as invoke:
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "blocked")
+        invoke.assert_not_called()
+        self.assertIn("protected", state["projects"]["demo"]["blocked"][0]["task_id"])
+        self.assertTrue(state["projects"]["demo"]["blocked"][0]["issues"])
+
+        self._write_queue(
+            [{"task_id": "switch-fail", "title": "Switch fail", "branch": "feature"}]
+        )
+        state2 = self._state()
+        with (
+            mock.patch.object(
+                runner, "ensure_task_branch", return_value=(False, False, "checkout boom")
+            ),
+            mock.patch.object(runner, "invoke_opencode") as invoke,
+        ):
+            outcome2 = runner.run_project_cycle(
+                self._proj(), self._cfg(), state2, False, True, True
+            )
+        self.assertEqual(outcome2, "blocked")
+        invoke.assert_not_called()
+        self.assertIn("checkout boom", state2["projects"]["demo"]["blocked"][0]["issues"][0])
+
+    def test_coder_and_reviewer_failures_reset_queue_to_pending(self) -> None:
+        self._write_queue([{"task_id": "coder-fail", "title": "Coder fail"}])
+        state = self._state()
+        with mock.patch.object(
+            runner, "invoke_opencode", return_value=(False, "", "model")
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "retry_later")
+        self.assertEqual(state["projects"]["demo"]["last_status"], "coder_failed:coder-fail")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertEqual(queued[0]["last_error"], "coder_failed")
+
+        self._write_queue([{"task_id": "reviewer-fail", "title": "Reviewer fail"}])
+        state2 = self._state()
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (False, "", "model")])
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome2 = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state2, False, True, True
+            )
+        self.assertEqual(outcome2, "retry_later")
+        self.assertEqual(
+            state2["projects"]["demo"]["last_status"], "reviewer_failed:reviewer-fail"
+        )
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "pending")
+        self.assertEqual(queued2[0]["last_error"], "reviewer_failed")
+
+    def test_reviewer_invalid_json_and_changes_requested_block_after_rounds(self) -> None:
+        self._write_queue([{"task_id": "invalid-json", "title": "Invalid JSON"}])
+        state = self._state()
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, "not json", "model")])
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(state["projects"]["demo"]["last_status"], "blocked:invalid-json")
+        self.assertIn(
+            "Reviewer did not return valid JSON",
+            state["projects"]["demo"]["blocked"][0]["issues"][0],
+        )
+
+        self._write_queue([{"task_id": "changes", "title": "Changes requested"}])
+        state2 = self._state()
+        verdict = json.dumps(
+            {
+                "verdict": "CHANGES_REQUESTED",
+                "summary": "needs work",
+                "issues": ["missing test", "typo"],
+            }
+        )
+        invoke2 = mock.Mock(side_effect=[(True, "", "model"), (True, verdict, "model")])
+        with mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state2, False, True, True
+            )
+        self.assertEqual(outcome2, "blocked")
+        self.assertEqual(state2["projects"]["demo"]["blocked"][0]["issues"], ["missing test", "typo"])
+
+    def test_git_guard_failure_blocks_and_marks_queue(self) -> None:
+        self._write_queue([{"task_id": "guard-fail", "title": "Guard fail"}])
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(1, "secret detected in diff")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(state["projects"]["demo"]["last_status"], "git_push_failed:guard-fail")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "git_push_failed")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,23 @@ python3 runner.py --prune-logs          # delete expired step logs/patches and e
 ./stop.sh --all               # graceful stop + stop proxy
 ```
 
+## CI / Verification
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes and pull requests to `master`/`staging`:
+
+- **tests:** Python 3.11 syntax check (`py_compile`), shell syntax check (`bash -n`), stdlib `unittest` suite under `coverage`, a **>= 70% coverage gate**, `coverage.xml` + PR coverage summary comment.
+- **secret-scan:** full-history `gitleaks` scan.
+
+The only extra dev dependency is pinned `coverage` in `requirements-dev.txt`; runtime remains zero-dependency outside the proxy's existing requirements. Run the same checks locally:
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m py_compile runner.py preview.py discover.py proxy.py tests/*.py
+bash -n start.sh stop.sh git_push_staging.sh status.sh
+.venv/bin/python -m coverage run -m unittest discover -s tests -v
+.venv/bin/python -m coverage report --fail-under=70 --show-missing
+```
+
 ## Documentation
 
 | Doc | Contents |
