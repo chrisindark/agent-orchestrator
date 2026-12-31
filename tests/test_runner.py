@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -203,6 +204,300 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse((logs / "runner.log.4").exists())
             finally:
                 runner.LOGS_DIR = orig_logs
+
+    def test_save_json_atomic_concurrent_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            target = t / "shared.json"
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(8)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for iter_idx in range(25):
+                        runner.save_json_atomic(
+                            target, {"writer": idx, "iter": iter_idx, "payload": "x" * 200}
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            final = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("writer", final)
+            self.assertIn("iter", final)
+            self.assertEqual([p.name for p in t.iterdir()], ["shared.json"])
+
+            with mock.patch.object(runner.os, "replace", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    runner.save_json_atomic(t / "failed.json", {"a": 1})
+            self.assertEqual([p.name for p in t.iterdir()], ["shared.json"])
+
+    def test_save_state_concurrent_projects_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                for use_project_name in (True, False):
+                    if runner.STATE_PATH.exists():
+                        runner.STATE_PATH.unlink()
+                    errors: list[BaseException] = []
+                    barrier = threading.Barrier(2)
+                    iterations = 15
+
+                    def worker(name: str) -> None:
+                        st = {
+                            "projects": {
+                                name: {
+                                    "completed": [],
+                                    "blocked": [],
+                                    "last_run": None,
+                                    "last_status": "idle",
+                                }
+                            },
+                            "daily_usage": {},
+                            "idle_notified": False,
+                        }
+                        try:
+                            barrier.wait(timeout=5)
+                            for idx in range(iterations):
+                                pstate = st["projects"][name]
+                                pstate["completed"].append({"task_id": f"{name}-done-{idx}"})
+                                if idx % 2 == 0:
+                                    pstate["blocked"].append({"task_id": f"{name}-blocked-{idx}"})
+                                pstate["last_status"] = f"{name}-status-{idx}"
+                                if use_project_name:
+                                    runner.save_state(st, project_name=name)
+                                else:
+                                    runner.save_state(st)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    threads = [
+                        threading.Thread(target=worker, args=(name,))
+                        for name in ("alpha", "beta")
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=15)
+                    self.assertEqual(errors, [])
+                    saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                    for name in ("alpha", "beta"):
+                        self.assertIn(name, saved["projects"])
+                        pstate = saved["projects"][name]
+                        self.assertEqual(pstate["last_status"], f"{name}-status-{iterations - 1}")
+                        self.assertEqual(
+                            [item["task_id"] for item in pstate["completed"]],
+                            [f"{name}-done-{idx}" for idx in range(iterations)],
+                        )
+                        self.assertEqual(
+                            [item["task_id"] for item in pstate["blocked"]],
+                            [f"{name}-blocked-{idx}" for idx in range(0, iterations, 2)],
+                        )
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_save_state_project_name_preserves_other_disk_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                runner.save_json_atomic(
+                    runner.STATE_PATH,
+                    {
+                        "projects": {
+                            "alpha": {
+                                "completed": [{"task_id": "alpha-done"}],
+                                "blocked": [{"task_id": "alpha-blocked"}],
+                                "active_task": {"task_id": "alpha-active"},
+                                "last_status": "coding:alpha-active",
+                            },
+                            "beta": {
+                                "completed": [],
+                                "blocked": [],
+                                "active_task": None,
+                                "last_status": "idle",
+                            },
+                        },
+                        "daily_usage": {},
+                        "idle_notified": False,
+                    },
+                )
+                # Stale in-memory snapshot for alpha must not clobber alpha on disk
+                # when beta is the project being saved.
+                mem = {
+                    "projects": {
+                        "alpha": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                        },
+                        "beta": {
+                            "completed": [{"task_id": "beta-done"}],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "pushed:beta-done",
+                        },
+                    },
+                    "daily_usage": {},
+                    "idle_notified": False,
+                }
+                runner.save_state(mem, project_name="beta")
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                alpha = saved["projects"]["alpha"]
+                self.assertEqual([i["task_id"] for i in alpha["completed"]], ["alpha-done"])
+                self.assertEqual([i["task_id"] for i in alpha["blocked"]], ["alpha-blocked"])
+                self.assertEqual(alpha["active_task"], {"task_id": "alpha-active"})
+                self.assertEqual(alpha["last_status"], "coding:alpha-active")
+                beta = saved["projects"]["beta"]
+                self.assertEqual([i["task_id"] for i in beta["completed"]], ["beta-done"])
+                self.assertEqual(beta["last_status"], "pushed:beta-done")
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_record_model_call_concurrent_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                state: dict = {
+                    "projects": {},
+                    "daily_usage": {},
+                    "idle_notified": False,
+                }
+                thread_count = 6
+                calls_per_thread = 5
+                errors: list[BaseException] = []
+                barrier = threading.Barrier(thread_count)
+
+                def worker() -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        for _ in range(calls_per_thread):
+                            runner.record_model_call(state, "opencode/demo-free")
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(thread_count)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=15)
+                self.assertEqual(errors, [])
+                expected = thread_count * calls_per_thread
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                day = saved["daily_usage"][runner.today_str()]
+                self.assertEqual(day["total_calls"], expected)
+                self.assertEqual(day["opencode_free_calls"], expected)
+                self.assertEqual(day["by_model"]["opencode/demo-free"], expected)
+                mem_day = state["daily_usage"][runner.today_str()]
+                self.assertEqual(mem_day["total_calls"], expected)
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_log_concurrent_lines_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs = runner.LOGS_DIR
+            runner.LOGS_DIR = t / "logs"
+            try:
+                thread_count = 4
+                lines_per_thread = 5
+                errors: list[BaseException] = []
+                barrier = threading.Barrier(thread_count)
+
+                def worker(idx: int) -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        for j in range(lines_per_thread):
+                            runner.log(f"thread-{idx:02d}-line-{j:02d}")
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 400), mock.patch.dict(
+                    os.environ, {"AO_NO_STDOUT_LOG": "1"}
+                ):
+                    threads = [
+                        threading.Thread(target=worker, args=(i,))
+                        for i in range(thread_count)
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=10)
+                self.assertEqual(errors, [])
+                log_files = [
+                    p
+                    for p in runner.LOGS_DIR.iterdir()
+                    if p.is_file()
+                    and (p.name == "runner.log" or p.name.startswith("runner.log."))
+                    and not p.name.endswith(".lock")
+                ]
+                self.assertTrue(log_files)
+                markers: list[str] = []
+                for path in log_files:
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        match = re.fullmatch(r"\[[^\]]+\] (thread-\d{2}-line-\d{2})", line)
+                        self.assertIsNotNone(match, f"malformed log line: {line!r}")
+                        markers.append(match.group(1))
+                expected = {
+                    f"thread-{idx:02d}-line-{j:02d}"
+                    for idx in range(thread_count)
+                    for j in range(lines_per_thread)
+                }
+                self.assertEqual(len(markers), len(expected))
+                self.assertEqual(set(markers), expected)
+            finally:
+                runner.LOGS_DIR = orig_logs
+
+    def test_update_queue_item_status_concurrent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            count = 12
+            items = [
+                {"task_id": f"task-{idx}", "title": f"Task {idx}", "status": "pending"}
+                for idx in range(count)
+            ]
+            runner.save_json_atomic(qpath, items)
+            proj = {"name": "demo", "branch": "staging"}
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(count)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    runner.update_queue_item_status(
+                        qpath, idx, proj, "done", {"last_error": f"err-{idx}"}
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            updated = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertEqual(len(updated), count)
+            for idx in range(count):
+                self.assertEqual(updated[idx]["task_id"], f"task-{idx}")
+                self.assertEqual(updated[idx]["status"], "done")
+                self.assertEqual(updated[idx]["last_error"], f"err-{idx}")
 
     def test_save_state_merges_daily_usage_and_cooldowns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
