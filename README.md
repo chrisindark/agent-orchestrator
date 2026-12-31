@@ -1,6 +1,6 @@
 # Agent Orchestrator (TokenRouter Orchestrator)
 
-Local, sequential **Queue → Coder → Test Gate → Reviewer → Git Push (`staging`)** loop backed by a serialized queueing & retry proxy (`proxy.py`) so free-tier `HTTP 429` and transient errors wait patiently instead of aborting tasks.
+Local **Queue → Coder → Test Gate → Reviewer → Git Push (`staging`)** loop backed by a serialized queueing & retry proxy (`proxy.py`) so free-tier `HTTP 429` and transient errors wait patiently instead of aborting tasks. It runs sequentially by default (`max_parallel_repos: 1`) and can opt into **one FIFO worker per repo** (`max_parallel_repos > 1` or `0`) so multiple repos progress in parallel while tasks inside any single repo stay strictly serial.
 
 By default, it runs in **queue-only mode** (`"queue_only": true`) so `staging` only receives tasks you explicitly put in `queues/<project>.json`. Roadmap/codebase discovery lives in a separate manual script (`discover.py`) that never edits repos or pushes commits.
 
@@ -58,6 +58,9 @@ python3 discover.py --project echo-gate --count 3 --enqueue
 # Run a single pass without committing/pushing
 python3 runner.py --project echo-gate --once --no-push
 
+# Opt into parallel repos (up to 2 concurrent repo workers; 0 = all enabled)
+python3 runner.py --max-parallel-repos 2
+
 # Bounded run (stops cleanly and tells the watchdog to stop too; exit code 10)
 python3 runner.py --max-tasks 5
 python3 runner.py --prune-logs          # delete expired step logs/patches and exit
@@ -104,6 +107,7 @@ bash -n start.sh stop.sh git_push_staging.sh status.sh
 - **Per-task branch support:** Optional `"branch"` and `"base_branch"` fields per queue item (refuses protected branches `main`/`master`/`production`/`prod`) so reviews and merges can be sequenced by branch.
 - **Deterministic test gate:** Runs each task/project's `test_cmd` before invoking `ao-reviewer`.
 - **Git & secret guard (`git_push_staging.sh`):** Refuses wrong branches, blocked paths (`.env`, keys, `.claude/`, `.repowise/`; `.env.example`/`.env.sample`/`.env.template` templates are allowed), secret regex matches, and rebase conflicts; never force-pushes.
-- **Crash recovery & state locking:** Holds `state/runner.lock` for single-runner execution and `state/state.lock` for concurrent `state.json` safety; reconciles orphaned `in_progress` items on startup, saves `logs/*.patch`, and runs `git stash push -u` instead of losing WIP.
+- **Optional per-repo parallel workers:** `max_parallel_repos` / `--max-parallel-repos` defaults to `1` (fully sequential). Setting `N > 1` runs up to `N` enabled repos concurrently, and `0` runs all enabled repos; each repo has one dedicated FIFO worker thread so same-repo tasks never overlap (no worktree conflicts). LLM HTTP calls still serialize through `proxy.py`'s global `asyncio.Lock`, while `test_cmd`, edits, and git steps overlap across repos.
+- **Crash recovery & state locking:** Holds `state/runner.lock` for single-runner execution (workers are threads inside that one runner process) and `state/state.lock` for concurrent `state.json` safety; reconciles orphaned `in_progress` items on startup, saves `logs/*.patch`, and runs `git stash push -u` instead of losing WIP.
 - **Free-tier guardrails & multi-provider failover:** `proxy.py` blocks non-`-free`/`:free` model IDs on TokenRouter/OpenRouter (`ENFORCE_FREE_ONLY=1`), fails fast into cooldown on hard `429` errors from optional OpenRouter/Groq providers, and `runner.py` caps `opencode/*` fallback calls via `max_opencode_free_calls_per_day` (default `30`).
 - **Pre-flight guards & log hygiene:** pause work when free disk is below `min_free_disk_pct` (checked across the orchestrator and enabled project repos), optionally while on battery (`pause_on_battery`), or once `max_calls_per_day` is reached. `runner.log` rotates at 5 MB × 3 backups (cross-process safe) and per-step logs/patches are pruned by `log_retention_days`.
