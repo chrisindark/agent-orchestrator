@@ -35,6 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterator
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
@@ -62,6 +63,7 @@ _QUEUE_LOCKS_GUARD = threading.Lock()
 _QUEUE_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
 _FALLBACK_POLL_SEC = 1.0
+_STOP_POLL_SEC = 0.25
 EXIT_MAX_TASKS = 10
 _LAST_LOGGED_SKIP: dict[str, str] = {}
 
@@ -80,6 +82,20 @@ def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
         return default if value is None else int(value)
     except (TypeError, ValueError):
         return default
+
+
+def resolve_max_parallel_repos(
+    cfg: dict[str, Any], cli_override: int | None, enabled_count: int
+) -> int:
+    """Resolve effective repo parallelism: 0 means all enabled projects, default 1."""
+    raw = cli_override if cli_override is not None else _cfg_int(cfg, "max_parallel_repos", 1)
+    if raw < 0:
+        raw = 1
+    if enabled_count <= 0:
+        return 1
+    if raw == 0:
+        return enabled_count
+    return min(raw, enabled_count)
 
 
 def _rotate_log_if_needed(log_path: pathlib.Path) -> None:
@@ -975,7 +991,7 @@ def _handle_stop_signal(_signum: int, _frame: Any) -> None:
 
 
 def stop_requested() -> bool:
-    return _STOP_SIGNALED or STOP_SENTINEL.exists()
+    return _STOP_SIGNALED or _STOP_EVENT.is_set() or STOP_SENTINEL.exists()
 
 
 def queue_watch_paths(projects: list[dict[str, Any]], cfg: dict[str, Any]) -> list[pathlib.Path]:
@@ -1060,11 +1076,9 @@ def wait_for_queue_or_stop(
     baseline = queue_snapshot(paths) if watch_queues else ()
 
     if watch_queues and hasattr(select, "kqueue"):
-        pipe_read_fd = -1
         fds: list[int] = []
         kq = None
         try:
-            pipe_read_fd, _ = _get_stop_pipe()
             watch_dirs = _watch_roots(paths + [STATE_PATH])
             evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
             kq = select.kqueue()
@@ -1081,13 +1095,15 @@ def wait_for_queue_or_stop(
                 fd = os.open(str(d), evtonly)
                 fds.append(fd)
                 events.append(select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=flags, fflags=fflags))
-            events.append(select.kevent(pipe_read_fd, filter=select.KQ_FILTER_READ, flags=flags))
             kq.control(events, 0, 0)
             if stop_requested():
                 return True
             if queue_snapshot(paths) != baseline:
                 return False
 
+            # Do NOT register the shared stop pipe with kqueue: multiple worker
+            # threads waiting concurrently would race to read/drain it and could
+            # swallow another waiter's wakeup. Poll the stop state instead.
             while True:
                 if stop_requested():
                     return True
@@ -1095,10 +1111,9 @@ def wait_for_queue_or_stop(
                 if remaining <= 0:
                     return False
                 try:
-                    kq.control(None, 8, min(remaining, 60.0))
+                    kq.control(None, 8, min(remaining, _STOP_POLL_SEC))
                 except InterruptedError:
                     continue
-                _drain_fd(pipe_read_fd)
                 if stop_requested():
                     return True
                 if queue_snapshot(paths) != baseline:
@@ -1652,6 +1667,261 @@ def run_project_cycle(
     return "blocked"
 
 
+class RunCoordinator:
+    """Lock-protected shared state for concurrent per-repo worker threads."""
+
+    def __init__(
+        self,
+        project_names: list[str],
+        *,
+        max_tasks_per_run: int = 0,
+        max_concurrency: int = 1,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.project_names = list(project_names)
+        self.max_tasks_per_run = max(0, int(max_tasks_per_run or 0))
+        self.max_concurrency = max(1, int(max_concurrency or 1))
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._cond = threading.Condition(threading.Lock())
+        self._concurrency = threading.BoundedSemaphore(self.max_concurrency)
+        self._slots_used = 0
+        self._tasks_processed = 0
+        self._limit_reached = False
+        self._dispatch_stopped = False
+        self._statuses: dict[str, str] = {name: "starting" for name in self.project_names}
+
+    @property
+    def tasks_processed(self) -> int:
+        with self._cond:
+            return self._tasks_processed
+
+    @property
+    def limit_reached(self) -> bool:
+        with self._cond:
+            return self._limit_reached
+
+    def should_stop(self) -> bool:
+        return self.stop_event.is_set() or stop_requested() or self.limit_reached
+
+    def stop(self) -> None:
+        with self._cond:
+            self._dispatch_stopped = True
+            self.stop_event.set()
+            self._cond.notify_all()
+
+    def acquire_task_slot(self, timeout: float = 0.25) -> bool:
+        """Reserve permission to run one project cycle.
+
+        Reserving before dispatch guarantees max_tasks_per_run is never overshot
+        by workers starting concurrently; idle/skip cycles release their slot.
+        """
+        while True:
+            with self._cond:
+                if self.stop_event.is_set() or stop_requested() or self._dispatch_stopped:
+                    return False
+                if self.max_tasks_per_run and self._tasks_processed >= self.max_tasks_per_run:
+                    self._limit_reached = True
+                    self._dispatch_stopped = True
+                    self._cond.notify_all()
+                    return False
+                if not self.max_tasks_per_run or self._slots_used < self.max_tasks_per_run:
+                    self._slots_used += 1
+                    return True
+                self._cond.wait(timeout=timeout)
+
+    def finish_task_slot(self, processed: bool) -> None:
+        with self._cond:
+            if processed:
+                self._tasks_processed += 1
+                if self.max_tasks_per_run and self._tasks_processed >= self.max_tasks_per_run:
+                    self._limit_reached = True
+                    self._dispatch_stopped = True
+            else:
+                self._slots_used = max(0, self._slots_used - 1)
+            self._cond.notify_all()
+
+    def acquire_concurrency(self, timeout: float = 0.25) -> bool:
+        while True:
+            if self.stop_event.is_set() or stop_requested() or self.limit_reached:
+                return False
+            if self._concurrency.acquire(timeout=timeout):
+                return True
+
+    def release_concurrency(self) -> None:
+        try:
+            self._concurrency.release()
+        except ValueError:
+            pass
+
+    def set_status(self, name: str, status: str) -> None:
+        with self._cond:
+            self._statuses[name] = status
+            self._cond.notify_all()
+
+    def mark_busy(self, name: str) -> None:
+        self.set_status(name, "busy")
+
+    def mark_idle(self, name: str) -> None:
+        self.set_status(name, "idle")
+
+    def maybe_notify_idle(self, state: dict[str, Any]) -> bool:
+        """Fire the busy->idle desktop notification once all workers are idle."""
+        should_notify = False
+        with self._cond:
+            if not self.project_names:
+                return False
+            if any(self._statuses.get(n, "starting") != "idle" for n in self.project_names):
+                return False
+            with _STATE_MEM_LOCK:
+                if not state.get("idle_notified", False):
+                    state["idle_notified"] = True
+                    should_notify = True
+        if not should_notify:
+            return False
+        notify_macos("Orchestrator", "All enabled repos have no pending tasks.")
+        save_state(state)
+        log("Transitioned busy -> idle; sent desktop notification.")
+        return True
+
+
+def run_repo_worker(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    no_push: bool = False,
+    allow_dirty: bool = False,
+    force_orchestrator: bool = False,
+    once: bool = False,
+    max_tasks_per_run: int = 0,
+    coordinator: RunCoordinator | None = None,
+    guard_paths: list[pathlib.Path] | None = None,
+    watch_queues: bool = True,
+    idle_log_interval_sec: int | None = None,
+) -> list[str]:
+    """Strictly FIFO single-repo worker loop for parallel execution.
+
+    Only this thread runs cycles for `proj`, so no two tasks ever run
+    concurrently inside the same repo. Returns the cycle outcomes it produced.
+    """
+    name = proj["name"]
+    if coordinator is None:
+        coordinator = RunCoordinator(
+            [name], max_tasks_per_run=max_tasks_per_run, max_concurrency=1
+        )
+    if guard_paths is None:
+        guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"])]
+    per_proj_watch = queue_watch_paths([proj], cfg)
+    pause_sec = max(0, _cfg_int(cfg, "pause_between_tasks_sec", 15))
+    wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+    if idle_log_interval_sec is None:
+        idle_log_interval = max(60, _cfg_int(cfg, "idle_log_interval_sec", 3600))
+    else:
+        idle_log_interval = max(60, idle_log_interval_sec)
+
+    outcomes: list[str] = []
+    last_guard_reason = ""
+    last_idle_log_at = 0.0
+    cycles = 0
+
+    while True:
+        if coordinator.should_stop():
+            break
+        if stop_requested():
+            break
+        if once and cycles >= 1:
+            break
+
+        if not dry_run:
+            sync_shared_state_from_disk(state)
+            now_m = time.monotonic()
+            guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
+            if not guard_ok:
+                if guard_reason_key(guard_reason) != guard_reason_key(last_guard_reason) or (
+                    now_m - last_idle_log_at
+                ) >= idle_log_interval:
+                    log(f"Pre-flight guard active ({guard_reason}); pausing worker for {name}.")
+                    last_guard_reason = guard_reason
+                    last_idle_log_at = now_m
+                coordinator.set_status(name, "guarded")
+                if once:
+                    break
+                if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                    break
+                continue
+            last_guard_reason = ""
+
+        if not coordinator.acquire_task_slot():
+            break
+        coordinator.mark_busy(name)
+        if not coordinator.acquire_concurrency():
+            coordinator.finish_task_slot(processed=False)
+            break
+
+        outcome = "error"
+        try:
+            outcome = run_project_cycle(
+                proj,
+                cfg,
+                state,
+                dry_run=dry_run,
+                no_push=no_push,
+                allow_dirty=allow_dirty,
+                force_orchestrator=force_orchestrator,
+            )
+        except Exception as exc:
+            log(f"[{name}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
+        finally:
+            coordinator.release_concurrency()
+
+        processed = outcome in {"done", "blocked"}
+        coordinator.finish_task_slot(processed=processed)
+        outcomes.append(outcome)
+        cycles += 1
+        # Match sequential behavior: force_orchestrator applies to the first pass only.
+        force_orchestrator = False
+
+        if processed:
+            last_idle_log_at = 0.0
+            with _STATE_MEM_LOCK:
+                was_notified = bool(state.get("idle_notified"))
+                if was_notified:
+                    state["idle_notified"] = False
+            if was_notified:
+                save_state(state)
+
+        if outcome in {"idle", "skip"}:
+            coordinator.mark_idle(name)
+            if not once:
+                coordinator.maybe_notify_idle(state)
+        else:
+            coordinator.set_status(name, "paused")
+
+        if once:
+            break
+        if coordinator.limit_reached or coordinator.should_stop():
+            break
+        if stop_requested():
+            log(f"[{name}] Graceful stop requested; worker exiting cleanly.")
+            break
+
+        if outcome in {"idle", "skip"}:
+            now_m = time.monotonic()
+            if (now_m - last_idle_log_at) >= idle_log_interval:
+                log(f"[{name}] No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                last_idle_log_at = now_m
+            if wait_for_queue_or_stop(wait_sec, per_proj_watch, watch_queues=watch_queues):
+                log(f"[{name}] Graceful stop requested during idle sleep; worker exiting cleanly.")
+                break
+        else:
+            if pause_sec > 0 and wait_for_queue_or_stop(pause_sec, [], watch_queues=False):
+                log(f"[{name}] Graceful stop requested during task pause; worker exiting cleanly.")
+                break
+
+    return outcomes
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(CONFIG_PATH))
@@ -1670,6 +1940,12 @@ def main() -> int:
         type=int,
         default=None,
         help="Maximum number of completed/blocked tasks to process in this run (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--max-parallel-repos",
+        type=int,
+        default=None,
+        help="Max enabled repos processed concurrently (0 = all enabled projects; default config max_parallel_repos=1)",
     )
     parser.add_argument(
         "--prune-logs",
@@ -1734,6 +2010,7 @@ def main() -> int:
     if not projects:
         log("No enabled projects in projects.json.")
         return 0
+    effective_parallel = resolve_max_parallel_repos(cfg, args.max_parallel_repos, len(projects))
     watch_paths = queue_watch_paths(projects, cfg)
     guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"]) for proj in projects]
 
@@ -1744,6 +2021,74 @@ def main() -> int:
         last_prune_at = time.monotonic()
         if removed:
             log(f"Startup log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
+
+    if not args.dry_run and effective_parallel > 1:
+        while True:
+            if stop_requested():
+                log("Graceful stop requested; exiting cleanly before starting workers.")
+                return 0
+            sync_shared_state_from_disk(state)
+            guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
+            if guard_ok:
+                break
+            log(f"Pre-flight guard active ({guard_reason}); pausing pass.")
+            if args.once:
+                log("Pre-flight guard active with --once; exiting without running tasks.")
+                return 1
+            if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                log("Graceful stop requested during guard sleep; exiting cleanly.")
+                return 0
+
+        coordinator = RunCoordinator(
+            [proj["name"] for proj in projects],
+            max_tasks_per_run=max_tasks_per_run,
+            max_concurrency=effective_parallel,
+        )
+        worker_kwargs = dict(
+            dry_run=False,
+            no_push=args.no_push,
+            allow_dirty=args.allow_dirty,
+            force_orchestrator=args.force_orchestrator,
+            max_tasks_per_run=max_tasks_per_run,
+            coordinator=coordinator,
+            guard_paths=guard_paths,
+            watch_queues=watch_queues,
+            idle_log_interval_sec=idle_log_interval_sec,
+        )
+        if args.once:
+            def _run_once(proj: dict[str, Any]) -> list[str]:
+                return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
+
+            with ThreadPoolExecutor(max_workers=effective_parallel) as pool:
+                futures = [pool.submit(_run_once, proj) for proj in projects]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        log(f"Parallel --once worker error: {type(exc).__name__}: {exc}")
+            if coordinator.limit_reached:
+                log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
+                return EXIT_MAX_TASKS
+            return 0
+
+        worker_threads: list[threading.Thread] = []
+        for proj in projects:
+            def _run_worker(p: dict[str, Any] = proj) -> None:
+                try:
+                    run_repo_worker(p, cfg, state, once=False, **worker_kwargs)
+                except Exception as exc:
+                    log(f"[{p['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+
+            th = threading.Thread(target=_run_worker, name=f"repo-worker-{proj['name']}")
+            worker_threads.append(th)
+        for th in worker_threads:
+            th.start()
+        for th in worker_threads:
+            th.join()
+        if coordinator.limit_reached:
+            log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
+            return EXIT_MAX_TASKS
+        return 0
 
     tasks_processed = 0
     last_idle_log_at = 0.0
