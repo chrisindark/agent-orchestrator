@@ -1081,5 +1081,191 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
 
 
+class TestDependencyGatingAndRequeue(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.queues = self.tmp / "queues"
+        self.queues.mkdir()
+        self.queue_path = self.queues / "demo.json"
+        self.state_path = self.tmp / "state" / "state.json"
+        self.orig = (runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH)
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = self.state_path
+        runner.STATE_LOCK_PATH = self.state_path.with_name("state.lock")
+        runner._LAST_LOGGED_SKIP.clear()
+
+    def tearDown(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = self.orig
+        runner._LAST_LOGGED_SKIP.clear()
+
+    def _proj(self) -> dict[str, object]:
+        return {"name": "demo", "path": str(self.tmp / "repo"), "branch": "staging"}
+
+    def _write_queue(self, items: list[dict[str, object]]) -> None:
+        self.queue_path.write_text(json.dumps(items), encoding="utf-8")
+
+    def test_normalize_task_preserves_depends_on_and_legacy_entries(self) -> None:
+        proj = self._proj()
+        nt = runner.normalize_task(
+            {"task_id": "child", "title": "Child", "depends_on": ["First Task", "first-task", "Other/Task!"]},
+            proj,
+        )
+        self.assertEqual(nt["depends_on"], ["first-task", "other-task"])
+        legacy = runner.normalize_task({"task_id": "legacy", "title": "Legacy"}, proj)
+        self.assertEqual(legacy["depends_on"], [])
+        shorthand = runner.normalize_task("Plain string task", proj)
+        self.assertEqual(shorthand["depends_on"], [])
+
+    def test_pop_skips_unmet_dependencies_and_unlocks_when_done(self) -> None:
+        proj = self._proj()
+        items: list[dict[str, object]] = [
+            {"task_id": "child", "title": "Child", "status": "pending", "depends_on": ["parent"]},
+            {"task_id": "parent", "title": "Parent", "status": "pending"},
+        ]
+        self._write_queue(items)
+        popped = runner.pop_next_queued_task(self.queue_path, proj, {"completed": [], "blocked": []})
+        self.assertIsNotNone(popped)
+        assert popped is not None
+        idx, nt, _ = popped
+        self.assertEqual((idx, nt["task_id"]), (1, "parent"))
+
+        # Satisfied via state completed.
+        popped = runner.pop_next_queued_task(
+            self.queue_path, proj, {"completed": [{"task_id": "parent"}], "blocked": []}
+        )
+        assert popped is not None
+        self.assertEqual(popped[1]["task_id"], "child")
+
+        # Satisfied via a queue item marked done.
+        self._write_queue(
+            [
+                {"task_id": "parent", "title": "Parent", "status": "done"},
+                {"task_id": "child", "title": "Child", "status": "pending", "depends_on": ["parent"]},
+            ]
+        )
+        popped = runner.pop_next_queued_task(self.queue_path, proj, {"completed": [], "blocked": []})
+        assert popped is not None
+        self.assertEqual(popped[1]["task_id"], "child")
+
+    def test_pop_handles_blocked_missing_and_self_dependencies(self) -> None:
+        proj = self._proj()
+        self._write_queue(
+            [
+                {"task_id": "blocked-parent", "title": "Blocked", "status": "blocked"},
+                {"task_id": "blocked-child", "title": "BC", "status": "pending", "depends_on": ["blocked-parent"]},
+                {"task_id": "missing-child", "title": "MC", "status": "pending", "depends_on": ["does-not-exist"]},
+                {"task_id": "self-child", "title": "SC", "status": "pending", "depends_on": ["self-child"]},
+            ]
+        )
+        with mock.patch.object(runner, "log") as log_mock:
+            popped = runner.pop_next_queued_task(self.queue_path, proj, {"completed": [], "blocked": []})
+        self.assertIsNone(popped)
+        messages = "\n".join(str(call.args[0]) for call in log_mock.call_args_list)
+        self.assertIn("blocked-parent (blocked)", messages)
+        self.assertIn("does-not-exist (missing)", messages)
+        self.assertIn("self-child (self-dependency)", messages)
+
+    def test_requeue_cli_resets_blocked_task_without_proxy_or_llm(self) -> None:
+        repo_path = self.tmp / "repo"
+        repo_path.mkdir()
+        (repo_path / "tasks.json").write_text("[]\n", encoding="utf-8")
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "task-one",
+                        "title": "Task One",
+                        "status": "blocked",
+                        "last_error": "checkout boom",
+                    },
+                    {"task_id": "already-pending", "title": "Pending", "status": "pending"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:task-one",
+                        "completed": [],
+                        "blocked": [
+                            {"task_id": "task-one", "issues": ["checkout boom"]},
+                            {"task_id": "other-blocked", "issues": ["other"]},
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        cfg_path = self.tmp / "projects.json"
+        cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self._proj()]}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "demo", "--requeue", "task-one"]),
+            mock.patch.object(runner, "wait_for_proxy", side_effect=AssertionError("proxy should not start")),
+            mock.patch.object(runner, "invoke_opencode", side_effect=AssertionError("LLM should not be called")),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(runner, "log") as log_mock,
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("REQUEUED task 'task-one'" in str(c.args[0]) for c in log_mock.call_args_list))
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertEqual(queued[0]["previous_error"], "checkout boom")
+        self.assertNotIn("last_error", queued[0])
+        self.assertEqual(queued[1]["status"], "pending")
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        blocked = saved["projects"]["demo"]["blocked"]
+        self.assertEqual([b["task_id"] for b in blocked], ["other-blocked"])
+
+        # Requeue an in_progress task preserves issues metadata as previous_error.
+        self.queue_path.write_text(
+            json.dumps([{"task_id": "running-one", "title": "Running", "status": "in_progress", "issues": ["needs work"]}]),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "demo", "--requeue", "running-one"]),
+            mock.patch.object(runner, "wait_for_proxy", side_effect=AssertionError("proxy should not start")),
+            mock.patch.object(runner, "invoke_opencode", side_effect=AssertionError("LLM should not be called")),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(runner, "log"),
+        ):
+            rc2 = runner.main()
+        self.assertEqual(rc2, 0)
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "pending")
+        self.assertEqual(queued2[0]["previous_error"], ["needs work"])
+        self.assertNotIn("issues", queued2[0])
+
+    def test_requeue_cli_missing_project_or_task_returns_nonzero(self) -> None:
+        cfg_path = self.tmp / "projects.json"
+        cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self._proj()]}),
+            encoding="utf-8",
+        )
+        self._write_queue([{"task_id": "known-task", "title": "Known", "status": "blocked"}])
+        with (
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(runner, "log") as log_mock,
+        ):
+            with mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "missing", "--requeue", "known-task"]):
+                rc_missing_project = runner.main()
+            with mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "demo", "--requeue", "missing-task"]):
+                rc_missing_task = runner.main()
+        self.assertEqual(rc_missing_project, 2)
+        self.assertEqual(rc_missing_task, 1)
+        messages = "\n".join(str(call.args[0]) for call in log_mock.call_args_list)
+        self.assertIn("project 'missing' not found", messages)
+        self.assertIn("task 'missing-task' not found", messages)
+
+
 if __name__ == "__main__":
     unittest.main()

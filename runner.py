@@ -193,6 +193,19 @@ def state_lock() -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def queue_lock(qpath: pathlib.Path) -> Iterator[None]:
+    """Serialize read-modify-write access to a queue file across runner processes."""
+    lock_path = qpath.with_name(qpath.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _parse_total_calls(entry: Any) -> int:
     if not isinstance(entry, dict):
         return 0
@@ -542,6 +555,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
             "instructions": title,
             "acceptance_criteria": [],
             "files_to_check": [],
+            "depends_on": [],
             "test_cmd": proj.get("test_cmd", ""),
             "branch": "",
             "base_branch": default_branch,
@@ -549,12 +563,18 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         }
     title = str(entry.get("title") or entry.get("task_id") or "task").strip()
     tid = slugify_task_id(str(entry.get("task_id") or title))
+    depends_on: list[str] = []
+    for raw_dep in _to_str_list(entry.get("depends_on")):
+        dep = slugify_task_id(raw_dep)
+        if dep and dep not in depends_on:
+            depends_on.append(dep)
     return {
         "task_id": tid,
         "title": title,
         "instructions": str(entry.get("instructions") or title),
         "acceptance_criteria": _to_str_list(entry.get("acceptance_criteria")),
         "files_to_check": _to_str_list(entry.get("files_to_check")),
+        "depends_on": depends_on,
         "test_cmd": str(entry.get("test_cmd") or proj.get("test_cmd") or "").strip(),
         "branch": str(entry.get("branch") or "").strip(),
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
@@ -570,11 +590,106 @@ def pop_next_queued_task(
     items = load_queue(qpath)
     completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
     blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
-    for idx, raw in enumerate(items):
-        nt = normalize_task(raw, proj)
-        if nt["status"] == "pending" and nt["task_id"] not in completed_ids and nt["task_id"] not in blocked_ids:
-            return idx, nt, items
+    normalized = [normalize_task(raw, proj) for raw in items]
+    done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
+    items_by_id: dict[str, dict[str, Any]] = {}
+    for nt in normalized:
+        items_by_id.setdefault(nt["task_id"], nt)
+    name = proj.get("name", "?")
+    for idx, nt in enumerate(normalized):
+        if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
+            continue
+        deps = nt.get("depends_on") or []
+        if deps:
+            unmet: list[str] = []
+            for dep in deps:
+                if dep in done_ids:
+                    continue
+                if dep == nt["task_id"]:
+                    unmet.append(f"{dep} (self-dependency)")
+                    continue
+                dep_item = items_by_id.get(dep)
+                dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
+                if dep in blocked_ids or dep_status == "blocked":
+                    unmet.append(f"{dep} (blocked)")
+                elif dep_item is None:
+                    unmet.append(f"{dep} (missing)")
+                else:
+                    unmet.append(f"{dep} ({dep_status or 'pending'})")
+            if unmet:
+                detail = ", ".join(unmet)
+                log_key = f"depends:{name}:{nt['task_id']}"
+                if _LAST_LOGGED_SKIP.get(log_key) != detail:
+                    _LAST_LOGGED_SKIP[log_key] = detail
+                    log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+                continue
+        return idx, nt, items
     return None
+
+
+def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int:
+    """Reset a blocked/in_progress queue task to pending and clear state blocked entry."""
+    name = proj["name"]
+    raw_target = str(task_id).strip()
+    target = slugify_task_id(raw_target)
+    qpath = resolve_queue_path(proj, cfg)
+    with state_lock(), queue_lock(qpath):
+        if not qpath.exists():
+            log(f"[{name}] ERROR: cannot requeue '{task_id}': queue file not found: {qpath}")
+            return 1
+        try:
+            items = load_queue(qpath)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            log(f"[{name}] ERROR: cannot read queue {qpath}: {exc}")
+            return 1
+        match_idx: int | None = None
+        matched: dict[str, Any] | None = None
+        for idx, raw in enumerate(items):
+            nt = normalize_task(raw, proj)
+            if nt["task_id"] == target:
+                match_idx, matched = idx, nt
+                break
+        if match_idx is None or matched is None:
+            log(f"[{name}] ERROR: task '{task_id}' not found in queue {qpath}")
+            return 1
+        old_status = matched["status"]
+        if old_status not in {"blocked", "in_progress", "pending"}:
+            log(f"[{name}] ERROR: task '{matched['task_id']}' has status '{old_status}' and cannot be requeued")
+            return 1
+        raw_item = items[match_idx]
+        item = dict(raw_item) if isinstance(raw_item, dict) else {}
+        item.update(matched)
+        previous_error = item.get("last_error")
+        if previous_error in (None, "", []):
+            previous_issues = item.get("issues")
+            if previous_issues not in (None, "", []):
+                previous_error = previous_issues
+        if previous_error not in (None, "", []):
+            item["previous_error"] = previous_error
+        item.pop("last_error", None)
+        item.pop("issues", None)
+        item["status"] = "pending"
+        item["updated_at"] = now_iso()
+        items[match_idx] = item
+        save_queue(qpath, items)
+
+        state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        projects_state = state.setdefault("projects", {})
+        pstate = projects_state.setdefault(name, {"completed": [], "blocked": []})
+        blocked = pstate.get("blocked")
+        if isinstance(blocked, list):
+            def _matches(entry: Any) -> bool:
+                if not isinstance(entry, dict):
+                    return False
+                entry_tid = entry.get("task_id")
+                if entry_tid is None:
+                    return False
+                entry_str = str(entry_tid)
+                return entry_str == raw_target or slugify_task_id(entry_str) == target
+            pstate["blocked"] = [b for b in blocked if not _matches(b)]
+        save_json_atomic(STATE_PATH, state)
+    log(f"[{name}] REQUEUED task '{target}' ({old_status} -> pending); removed from state blocked list")
+    return 0
 
 
 def update_queue_item_status(
@@ -1560,6 +1675,11 @@ def main() -> int:
         action="store_true",
         help="Delete expired per-step logs and patch files from logs/ and exit",
     )
+    parser.add_argument(
+        "--requeue",
+        metavar="TASK_ID",
+        help="Reset a blocked/in_progress task to pending for --project NAME and exit (no proxy/LLM needed)",
+    )
     args = parser.parse_args()
 
     cfg = load_json(pathlib.Path(args.config), {})
@@ -1571,6 +1691,16 @@ def main() -> int:
         removed = prune_old_logs(LOGS_DIR, retention_days)
         log(f"Pruned {removed} expired log/patch file(s) older than {retention_days} day(s) from {LOGS_DIR}.")
         return 0
+
+    if args.requeue:
+        if not args.project:
+            log("ERROR: --requeue requires --project NAME")
+            return 2
+        matches = [p for p in cfg.get("projects", []) if p.get("name") == args.project]
+        if not matches:
+            log(f"ERROR: project '{args.project}' not found in {args.config}")
+            return 2
+        return requeue_task(matches[0], cfg, args.requeue)
 
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)

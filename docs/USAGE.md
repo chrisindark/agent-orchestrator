@@ -38,7 +38,7 @@ cp projects.example.json projects.json
 
 # 5. Create a queue file for an enabled project
 cp queues/_template.json queues/my-project.json
-# Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch")
+# Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch"/"depends_on")
 
 # 6. Sanity-check without calling any LLM
 python3 preview.py
@@ -79,8 +79,13 @@ python3 runner.py --project echo-gate --once                # Execute one task a
 python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
 python3 runner.py --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
 python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
+python3 runner.py --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
 python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
+
+Queue items may include `"depends_on": ["other-task-id"]`. `runner.py` only pops a pending task once every listed dependency is `done` (in `state.json` `completed` or as a `"status": "done"` queue item); unmet, blocked, missing, or self-referential dependencies are skipped with a waiting log line, and `preview.py` prints `(waiting on: ...)` next to gated tasks. Queues that omit `depends_on` are unaffected.
+
+`--requeue TASK_ID` (always with `--project NAME`) resets a `blocked` or `in_progress` queue item back to `pending`, preserves its prior error as `previous_error`, removes the task ID from the project's state `blocked` list, and exits 0 without starting the proxy or calling any LLM. It exits non-zero if the project or task ID is not found.
 
 ### Maintenance & Disk Cleanup
 
@@ -128,7 +133,7 @@ Usually called automatically by `runner.py`, but runnable directly:
 - **`SKIP: working tree is dirty`:** Commit or stash manual edits in the target repo before running `runner.py`.
 - **`SKIP: on branch 'X', expected 'staging'`:** Switch the repo to `staging` (or update `"branch"` in `projects.json`).
 - **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.; `.env.example`/`.env.sample`/`.env.template` are exempt) or secret regex matches, or resolve rebase conflicts manually in the target repo.
-- **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons.
+- **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons. After fixing or deciding to retry, run `python3 runner.py --project <name> --requeue <task_id>`.
 - **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
 - **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.
 - **Re-running a previously completed/blocked `task_id`:** Remove its entry from `completed`/`blocked` in `state/state.json` or give the queue item a new `task_id`.

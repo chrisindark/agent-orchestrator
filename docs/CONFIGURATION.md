@@ -92,6 +92,9 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
     "files_to_check": [
       "tests/"
     ],
+    "depends_on": [
+      "example-add-health-endpoint"
+    ],
     "test_cmd": "",
     "branch": "",
     "base_branch": "",
@@ -101,10 +104,11 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
 ```
 
 - `task_id` is slugified (`[a-zA-Z0-9_-]`, lowercase, max 48 chars).
+- Optional `depends_on` is a list of task IDs (each slugified and deduplicated) that must be `done` before this task can be popped. A dependency counts as satisfied when its ID appears in `state/state.json` `completed` or its queue entry has `"status": "done"`. Pending tasks with unmet dependencies are skipped (and `runner.py` logs a rate-limited waiting message); self-dependencies, missing dependency IDs, and dependencies on blocked tasks are treated as unmet without crashing. Queues without `depends_on` behave exactly as before.
 - Optional `branch` targets a specific branch for this task (e.g., `feat/payments` or `test/self-suite`). Protected branches (`main`, `master`, `production`, `prod`) are refused as per-task overrides.
 - Optional `base_branch` specifies where to branch from when `branch` does not yet exist locally or on `origin` (defaults to the project's configured `branch`, usually `staging`). After pushing or stashing on a task branch, `runner.py` switches cleanly back to the project's default branch.
 - If `test_cmd` is empty or omitted, the project's default `test_cmd` is used.
-- `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`.
+- `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`. A `blocked` or `in_progress` task can be reset to `pending` with `python3 runner.py --project <name> --requeue <task_id>` (stores prior error under `previous_error` and removes the task from the project's state `blocked` list).
 - `discover.py --enqueue` also attaches `"source": "discovery"`, `"discovered_at"`, and `"rationale"` (when provided by `ao-orchestrator`).
 - Items whose `task_id` already appears in `state/state.json` `completed` or `blocked` lists are skipped even if marked `pending`.
 
