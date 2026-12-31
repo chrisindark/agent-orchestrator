@@ -56,7 +56,15 @@ python3 preview.py                       # Enabled projects
 python3 preview.py --all                 # Include disabled projects
 python3 preview.py --project echo-gate   # One project
 python3 preview.py --discover            # Read-only ao-orchestrator preview on empty queues (requires proxy)
+python3 preview.py --hygiene             # Read-only audit of leftover ao stashes & extra local branches
+python3 preview.py --hygiene --all --json
 ```
+
+`--hygiene` is strictly read-only (0 LLM calls) and never modifies git state. Per repo it lists
+stashes matching `ao-interrupted-*` / `ao-blocked-*` and local branches other than
+`main`/`master`/`staging`/`production`/`prod` and the project's configured branch. Missing or
+non-git repo paths are reported gracefully as empty. `./status.sh` includes this report under
+`=== REPO HYGIENE ===`.
 
 ### `discover.py` — Manual on-demand task discovery
 
@@ -100,7 +108,7 @@ du -sh ~/.local/share/opencode/*
 ./start.sh                                 # Start proxy (if stopped) + watchdog loop running runner.py
 ./start.sh --project echo-gate             # Same, passing extra args through to runner.py
 ./start.sh --max-tasks 5                   # One bounded batch; watchdog exits when runner exits 10
-./status.sh                                # Show proxy /health, PID status, state.json summary, recent runner log
+./status.sh                                # Show proxy /health, PID status, state.json summary, repo hygiene, recent runner log
 ./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
 ./stop.sh --no-wait                        # Request graceful stop and return immediately
 ./stop.sh --force                          # Kill watchdog + runner + child opencode tree (next start auto-recovers)

@@ -50,6 +50,8 @@ python3 runner.py --dry-run
 # Inspect queues & next action (0 LLM calls)
 python3 preview.py
 python3 preview.py --all
+python3 preview.py --hygiene          # Read-only leftover ao stashes / extra local branches audit
+python3 preview.py --hygiene --json
 
 # Discover candidate tasks manually (read-only on repos, never pushes)
 python3 discover.py --project echo-gate
