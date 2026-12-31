@@ -1,68 +1,84 @@
-# TokenRouter Orchestrator
+# Agent Orchestrator (TokenRouter Orchestrator)
 
-Sequential **Queue/Orchestrator → Coder → Test Gate → Reviewer → Git Push (`staging`)** loop backed by a local queueing & retry proxy (`proxy.py`) so HTTP 429 and transient errors wait patiently instead of stopping work.
+Local, sequential **Queue → Coder → Test Gate → Reviewer → Git Push (`staging`)** loop backed by a serialized queueing & retry proxy (`proxy.py`) so free-tier `HTTP 429` and transient errors wait patiently instead of aborting tasks.
 
-## Components
+By default, it runs in **queue-only mode** (`"queue_only": true`) so `staging` only receives tasks you explicitly put in `queues/<project>.json`. Roadmap/codebase discovery lives in a separate manual script (`discover.py`) that never edits repos or pushes commits.
 
-- `proxy.py` — Local OpenAI-compatible proxy on `http://127.0.0.1:47821/v1`:
-  - Loads `TOKENROUTER_API_KEY` from `.env` (never committed).
-  - Serializes requests (`asyncio.Lock`) + `MIN_INTERVAL_SEC` spacing (default `4.0s`).
-  - Retries `408, 429, 500, 502, 503, 504` and network errors forever (`MAX_ATTEMPTS=0`) with exponential backoff + jitter honoring `Retry-After`.
-  - Fails fast on `400/401/403/404/422`.
-  - `ENFORCE_FREE_ONLY=1` guard blocks any model ID that does not end in `-free`.
-  - Live metrics at `GET http://127.0.0.1:47821/health`.
-- `~/.config/opencode/agents/tr-{orchestrator,coder,reviewer}.md` — Primary OpenCode agents.
-- `projects.json` — Enabled/disabled repos, `staging` branch, test commands, model chain, `max_opencode_free_calls_per_day`, and `idle_recheck_sec`.
-- `queues/<project>.json` — Optional **exact FIFO task queue** per project (copy format from `queues/_template.json`). Keeping queues here avoids polluting each repo's `git status`. You can also set `"tasks_file"` per project in `projects.json`, or place a `tasks.json` in a repo root.
-- `preview.py` — Shows queued tasks and the exact next action per project **without calling any LLM** (pass `--discover` to query `tr-orchestrator` read-only on empty queues).
-- `git_push_staging.sh` — Deterministic commit & push guard (refuses non-`staging` branches, blocks `.env`/secrets/keys/local agent files, never force-pushes).
-- `runner.py` — Persistent task loop with state tracking (`state/state.json`), patch backups + `git stash -u` on blocked tasks, `idle_none` caching, one-shot macOS banner notifications on busy → idle, and logs (`logs/`).
-
-## Task Selection & Idle Behavior
-
-1. **Exact FIFO queue first:** If `queues/<project>.json` (or `tasks_file` / `<repo>/tasks.json`) has any `status: "pending"` item, `runner.py` pops the first one directly—zero LLM interpretation, exact order.
-2. **Roadmap fallback:** Only when the queue is empty does `runner.py` invoke `tr-orchestrator` on the repo's roadmap/priorities docs.
-3. **Zero pointless idle calls:** When `tr-orchestrator` returns `action: "NONE"`, `runner.py` records the repo's `HEAD` commit and planning-doc signature (`idle_head`, `idle_docs_sig`) and **skips calling `tr-orchestrator`** on later polls until:
-   - you add a `pending` task to `queues/<project>.json`, or
-   - a new commit lands on `HEAD`, or
-   - a roadmap/priorities file changes, or
-   - `idle_recheck_sec` elapses (default `0` = wait indefinitely), or
-   - you pass `--force-orchestrator`.
-4. **One-shot macOS notification:** On the transition from busy → idle (when no enabled repos have pending work), `runner.py` fires a single macOS notification banner and sets `idle_notified: true` in `state/state.json`. Completing a task resets it to `false`.
-
-## Commands
-
-```bash
-# Preview task queues and next task for enabled repos (0 LLM calls)
-python3 /Users/christopherpaul/projects/agent-orchestrator/preview.py
-
-# Include disabled repos too
-python3 /Users/christopherpaul/projects/agent-orchestrator/preview.py --all
-
-# Preview what tr-orchestrator would pick on empty queues (read-only LLM call)
-python3 /Users/christopherpaul/projects/agent-orchestrator/preview.py --discover
-
-# Dry run check (no LLM calls)
-python3 /Users/christopherpaul/projects/agent-orchestrator/runner.py --dry-run
-
-# Single pass on one project without pushing (good first test)
-python3 /Users/christopherpaul/projects/agent-orchestrator/runner.py --project echo-gate --once --no-push
-
-# Force re-check of repos cached as idle_none
-python3 /Users/christopherpaul/projects/agent-orchestrator/runner.py --force-orchestrator --once --no-push
-
-# Start proxy + continuous watchdog loop in background
-/Users/christopherpaul/projects/agent-orchestrator/start.sh
-
-# Monitor health, active task, and logs
-/Users/christopherpaul/projects/agent-orchestrator/status.sh
-
-# Stop watchdog (keep proxy for OpenCode Desktop) / stop both
-/Users/christopherpaul/projects/agent-orchestrator/stop.sh
-/Users/christopherpaul/projects/agent-orchestrator/stop.sh --all
+```text
+queues/<project>.json (FIFO)  ◄── discover.py --enqueue (manual, read-only)
+            │
+            ▼
+        runner.py ──► ao-coder ──► test_cmd ──► ao-reviewer ──► git_push_staging.sh
+            │                                                       │
+            ▼                                                       ▼
+  proxy.py (127.0.0.1:47821)                                 origin/staging
+  • serialized asyncio.Lock + retry/backoff
+  • ENFORCE_FREE_ONLY=1 guard + token usage /health
 ```
 
-## Using with Antigravity & OpenCode Free Fallbacks
+## Quick Start
 
-- **Antigravity (AGY):** Reserved for **zero-background-usage** planning and PR review so you don't burn AGY's 5-hour or weekly quota on continuous loops.
-- **OpenCode Free fallbacks:** `opencode/deepseek-v4.1-flash-free` is capped at `max_opencode_free_calls_per_day` (default `30`) in `projects.json`.
+```bash
+# 1. Create virtualenv and install proxy deps
+python3 -m venv .venv
+.venv/bin/pip install fastapi uvicorn httpx python-dotenv
+
+# 2. Configure API key and target repositories
+cp .env.example .env                    # set TOKENROUTER_API_KEY
+cp projects.example.json projects.json  # set repo paths, branch, test_cmd, enabled
+
+# 3. Queue a task for a project
+cp queues/_template.json queues/my-project.json
+
+# 4. Preview & dry-run (0 LLM calls)
+python3 preview.py
+python3 runner.py --dry-run
+
+# 5. Start background proxy + watchdog loop
+./start.sh
+./status.sh
+```
+
+> Works on **macOS and Linux** (Windows is unsupported). Copy the bundled agent templates once with `cp agents/ao-*.md ~/.config/opencode/agents/`. `OPENCODE_BIN` is auto-detected from `PATH` (falling back to `~/.opencode/bin/opencode`). See [docs/USAGE.md](docs/USAGE.md) for full setup and troubleshooting.
+
+## Common Commands
+
+```bash
+# Inspect queues & next action (0 LLM calls)
+python3 preview.py
+python3 preview.py --all
+
+# Discover candidate tasks manually (read-only on repos, never pushes)
+python3 discover.py --project echo-gate
+python3 discover.py --project echo-gate --count 3 --enqueue
+
+# Run a single pass without committing/pushing
+python3 runner.py --project echo-gate --once --no-push
+
+# Lifecycle
+./start.sh                    # start proxy + watchdog loop (passes extra args to runner.py)
+./status.sh                   # proxy /health, PIDs, state summary, recent logs
+./stop.sh                     # graceful stop (finish active task, keep proxy running)
+./stop.sh --force             # immediate stop (next start auto-recovers & stashes WIP)
+./stop.sh --all               # graceful stop + stop proxy
+```
+
+## Documentation
+
+| Doc | Contents |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | Documentation index and fast orientation |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System components, execution flow, proxy internals, locking, crash recovery, and git guardrails |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every `.env` var, `projects.json` option, queue task schema, and `GET /health` field |
+| [docs/USAGE.md](docs/USAGE.md) | Setup guide, CLI reference, solo-dev workflow, and troubleshooting |
+| [docs/limitations.md](docs/limitations.md) | Intentional boundaries, operational caveats, and known gaps |
+| [docs/adr/README.md](docs/adr/README.md) | Architectural Decision Records (`0001`–`0003`) |
+
+## Key Safety Features
+
+- **Queue-only default (`queue_only: true`):** Stops at `idle_queue_empty` (with a one-shot macOS/Linux desktop banner) instead of churning unsolicited commits onto `staging`.
+- **Per-task branch support:** Optional `"branch"` and `"base_branch"` fields per queue item (refuses protected branches `main`/`master`/`production`/`prod`) so reviews and merges can be sequenced by branch.
+- **Deterministic test gate:** Runs each task/project's `test_cmd` before invoking `ao-reviewer`.
+- **Git & secret guard (`git_push_staging.sh`):** Refuses wrong branches, blocked paths (`.env`, keys, `.claude/`, `.repowise/`), secret regex matches, and rebase conflicts; never force-pushes.
+- **Crash recovery & state locking:** Holds `state/runner.lock` for single-runner execution and `state/state.lock` for concurrent `state.json` safety; reconciles orphaned `in_progress` items on startup, saves `logs/*.patch`, and runs `git stash push -u` instead of losing WIP.
+- **Free-tier guardrails & multi-provider failover:** `proxy.py` blocks non-`-free`/`:free` model IDs on TokenRouter/OpenRouter (`ENFORCE_FREE_ONLY=1`), fails fast into cooldown on hard `429` errors from optional OpenRouter/Groq providers, and `runner.py` caps `opencode/*` fallback calls via `max_opencode_free_calls_per_day` (default `30`).

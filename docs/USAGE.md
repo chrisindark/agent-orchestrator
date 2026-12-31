@@ -1,0 +1,115 @@
+# Usage & Setup Guide
+
+## Prerequisites
+
+- **OS:** macOS or Linux (Windows is unsupported).
+- **Python 3.10+** with a virtual environment containing `fastapi`, `uvicorn`, `httpx`, and `python-dotenv` (installed in `.venv/`).
+- **OpenCode CLI** installed (auto-detected from `PATH`, falling back to `~/.opencode/bin/opencode`, or override via `OPENCODE_BIN`).
+- **OpenCode agent definitions:** copy the bundled templates from `agents/` into `~/.config/opencode/agents/`:
+  - `ao-orchestrator.md` (read-only task selector returning strict JSON)
+  - `ao-coder.md` (focused single-task implementer; never commits/pushes)
+  - `ao-reviewer.md` (read-only diff reviewer returning `APPROVED` / `CHANGES_REQUESTED` JSON)
+- **OpenCode provider config** pointing `tokenrouter-local/*` at `http://127.0.0.1:47821/v1` (and optionally extra providers at `http://127.0.0.1:47821/providers/openrouter/v1` or `http://127.0.0.1:47821/providers/groq/v1`).
+- **Target git repositories** with an `origin` remote and a clean `staging` branch (or whatever `branch` you configure in `projects.json`).
+- **Optional Linux desktop notifications:** `notify-send` (`libnotify`). On headless Linux servers, notifications are skipped silently.
+
+## First-Time Setup
+
+```bash
+# 1. Create virtualenv and install proxy dependencies
+python3 -m venv .venv
+.venv/bin/pip install fastapi uvicorn httpx python-dotenv
+
+# 2. Install bundled OpenCode agent templates
+mkdir -p ~/.config/opencode/agents
+cp agents/ao-*.md ~/.config/opencode/agents/
+
+# 3. Configure API key(s) and retry settings
+cp .env.example .env
+# Edit .env and set TOKENROUTER_API_KEY=... (and optionally OPENROUTER_API_KEY / GROQ_API_KEY)
+
+# 4. Configure target repositories
+cp projects.example.json projects.json
+# Edit projects.json: update paths, branch, test_cmd, and enabled flags
+
+# 5. Create a queue file for an enabled project
+cp queues/_template.json queues/my-project.json
+# Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch")
+
+# 6. Sanity-check without calling any LLM
+python3 preview.py
+python3 runner.py --dry-run
+```
+
+> `OPENCODE_BIN` is auto-detected from `PATH`, falling back to `~/.opencode/bin/opencode`. Set `OPENCODE_BIN` explicitly if `opencode` is installed elsewhere.
+
+## CLI Reference
+
+### `preview.py` — Inspect queues (0 LLM calls by default)
+
+```bash
+python3 preview.py                       # Enabled projects
+python3 preview.py --all                 # Include disabled projects
+python3 preview.py --project echo-gate   # One project
+python3 preview.py --discover            # Read-only ao-orchestrator preview on empty queues (requires proxy)
+```
+
+### `discover.py` — Manual on-demand task discovery
+
+Never edits target repositories, never commits, and never pushes. Requires the proxy running.
+
+```bash
+python3 discover.py --project echo-gate                     # Print 1 suggested task (read-only)
+python3 discover.py --project echo-gate --count 3           # Print up to 3 distinct suggestions
+python3 discover.py --project echo-gate --count 3 --enqueue # Append suggestions to queues/echo-gate.json as pending
+python3 discover.py --project nexestate --json              # Machine-readable JSON on stdout (logs go to stderr)
+python3 discover.py --all                                   # Scan all projects including disabled ones
+```
+
+### `runner.py` — Task execution loop
+
+```bash
+python3 runner.py --dry-run                                 # Validate repos/branches/queues without LLM calls
+python3 runner.py --project echo-gate --once --no-push      # Single-pass test without committing/pushing
+python3 runner.py --project echo-gate --once                # Execute one task and push to staging if approved
+python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
+python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
+```
+
+### Lifecycle scripts
+
+```bash
+./start.sh                                 # Start proxy (if stopped) + watchdog loop running runner.py
+./start.sh --project echo-gate             # Same, passing extra args through to runner.py
+./status.sh                                # Show proxy /health, PID status, state.json summary, recent runner log
+./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
+./stop.sh --no-wait                        # Request graceful stop and return immediately
+./stop.sh --force                          # Kill watchdog + runner + child opencode tree (next start auto-recovers)
+./stop.sh --all                            # Graceful stop, then also stop proxy.py
+```
+
+### `git_push_staging.sh` — Manual guard invocation
+
+Usually called automatically by `runner.py`, but runnable directly:
+
+```bash
+./git_push_staging.sh /path/to/repo "feat(scope): message" staging
+```
+
+## Recommended Solo-Dev Workflow
+
+1. **Queue only what you intend to review** in `queues/<project>.json` (keep `queue_only: true`).
+2. **Run `./start.sh`** to work through queued tasks sequentially on `staging`.
+3. **Wait for the idle notification** (or run `./stop.sh`) before reviewing your `staging -> master` PR so commits don't shift under you mid-review.
+4. **After merging**, optionally run `python3 discover.py --project <name> --count 3` to check for missed follow-ups, trim anything noisy, and re-run with `--enqueue` (or paste items into `queues/<project>.json`).
+
+## Troubleshooting
+
+- **`ERROR: TokenRouter queue proxy is not reachable`:** Run `./start.sh`, or check `logs/proxy.log`. Common cause: missing `TOKENROUTER_API_KEY` in `.env` or wrong `PROXY_PORT`.
+- **`SKIP: working tree is dirty`:** Commit or stash manual edits in the target repo before running `runner.py`.
+- **`SKIP: on branch 'X', expected 'staging'`:** Switch the repo to `staging` (or update `"branch"` in `projects.json`).
+- **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.) or secret regex matches, or resolve rebase conflicts manually in the target repo.
+- **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons.
+- **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
+- **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.
+- **Re-running a previously completed/blocked `task_id`:** Remove its entry from `completed`/`blocked` in `state/state.json` or give the queue item a new `task_id`.

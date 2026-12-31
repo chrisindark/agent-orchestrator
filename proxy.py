@@ -7,12 +7,14 @@ Features:
 - Infinite (or capped) exponential backoff + jitter honoring Retry-After
 - Fails fast on non-retryable client/auth errors (400, 401, 403, 404, 422)
 - Optional ENFORCE_FREE_ONLY=1 guard refuses non-"-free" model IDs
-- Exposes GET /health with live retry/queue metrics
+- Timestamped retry and completion logs with token usage tracking (stream + non-stream)
+- Exposes GET /health with live retry/queue/token metrics
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import os
 import pathlib
@@ -30,16 +32,50 @@ load_dotenv(pathlib.Path(__file__).resolve().parent / ".env")
 
 TOKENROUTER_UPSTREAM_BASE = os.getenv("TOKENROUTER_UPSTREAM_BASE", "https://api.tokenrouter.com/v1").rstrip("/")
 API_KEY = os.environ.get("TOKENROUTER_API_KEY", "").strip()
-MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "4.0"))
-MAX_WAIT_SEC = float(os.getenv("MAX_WAIT_SEC", "120.0"))
+OPENROUTER_UPSTREAM_BASE = os.getenv("OPENROUTER_UPSTREAM_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_UPSTREAM_BASE = os.getenv("GROQ_UPSTREAM_BASE", "https://api.groq.com/openai/v1").rstrip("/")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+PROVIDER_COOLDOWN_SEC = float(os.getenv("PROVIDER_COOLDOWN_SEC", "300.0"))
+MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "2.0"))
+MAX_WAIT_SEC = float(os.getenv("MAX_WAIT_SEC", "35.0"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "0"))  # 0 = keep retrying transient errors
+BACKOFF_BASE_SEC = float(os.getenv("BACKOFF_BASE_SEC", "2.0"))
+BACKOFF_MAX_EXPONENT = int(os.getenv("BACKOFF_MAX_EXPONENT", "4"))
+JITTER_RATIO = float(os.getenv("JITTER_RATIO", "0.3"))
 ENFORCE_FREE_ONLY = os.getenv("ENFORCE_FREE_ONLY", "1").strip().lower() in {"1", "true", "yes"}
 REQUEST_TIMEOUT_SEC = float(os.getenv("REQUEST_TIMEOUT_SEC", "300.0"))
 
-if not API_KEY:
+PROVIDERS: dict[str, dict[str, Any]] = {
+    "tokenrouter": {
+        "upstream": TOKENROUTER_UPSTREAM_BASE,
+        "api_key": API_KEY,
+        "fail_fast_429": False,
+        "require_free_suffix": True,
+    },
+    "openrouter": {
+        "upstream": OPENROUTER_UPSTREAM_BASE,
+        "api_key": OPENROUTER_API_KEY,
+        "fail_fast_429": True,
+        "require_free_suffix": True,
+    },
+    "groq": {
+        "upstream": GROQ_UPSTREAM_BASE,
+        "api_key": GROQ_API_KEY,
+        "fail_fast_429": True,
+        "require_free_suffix": False,
+    },
+}
+
+if not any(p["api_key"] for p in PROVIDERS.values()):
     raise RuntimeError(
-        "TOKENROUTER_API_KEY is not set. Add it to .env"
+        "No provider API key is set. Add TOKENROUTER_API_KEY (or OPENROUTER_API_KEY / GROQ_API_KEY) to .env"
     )
+
+provider_stats: dict[str, dict[str, Any]] = {
+    name: {"total_requests": 0, "total_success": 0, "total_429": 0, "cooldown_until": 0.0}
+    for name in PROVIDERS
+}
 
 app = FastAPI(title="TokenRouter Queue Proxy")
 lock = asyncio.Lock()
@@ -61,6 +97,14 @@ stats: dict[str, Any] = {
     "total_success": 0,
     "total_retries": 0,
     "consecutive_retries": 0,
+    "total_retry_sleep_sec": 0.0,
+    "usage_requests": 0,
+    "tokens_input": 0,
+    "tokens_output": 0,
+    "tokens_cache_read": 0,
+    "tokens_reasoning": 0,
+    "tokens_total": 0,
+    "last_tokens": None,
     "last_status": None,
     "last_error": None,
     "last_model": None,
@@ -70,26 +114,125 @@ stats: dict[str, Any] = {
 }
 
 
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def parse_retry_after(retry_after: str | None, fallback: float) -> float:
+    if retry_after:
+        try:
+            return max(1.0, float(retry_after))
+        except ValueError:
+            pass
+    return max(1.0, fallback)
+
+
 def compute_wait(attempt: int, retry_after: str | None) -> float:
     if retry_after:
         try:
             return max(1.0, min(float(retry_after), MAX_WAIT_SEC))
         except ValueError:
             pass
-    base = min(3.0 * (2 ** min(attempt, 6)), MAX_WAIT_SEC)
-    return base + random.uniform(0.5, 3.5)
+    base = min(BACKOFF_BASE_SEC * (2 ** min(attempt, BACKOFF_MAX_EXPONENT)), MAX_WAIT_SEC)
+    jitter = max(0.0, min(JITTER_RATIO, 0.9))
+    return max(0.5, min(base * random.uniform(1.0 - jitter, 1.0 + jitter), MAX_WAIT_SEC))
 
 
-def parse_request_meta(body: bytes) -> tuple[bool, str | None]:
+def extract_usage(payload: Any) -> tuple[dict[str, int] | None, list[str]]:
+    if not isinstance(payload, dict):
+        return None, []
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None, []
+    raw_keys = sorted(usage.keys())
+    p_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    c_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+    prompt_total = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    cache_read = int(
+        p_details.get("cached_tokens")
+        or usage.get("prompt_cache_hit_tokens")
+        or usage.get("cache_read_input_tokens")
+        or 0
+    )
+    if "prompt_cache_miss_tokens" in usage and usage.get("prompt_cache_miss_tokens") is not None:
+        uncached_input = int(usage.get("prompt_cache_miss_tokens") or 0)
+    elif cache_read > 0 and prompt_total >= cache_read:
+        # OpenAI/DeepSeek report prompt_tokens INCLUDING cached tokens; keep them disjoint
+        uncached_input = prompt_total - cache_read
+    else:
+        uncached_input = prompt_total
+    reasoning = int(c_details.get("reasoning_tokens") or 0)
+    total = int(usage.get("total_tokens") or (uncached_input + cache_read + completion))
+    return (
+        {
+            "input": uncached_input,
+            "cache_read": cache_read,
+            "output": completion,
+            "reasoning": reasoning,
+            "total": total,
+        },
+        raw_keys,
+    )
+
+
+_logged_usage_keys = False
+_seen_tool_sets: set[tuple[str, ...]] = set()
+
+
+def record_usage(
+    model: str | None,
+    path: str,
+    status_code: int,
+    is_stream: bool,
+    elapsed_sec: float,
+    usage: dict[str, int] | None,
+    raw_keys: list[str] | None = None,
+) -> None:
+    global _logged_usage_keys
+    if usage:
+        if raw_keys and not _logged_usage_keys:
+            _logged_usage_keys = True
+            print(f"[proxy] {now_iso()} USAGE_KEYS {raw_keys}", flush=True)
+        stats["usage_requests"] += 1
+        stats["tokens_input"] += usage["input"]
+        stats["tokens_cache_read"] += usage["cache_read"]
+        stats["tokens_output"] += usage["output"]
+        stats["tokens_reasoning"] += usage["reasoning"]
+        stats["tokens_total"] += usage["total"]
+        stats["last_tokens"] = usage
+        usage_note = (
+            f"in={usage['input']} cache={usage['cache_read']} "
+            f"out={usage['output']} reas={usage['reasoning']} total={usage['total']}"
+        )
+    else:
+        usage_note = "usage=none"
+    print(
+        f"[proxy] {now_iso()} OK {model or '-'} /{path} status={status_code} "
+        f"stream={is_stream} dur={elapsed_sec:.1f}s {usage_note}",
+        flush=True,
+    )
+
+
+def parse_request_meta(body: bytes) -> tuple[bool, str | None, tuple[str, ...]]:
     if not body:
-        return False, None
+        return False, None, ()
     try:
         payload = json.loads(body)
         if isinstance(payload, dict):
-            return bool(payload.get("stream", False)), payload.get("model")
+            tools_raw = payload.get("tools") or []
+            tool_names: list[str] = []
+            if isinstance(tools_raw, list):
+                for item in tools_raw:
+                    if isinstance(item, dict):
+                        fn = item.get("function")
+                        name = fn.get("name") if isinstance(fn, dict) else item.get("name")
+                        if name:
+                            tool_names.append(str(name))
+            return bool(payload.get("stream", False)), payload.get("model"), tuple(sorted(set(tool_names)))
     except Exception:
         pass
-    return False, None
+    return False, None, ()
 
 
 def clean_headers(headers: httpx.Headers) -> dict[str, str]:
@@ -98,6 +241,19 @@ def clean_headers(headers: httpx.Headers) -> dict[str, str]:
 
 @app.get("/health")
 async def health():
+    now_mono = time.monotonic()
+    providers_health = {
+        name: {
+            "configured": bool(p["api_key"]),
+            "upstream": p["upstream"],
+            "fail_fast_429": p["fail_fast_429"],
+            "cooldown_remaining_sec": round(max(0.0, provider_stats[name]["cooldown_until"] - now_mono), 1),
+            "total_requests": provider_stats[name]["total_requests"],
+            "total_success": provider_stats[name]["total_success"],
+            "total_429": provider_stats[name]["total_429"],
+        }
+        for name, p in PROVIDERS.items()
+    }
     return JSONResponse(
         {
             "ok": True,
@@ -105,40 +261,85 @@ async def health():
             "min_interval_sec": MIN_INTERVAL_SEC,
             "max_wait_sec": MAX_WAIT_SEC,
             "max_attempts": MAX_ATTEMPTS,
+            "backoff_base_sec": BACKOFF_BASE_SEC,
+            "backoff_max_exponent": BACKOFF_MAX_EXPONENT,
+            "jitter_ratio": JITTER_RATIO,
             "enforce_free_only": ENFORCE_FREE_ONLY,
-            "uptime_sec": round(time.monotonic() - started_at, 1),
+            "provider_cooldown_sec": PROVIDER_COOLDOWN_SEC,
+            "uptime_sec": round(now_mono - started_at, 1),
+            "providers": providers_health,
             **stats,
         }
     )
 
 
-@app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
-async def forward(path: str, request: Request):
+async def _forward_to_provider(provider: str, path: str, request: Request):
     global last_request_at
-    body = await request.body()
-    is_stream, model = parse_request_meta(body)
+    pcfg = PROVIDERS.get(provider)
+    if not pcfg:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"message": f"Unknown provider '{provider}'", "type": "unknown_provider"}},
+        )
+    api_key = pcfg["api_key"]
+    if not api_key:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": f"Provider '{provider}' is not configured (missing API key in .env).",
+                    "type": "provider_unconfigured",
+                }
+            },
+        )
 
-    # Guard against accidentally routing to paid models
-    if ENFORCE_FREE_ONLY and model and not model.endswith("-free"):
+    pstats = provider_stats[provider]
+    now_mono = time.monotonic()
+    if pcfg["fail_fast_429"] and pstats["cooldown_until"] > now_mono:
+        rem = int(round(pstats["cooldown_until"] - now_mono))
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(max(1, rem))},
+            content={
+                "error": {
+                    "message": f"Provider '{provider}' is in hard-429 cooldown ({rem}s remaining).",
+                    "type": "proxy_provider_cooldown",
+                }
+            },
+        )
+
+    body = await request.body()
+    is_stream, model, tool_names = parse_request_meta(body)
+    if tool_names and tool_names not in _seen_tool_sets:
+        _seen_tool_sets.add(tool_names)
+        print(
+            f"[proxy] {now_iso()} TOOLS ({len(tool_names)}) {provider}:{model or '-'}: {','.join(tool_names)}",
+            flush=True,
+        )
+
+    # Guard against accidentally routing to paid models (TokenRouter uses '-free', OpenRouter uses ':free')
+    if ENFORCE_FREE_ONLY and pcfg["require_free_suffix"] and model and not model.endswith(("-free", ":free")):
         return JSONResponse(
             status_code=403,
             content={
                 "error": {
-                    "message": f"ENFORCE_FREE_ONLY=1 blocked non-free model '{model}'. Append '-free' or disable guard.",
+                    "message": f"ENFORCE_FREE_ONLY=1 blocked non-free model '{model}' on {provider}. Use '-free' / ':free' or disable guard.",
                     "type": "free_only_guard",
                 }
             },
         )
 
     headers = {
-        "Authorization": f"Bearer {API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": request.headers.get("content-type", "application/json"),
         "Accept": request.headers.get("accept", "*/*"),
     }
-    url = f"{TOKENROUTER_UPSTREAM_BASE}/{path}"
+    url = f"{pcfg['upstream']}/{path}"
 
     stats["total_requests"] += 1
-    stats["last_model"] = model or stats["last_model"]
+    pstats["total_requests"] += 1
+    stats["last_model"] = f"{provider}:{model}" if (provider != "tokenrouter" and model) else (model or stats["last_model"])
+    req_started = time.monotonic()
     attempt = 0
 
     while True:
@@ -163,6 +364,7 @@ async def forward(path: str, request: Request):
                         if resp.status_code not in RETRYABLE_STATUS:
                             if 200 <= resp.status_code < 300:
                                 stats["total_success"] += 1
+                                pstats["total_success"] += 1
                                 stats["consecutive_retries"] = 0
                                 stats["last_error"] = None
                             else:
@@ -179,11 +381,46 @@ async def forward(path: str, request: Request):
                             status_code = resp.status_code
 
                             async def gen():
+                                pending = b""
+                                last_usage: dict[str, int] | None = None
+                                last_usage_keys: list[str] | None = None
                                 try:
                                     async for chunk in resp.aiter_raw():
+                                        if chunk:
+                                            pending += chunk
+                                            while b"\n" in pending:
+                                                line, pending = pending.split(b"\n", 1)
+                                                line = line.strip()
+                                                if line.startswith(b"data:") and b'"usage"' in line:
+                                                    raw = line[5:].strip()
+                                                    if raw and raw != b"[DONE]":
+                                                        try:
+                                                            parsed, keys = extract_usage(json.loads(raw))
+                                                            if parsed:
+                                                                last_usage, last_usage_keys = parsed, keys
+                                                        except Exception:
+                                                            pass
                                         yield chunk
+                                    if pending.strip().startswith(b"data:") and b'"usage"' in pending:
+                                        raw = pending.strip()[5:].strip()
+                                        if raw and raw != b"[DONE]":
+                                            try:
+                                                parsed, keys = extract_usage(json.loads(raw))
+                                                if parsed:
+                                                    last_usage, last_usage_keys = parsed, keys
+                                            except Exception:
+                                                pass
                                 finally:
                                     await resp.aclose()
+                                    record_usage(
+                                        model,
+                                        f"{provider}/{path}" if provider != "tokenrouter" else path,
+                                        status_code,
+                                        True,
+                                        time.monotonic() - req_started,
+                                        last_usage,
+                                        last_usage_keys,
+                                    )
 
                             return StreamingResponse(
                                 gen(),
@@ -192,10 +429,33 @@ async def forward(path: str, request: Request):
                                 media_type=media,
                             )
 
-                        err_preview = (await resp.aread())[:300].decode("utf-8", errors="replace")
-                        wait = compute_wait(attempt, resp.headers.get("retry-after"))
-                        status_note = f"HTTP {resp.status_code}: {err_preview}"
+                        err_bytes = await resp.aread()
+                        err_preview = err_bytes[:300].decode("utf-8", errors="replace")
+                        retry_after = resp.headers.get("retry-after")
+                        status_code = resp.status_code
                         await resp.aclose()
+                        if status_code == 429:
+                            pstats["total_429"] += 1
+                            if pcfg["fail_fast_429"]:
+                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
+                                pstats["cooldown_until"] = time.monotonic() + cooldown
+                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
+                                print(
+                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
+                                    flush=True,
+                                )
+                                return JSONResponse(
+                                    status_code=429,
+                                    headers={"Retry-After": str(int(round(cooldown)))},
+                                    content={
+                                        "error": {
+                                            "message": f"Provider '{provider}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
+                                            "type": "proxy_provider_cooldown",
+                                        }
+                                    },
+                                )
+                        wait = compute_wait(attempt, retry_after)
+                        status_note = f"HTTP {status_code}: {err_preview}"
                     else:
                         resp = await client.request(
                             request.method, url, headers=headers, content=body
@@ -205,8 +465,25 @@ async def forward(path: str, request: Request):
                         if resp.status_code not in RETRYABLE_STATUS:
                             if 200 <= resp.status_code < 300:
                                 stats["total_success"] += 1
+                                pstats["total_success"] += 1
                                 stats["consecutive_retries"] = 0
                                 stats["last_error"] = None
+                                parsed_usage: dict[str, int] | None = None
+                                parsed_keys: list[str] | None = None
+                                if "json" in resp.headers.get("content-type", "").lower():
+                                    try:
+                                        parsed_usage, parsed_keys = extract_usage(resp.json())
+                                    except Exception:
+                                        parsed_usage, parsed_keys = None, None
+                                record_usage(
+                                    model,
+                                    f"{provider}/{path}" if provider != "tokenrouter" else path,
+                                    resp.status_code,
+                                    False,
+                                    time.monotonic() - req_started,
+                                    parsed_usage,
+                                    parsed_keys,
+                                )
                             else:
                                 stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
                             return Response(
@@ -217,7 +494,28 @@ async def forward(path: str, request: Request):
                             )
 
                         err_preview = resp.content[:300].decode("utf-8", errors="replace")
-                        wait = compute_wait(attempt, resp.headers.get("retry-after"))
+                        retry_after = resp.headers.get("retry-after")
+                        if resp.status_code == 429:
+                            pstats["total_429"] += 1
+                            if pcfg["fail_fast_429"]:
+                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
+                                pstats["cooldown_until"] = time.monotonic() + cooldown
+                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
+                                print(
+                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
+                                    flush=True,
+                                )
+                                return JSONResponse(
+                                    status_code=429,
+                                    headers={"Retry-After": str(int(round(cooldown)))},
+                                    content={
+                                        "error": {
+                                            "message": f"Provider '{provider}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
+                                            "type": "proxy_provider_cooldown",
+                                        }
+                                    },
+                                )
+                        wait = compute_wait(attempt, retry_after)
                         status_note = f"HTTP {resp.status_code}: {err_preview}"
                 finally:
                     stats["in_flight"] -= 1
@@ -230,6 +528,7 @@ async def forward(path: str, request: Request):
         attempt += 1
         stats["total_retries"] += 1
         stats["consecutive_retries"] += 1
+        stats["total_retry_sleep_sec"] = round(stats["total_retry_sleep_sec"] + wait, 1)
         stats["last_error"] = status_note[:300]
         stats["last_retry_wait_sec"] = round(wait, 1)
 
@@ -245,7 +544,17 @@ async def forward(path: str, request: Request):
             )
 
         print(
-            f"[proxy] {model or '-'} {status_note[:180]} on /{path}; retry #{attempt} in {wait:.1f}s",
+            f"[proxy] {now_iso()} RETRY {provider} {model or '-'} {status_note[:180]} on /{path}; retry #{attempt} in {wait:.1f}s",
             flush=True,
         )
         await asyncio.sleep(wait)
+
+
+@app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def forward(path: str, request: Request):
+    return await _forward_to_provider("tokenrouter", path, request)
+
+
+@app.api_route("/providers/{provider}/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def forward_provider(provider: str, path: str, request: Request):
+    return await _forward_to_provider(provider.lower(), path, request)

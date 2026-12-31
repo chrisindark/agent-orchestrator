@@ -1,0 +1,86 @@
+# Architecture
+
+Agent Orchestrator is a local, single-host automation loop that executes queued coding tasks sequentially across one or more git repositories on each repo's `staging` branch. It pairs a persistent Python runner with a serialized local OpenAI-compatible retry proxy so free-tier rate limits (`HTTP 429`) wait patiently instead of aborting work.
+
+## System Components
+
+| Component | Role |
+| :--- | :--- |
+| `proxy.py` | Local FastAPI OpenAI-compatible proxy (`http://127.0.0.1:47821/v1`). Serializes upstream calls via `asyncio.Lock`, enforces minimum spacing and `-free` model guard, retries transient failures with backoff/jitter, tracks token usage (streaming SSE & JSON), and serves `GET /health`. |
+| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`, and sends a one-shot macOS notification on busy → idle. |
+| `discover.py` | Standalone, manual task discovery script. Runs `ao-orchestrator` read-only against target repos, deduplicates proposals against queues/history, prints candidate tasks, and optionally appends them as `pending` via `--enqueue`. Never edits repos or pushes git. |
+| `preview.py` | Zero-LLM queue inspector showing pending FIFO items, git status, and next action per project. Optionally supports `--discover` for a single read-only preview on empty queues. |
+| `git_push_staging.sh` | Deterministic commit and push guard. Enforces branch check, remote existence, blocked secret/local-agent file list, staged diff secret regex scan, `git pull --rebase`, and no force-push. |
+| `start.sh` / `stop.sh` / `status.sh` | Background lifecycle scripts managing `proxy.py` (via `.venv/bin/uvicorn`) and a watchdog loop restarting `runner.py` if it exits unexpectedly without `state/stop.requested`. |
+| `ao-orchestrator`, `ao-coder`, `ao-reviewer` | Bundled OpenCode agent templates in `agents/` (copied to `~/.config/opencode/agents/`). |
+
+## Execution Flow
+
+```text
+  queues/<project>.json (FIFO)           discover.py (manual, read-only)
+              │                                    │ (--enqueue)
+              ▼                                    ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ runner.py (single instance, state/runner.lock)                      │
+  │                                                                     │
+  │  1. Verify repo exists, branch == expected, clean worktree          │
+  │  2. Pop first pending task not in completed/blocked                 │
+  │     (if empty & queue_only=true -> idle_queue_empty + notify once)  │
+  │  3. Loop round = 1..max_review_rounds (default 3):                  │
+  │       ao-coder     ──► edits worktree only (never commits/pushes)   │
+  │       test_cmd     ──► deterministic shell gate (600s timeout)      │
+  │       ao-reviewer  ──► read-only git diff review -> JSON verdict    │
+  │         • CHANGES_REQUESTED -> feed issues back into next round     │
+  │         • APPROVED          -> git_push_staging.sh -> origin/staging│
+  │  4. Exhausted rounds -> save logs/*.patch + git stash -u + blocked  │
+  └─────────────────────────────┬───────────────────────────────────────┘
+                                │ opencode run -m <model>
+                                ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ proxy.py (127.0.0.1:47821)                                          │
+  │  • ENFORCE_FREE_ONLY=1 check (rejects non-"-free" models with 403)  │
+  │  • Global asyncio.Lock + MIN_INTERVAL_SEC spacing                   │
+  │  • Retry 408/429/500/502/503/504 + httpx.HTTPError w/ backoff       │
+  │  • Fail fast on 400/401/403/404/422                                 │
+  │  • GET /health metrics & token usage tracking                       │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+## Task Selection Modes
+
+1. **Exact FIFO queue first (all modes):** `runner.py` checks `tasks_file` (if set in `projects.json`), else `queues/<project>.json` (or `queues_dir`), else `<repo>/tasks.json`. It pops the first entry with `status: "pending"` whose slugified `task_id` is not in `completed` or `blocked`.
+2. **Queue-only mode (`"queue_only": true`, default):** When no pending tasks remain, `runner.py` records `last_status: "idle_queue_empty"`, skips calling `ao-orchestrator`, and waits until a new `pending` entry is added.
+3. **Optional roadmap fallback (`"queue_only": false`):** Only when explicitly disabled, `runner.py` calls `ao-orchestrator` on empty queues. If it returns `{"action": "NONE"}`, `runner.py` caches `idle_head` (commit SHA), `idle_docs_sig` (SHA-256 of size/mtime across `ROADMAP.md`, `roadmap.md`, `PRIORITIES.md`, `priorities.md`, `TODO.md`, `TASKS.md`), and `idle_since`, skipping further calls until `HEAD` or planning docs change, `idle_recheck_sec` elapses, a queue item is added, or `--force-orchestrator` is passed.
+
+## Local Proxy Internals (`proxy.py`)
+
+- **Serialization:** A single global `asyncio.Lock` ensures at most one upstream HTTP request is in flight at a time, spaced by at least `MIN_INTERVAL_SEC`.
+- **Retry policy:** Retries HTTP `{408, 429, 500, 502, 503, 504}` and `httpx.HTTPError`. Honors numeric `Retry-After` headers clamped to `[1.0, MAX_WAIT_SEC]`; otherwise uses exponential backoff (`BACKOFF_BASE_SEC * 2**min(attempt, BACKOFF_MAX_EXPONENT)`) with symmetric jitter (`±JITTER_RATIO`), clamped to `[0.5, MAX_WAIT_SEC]`. `MAX_ATTEMPTS=0` retries indefinitely; a positive value returns HTTP `503` (`type: "proxy_max_attempts"`) once reached.
+- **Usage & tool logging:** Parses JSON request metadata (`stream`, `model`, tool names) and logs unique tool sets once. Extracts token usage (`input`, `cache_read`, `output`, `reasoning`, `total`) from both non-streaming JSON and streaming SSE `data:` chunks, separating cached prompt tokens from uncached input when OpenAI/DeepSeek report `prompt_tokens` inclusively.
+- **Multi-provider routing & hard-429 cooldowns:**
+  - `/v1/{path}` routes to `tokenrouter` (patient retry loop, `fail_fast_429=False`).
+  - `/providers/{provider}/v1/{path}` supports `tokenrouter`, `openrouter`, and `groq`.
+  - `openrouter` and `groq` run with `fail_fast_429=True`: on HTTP `429`, `proxy.py` records `cooldown_until = now + Retry-After (or PROVIDER_COOLDOWN_SEC)` and returns `429` (`type: "proxy_provider_cooldown"`) immediately so callers fall back without blocking. Subsequent calls during cooldown short-circuit with `429`.
+- **Fallback chain, cooldowns & budget:** In `runner.py`, `pick_models()` tries `primary_model` first, skips `opencode/*` fallbacks once `max_opencode_free_calls_per_day` is reached, and skips any fallback currently in `state["model_cooldowns"]` (populated for `fallback_cooldown_sec` when a fallback fails with a rate-limit/429 error).
+
+## State, Locking & Crash Recovery
+
+- **Runtime files (gitignored):**
+  - `state/state.json` — per-project `completed`/`blocked` history, `active_task`, `last_status`, `idle_*` cache fields, `daily_usage`, `model_cooldowns`, and `idle_notified`. Written atomically via `.tmp` + `rename`.
+  - `state/state.lock` — exclusive `fcntl.flock` serializing read-modify-write updates to `state/state.json` so concurrent `discover.py` and `runner.py` runs cannot overwrite each other's updates.
+  - `state/runner.lock` — exclusive non-blocking `fcntl.flock` preventing two `runner.py` instances from colliding.
+  - `state/stop.requested` — sentinel created by `stop.sh` for graceful exit between tasks/projects.
+  - `logs/` — `proxy.log`, `runner.log`, `watchdog.log`, per-step OpenCode logs (`<repo>-<label>.log`), and diff backups (`<repo>-blocked-<task_id>.patch`, `<repo>-interrupted-<task_id>-<timestamp>.patch`).
+  - `proxy.pid` / `watchdog.pid` — PID files managed by `start.sh` / `stop.sh`.
+- **Startup recovery (`recover_interrupted_state`):** After acquiring `state/runner.lock`, any `in_progress` queue item is guaranteed orphaned and is reconciled back to `done` (if in `completed`), `blocked` (if in `blocked`), or `pending` (`last_error: "interrupted_before_completion"`). If a project had an `active_task` recorded and its worktree is dirty on the expected branch (and `--allow-dirty` is false), `runner.py` saves `git diff` to `logs/` and runs `git stash push -u -m "ao-interrupted-<task_id>"` before clearing `active_task`.
+
+## Git & Secret Guardrails
+
+1. `runner.py` skips any repo that is missing, not on its configured `branch` (default `staging`), or dirty (unless `--allow-dirty`).
+2. `git_push_staging.sh` refuses to commit/push if:
+   - current branch != `expected_branch`,
+   - no `origin` remote is configured,
+   - `git status --porcelain` matches `.env`, `credentials`, `id_rsa`, `id_ed25519`, `.pem`, `.key`, `.claude/`, or `.repowise/`,
+   - staged diff matches `TOKENROUTER_API_KEY`, `sk-[A-Za-z0-9]{24,}`, `ghp_[A-Za-z0-9]{30,}`, or `AKIA[0-9A-Z]{16}`,
+   - `git pull --rebase origin <branch>` hits a conflict (aborts rebase and keeps the commit locally; never force-pushes).
+3. `git_push_staging.sh` stages all changes via `git add -A` only after those checks pass.
