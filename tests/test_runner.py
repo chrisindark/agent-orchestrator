@@ -683,6 +683,147 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
 
 
+class TestPrCiHelpers(unittest.TestCase):
+    def setUp(self) -> None:
+        orig_logs = runner.LOGS_DIR
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        runner.LOGS_DIR = pathlib.Path(self._tmp.name) / "logs"
+        self.addCleanup(lambda: setattr(runner, "LOGS_DIR", orig_logs))
+        self.repo = pathlib.Path(self._tmp.name) / "demo-repo"
+        self.repo.mkdir()
+
+    def test_resolve_pr_ci_config_defaults_and_precedence(self) -> None:
+        defaults = runner.resolve_pr_ci_config({}, {}, {})
+        self.assertEqual(
+            defaults,
+            {"open_pr": False, "wait_for_ci": False, "ci_timeout_sec": 900, "ci_poll_sec": 30},
+        )
+        glob = {"open_pr": True, "wait_for_ci": True, "ci_timeout_sec": 120, "ci_poll_sec": 5}
+        proj = {"open_pr": False, "ci_timeout_sec": 60}
+        task = {"open_pr": True, "ci_poll_sec": 2}
+        resolved = runner.resolve_pr_ci_config(task, proj, glob)
+        self.assertTrue(resolved["open_pr"])  # task wins
+        self.assertTrue(resolved["wait_for_ci"])  # inherited from global
+        self.assertEqual(resolved["ci_timeout_sec"], 60)  # project wins over global
+        self.assertEqual(resolved["ci_poll_sec"], 2)  # task wins
+
+    def test_ensure_pull_request_refuses_same_or_protected_branch(self) -> None:
+        with mock.patch.object(runner, "run_cmd") as rc, mock.patch.object(
+            runner.shutil, "which", return_value="/usr/bin/gh"
+        ):
+            ok, msg = runner.ensure_pull_request(self.repo, "staging", "staging", "t", "b")
+            self.assertFalse(ok)
+            self.assertIn("equals base branch", msg)
+            ok2, msg2 = runner.ensure_pull_request(self.repo, "main", "staging", "t", "b")
+            self.assertFalse(ok2)
+            self.assertIn("protected branch", msg2)
+            rc.assert_not_called()
+
+    def test_ensure_pull_request_creates_pr(self) -> None:
+        view = subprocess.CompletedProcess([], 1, "", "no pull requests found for branch 'feature'")
+        create = subprocess.CompletedProcess([], 0, "https://github.com/o/r/pull/7\n", "")
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", side_effect=[view, create]
+        ) as rc:
+            ok, url = runner.ensure_pull_request(self.repo, "feature", "staging", "Title", "Body")
+        self.assertTrue(ok)
+        self.assertEqual(url, "https://github.com/o/r/pull/7")
+        self.assertEqual(rc.call_count, 2)
+        view_cmd = rc.call_args_list[0].args[0]
+        create_cmd = rc.call_args_list[1].args[0]
+        self.assertEqual(view_cmd[:3], ["gh", "pr", "view"])
+        self.assertEqual(create_cmd[:3], ["gh", "pr", "create"])
+        self.assertIn("--base", create_cmd)
+        self.assertEqual(create_cmd[create_cmd.index("--base") + 1], "staging")
+        self.assertEqual(create_cmd[create_cmd.index("--head") + 1], "feature")
+
+    def test_ensure_pull_request_reuses_existing_pr(self) -> None:
+        view = subprocess.CompletedProcess([], 0, "https://github.com/o/r/pull/9\n", "")
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=view
+        ) as rc:
+            ok, url = runner.ensure_pull_request(self.repo, "feature", "staging", "Title", "Body")
+        self.assertTrue(ok)
+        self.assertEqual(url, "https://github.com/o/r/pull/9")
+        self.assertEqual(rc.call_count, 1)
+
+    def test_ensure_pull_request_missing_or_unauthenticated_gh(self) -> None:
+        with mock.patch.object(runner.shutil, "which", return_value=None), mock.patch.object(
+            runner, "run_cmd"
+        ) as rc:
+            ok, msg = runner.ensure_pull_request(self.repo, "feature", "staging", "Title", "Body")
+        self.assertFalse(ok)
+        self.assertIn("gh CLI not found", msg)
+        rc.assert_not_called()
+
+        view = subprocess.CompletedProcess(
+            [], 1, "", "To get started with GitHub CLI, please run: gh auth login"
+        )
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=view
+        ) as rc2:
+            ok2, msg2 = runner.ensure_pull_request(self.repo, "feature", "staging", "Title", "Body")
+        self.assertFalse(ok2)
+        self.assertIn("not authenticated", msg2)
+        self.assertEqual(rc2.call_count, 1)
+
+    def test_poll_pr_checks_passed_failed_timeout_unavailable(self) -> None:
+        passed = subprocess.CompletedProcess(
+            [], 0, json.dumps([{"name": "tests", "state": "SUCCESS", "bucket": "pass"}]), ""
+        )
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=passed
+        ):
+            status, detail = runner.poll_pr_checks(self.repo, "https://github.com/o/r/pull/1", 5, 0)
+        self.assertEqual((status, detail), ("passed", ""))
+
+        failed = subprocess.CompletedProcess(
+            [],
+            1,
+            json.dumps(
+                [
+                    {"name": "lint", "state": "FAILURE", "bucket": "fail"},
+                    {"name": "x" * 600, "state": "FAILURE", "bucket": "fail"},
+                ]
+            ),
+            "",
+        )
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=failed
+        ):
+            status2, detail2 = runner.poll_pr_checks(self.repo, "feature", 5, 0)
+        self.assertEqual(status2, "failed")
+        self.assertIn("lint", detail2)
+        self.assertLessEqual(len(detail2), 400)
+
+        pending = subprocess.CompletedProcess(
+            [], 0, json.dumps([{"name": "tests", "state": "PENDING", "bucket": "pending"}]), ""
+        )
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=pending
+        ):
+            status3, detail3 = runner.poll_pr_checks(self.repo, "feature", 0, 0)
+        self.assertEqual(status3, "timeout")
+        self.assertIn("tests", detail3)
+
+        with mock.patch.object(runner.shutil, "which", return_value=None), mock.patch.object(
+            runner, "run_cmd"
+        ) as rc:
+            status4, _ = runner.poll_pr_checks(self.repo, "feature", 5, 0)
+        self.assertEqual(status4, "unavailable")
+        rc.assert_not_called()
+
+    def test_poll_pr_checks_unauthenticated_is_unavailable(self) -> None:
+        view = subprocess.CompletedProcess([], 1, "", "gh auth login required")
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=view
+        ):
+            status, detail = runner.poll_pr_checks(self.repo, "feature", 5, 0)
+        self.assertEqual(status, "unavailable")
+        self.assertIn("not authenticated", detail)
+
+
 class TestRunnerProjectCycle(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1079,6 +1220,146 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
+
+
+    def test_open_pr_disabled_by_default_does_not_call_gh(self) -> None:
+        self._write_queue(
+            [{"task_id": "no-pr", "title": "No PR", "branch": "feature"}]
+        )
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(0, "pushed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(runner, "ensure_task_branch", return_value=(True, True, "")),
+            mock.patch.object(runner, "restore_default_branch"),
+            mock.patch.object(runner, "ensure_pull_request") as ensure_pr,
+            mock.patch.object(runner, "poll_pr_checks") as poll,
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, False, True
+            )
+        self.assertEqual(outcome, "done")
+        ensure_pr.assert_not_called()
+        poll.assert_not_called()
+        completed = state["projects"]["demo"]["completed"][0]
+        self.assertNotIn("pr_url", completed)
+        self.assertNotIn("ci_status", completed)
+
+    def test_open_pr_creates_pr_and_records_url(self) -> None:
+        self._write_queue(
+            [{"task_id": "pr-task", "title": "PR Task", "branch": "feature"}]
+        )
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(0, "pushed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(runner, "ensure_task_branch", return_value=(True, True, "")),
+            mock.patch.object(runner, "restore_default_branch"),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/5")
+            ) as ensure_pr,
+            mock.patch.object(runner, "poll_pr_checks") as poll,
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(open_pr=True), self._cfg(), state, False, False, True
+            )
+        self.assertEqual(outcome, "done")
+        ensure_pr.assert_called_once()
+        self.assertEqual(ensure_pr.call_args.args[1:3], ("feature", "staging"))
+        poll.assert_not_called()
+        completed = state["projects"]["demo"]["completed"][0]
+        self.assertEqual(completed["pr_url"], "https://github.com/o/r/pull/5")
+        self.assertNotIn("ci_status", completed)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["pr_url"], "https://github.com/o/r/pull/5")
+
+    def test_wait_for_ci_failure_feeds_back_into_next_round(self) -> None:
+        self._write_queue(
+            [{"task_id": "ci-task", "title": "CI Task", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=2, open_pr=True, wait_for_ci=True)
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "fix: ci"}), "model"),
+            ]
+        )
+        poll = mock.Mock(side_effect=[("failed", "build failed"), ("passed", "")])
+        with (
+            self._run_cmd_patch(test_codes=[0, 0], guard_results=[(0, "pushed"), (0, "pushed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(runner, "ensure_task_branch", return_value=(True, True, "")),
+            mock.patch.object(runner, "restore_default_branch"),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/8")
+            ),
+            mock.patch.object(runner, "poll_pr_checks", poll),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), cfg, state, False, False, True
+            )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(invoke.call_count, 4)
+        second_coder_prompt = invoke.call_args_list[2].args[2]
+        self.assertIn("CI checks failed", second_coder_prompt)
+        self.assertIn("build failed", second_coder_prompt)
+        self.assertEqual(poll.call_count, 2)
+        completed = state["projects"]["demo"]["completed"][0]
+        self.assertEqual(completed["pr_url"], "https://github.com/o/r/pull/8")
+        self.assertEqual(completed["ci_status"], "passed")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "done")
+        self.assertEqual(queued[0]["pr_url"], "https://github.com/o/r/pull/8")
+        self.assertEqual(queued[0]["ci_status"], "passed")
+
+    def test_ci_failure_rounds_exhausted_blocks_with_pr_url(self) -> None:
+        self._write_queue(
+            [{"task_id": "ci-block", "title": "CI Block", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=1, open_pr=True, wait_for_ci=True)
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(0, "pushed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(runner, "ensure_task_branch", return_value=(True, True, "")),
+            mock.patch.object(runner, "restore_default_branch"),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/12")
+            ),
+            mock.patch.object(runner, "poll_pr_checks", return_value=("failed", "lint failed")),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), cfg, state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        blocked = state["projects"]["demo"]["blocked"][0]
+        self.assertEqual(blocked["pr_url"], "https://github.com/o/r/pull/12")
+        self.assertEqual(blocked["ci_status"], "failed")
+        self.assertIn("lint failed", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["pr_url"], "https://github.com/o/r/pull/12")
 
 
 if __name__ == "__main__":

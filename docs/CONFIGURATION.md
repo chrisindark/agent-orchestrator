@@ -54,6 +54,10 @@ Configuration is split across three files:
 | `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
 | `max_calls_per_day` | `int` | `0` | Pause execution passes once `daily_usage[today].total_calls` reaches this budget (`0` = unlimited). State is refreshed from disk before checks; checked between projects/tasks, so an in-flight task may finish slightly above the cap. |
 | `queue_only` | `bool` | `true` | When `true`, empty queues go idle instead of invoking `ao-orchestrator`. Set `false` to re-enable automatic roadmap discovery. |
+| `open_pr` | `bool` | `false` | Opt-in: after `git_push_staging.sh` succeeds on an eligible task branch (`target_branch != base_branch` and not in `PROTECTED_BRANCHES`), ensure a GitHub PR exists via `gh pr view` / `gh pr create` and record `pr_url` in completed/queue metadata. Skips cleanly with a warning if `gh` is missing or unauthenticated. |
+| `wait_for_ci` | `bool` | `false` | Only used with `open_pr: true`. After PR creation, poll `gh pr checks --json` until checks settle or `ci_timeout_sec` elapses. Failed checks feed a truncated failure summary back into `review_issues` for the next coder round (up to `max_review_rounds`); `passed`/`unavailable` complete as done with `ci_status`, while `timeout` or exhausted rounds block with `pr_url` preserved. |
+| `ci_timeout_sec` | `int` | `900` | Maximum seconds to wait for PR checks when `wait_for_ci` is enabled. |
+| `ci_poll_sec` | `int` | `30` | Sleep interval in seconds between `gh pr checks` polls. |
 | `opencode_standalone` | `bool` | `false` | When `false` (default), `opencode run` reuses the shared background OpenCode service (start it with `opencode service start`) to save RAM/swap. Set `true` to pass `--standalone` and skip the service dependency. |
 | `opencode_timeout_sec` | `int` | `1800` | Per-invocation timeout for `opencode run`. |
 | `proxy_url` | `string` | `http://127.0.0.1:47821` | Health-check URL used by `runner.py`, `preview.py --discover`, and `discover.py`. |
@@ -71,6 +75,7 @@ Configuration is split across three files:
 | `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
 | `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
 | `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `open_pr`, `wait_for_ci`, `ci_timeout_sec`, `ci_poll_sec` | `bool` / `int` | *(inherit global)* | Optional per-project overrides of the PR/CI feedback workflow. Task queue entries can override them again (precedence: task > project > global). |
 | `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
 
 ---
@@ -102,6 +107,7 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
 
 - `task_id` is slugified (`[a-zA-Z0-9_-]`, lowercase, max 48 chars).
 - Optional `branch` targets a specific branch for this task (e.g., `feat/payments` or `test/self-suite`). Protected branches (`main`, `master`, `production`, `prod`) are refused as per-task overrides.
+- Optional task-level `open_pr` (default `false`), `wait_for_ci` (default `false`), `ci_timeout_sec` (default `900`), and `ci_poll_sec` (default `30`) override project/global PR + CI settings (precedence: task > project > global). `wait_for_ci` only takes effect when `open_pr` is enabled for an eligible non-protected task branch distinct from its `base_branch`.
 - Optional `base_branch` specifies where to branch from when `branch` does not yet exist locally or on `origin` (defaults to the project's configured `branch`, usually `staging`). After pushing or stashing on a task branch, `runner.py` switches cleanly back to the project's default branch.
 - If `test_cmd` is empty or omitted, the project's default `test_cmd` is used.
 - `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`.

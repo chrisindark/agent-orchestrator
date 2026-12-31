@@ -403,6 +403,245 @@ def run_cmd(cmd: list[str] | str, cwd: pathlib.Path, timeout: int, shell: bool =
     )
 
 
+def _cfg_bool(cfg: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = cfg.get(key, default) if isinstance(cfg, dict) else default
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _resolve_opt_int(value: Any, default: int) -> int:
+    try:
+        return default if value is None else int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def resolve_pr_ci_config(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve PR/CI options with task > project > global precedence."""
+    sources = (plan, proj, cfg)
+
+    def pick_bool(key: str, default: bool) -> bool:
+        for source in sources:
+            if isinstance(source, dict) and source.get(key) is not None:
+                return _cfg_bool(source, key, default)
+        return default
+
+    def pick_int(key: str, default: int) -> int:
+        for source in sources:
+            if isinstance(source, dict) and source.get(key) is not None:
+                return _resolve_opt_int(source.get(key), default)
+        return default
+
+    return {
+        "open_pr": pick_bool("open_pr", False),
+        "wait_for_ci": pick_bool("wait_for_ci", False),
+        "ci_timeout_sec": max(0, pick_int("ci_timeout_sec", 900)),
+        "ci_poll_sec": max(0, pick_int("ci_poll_sec", 30)),
+    }
+
+
+def _truncate_detail(text: str, limit: int = 400) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _gh_auth_error(output: str) -> bool:
+    lower = (output or "").lower()
+    return any(
+        token in lower
+        for token in (
+            "gh auth login",
+            "not logged in",
+            "authentication",
+            "unauthorized",
+            "login required",
+            "gh_token",
+        )
+    )
+
+
+def ensure_pull_request(
+    repo: pathlib.Path,
+    head_branch: str,
+    base_branch: str,
+    title: str,
+    body: str,
+) -> tuple[bool, str]:
+    """Ensure a PR exists for head_branch -> base_branch.
+
+    Returns (ok, pr_url_or_message). Skips cleanly (returning False with a
+    message) when gh is missing/unauthenticated or the branch is ineligible.
+    """
+    head = str(head_branch or "").strip()
+    base = str(base_branch or "").strip()
+    repo_name = pathlib.Path(repo).name
+    if not head or not base:
+        return False, "refusing PR: head and base branches are required"
+    if head == base:
+        msg = f"refusing PR: head branch '{head}' equals base branch '{base}'"
+        log(f"[{repo_name}] {msg}")
+        return False, msg
+    if head in PROTECTED_BRANCHES:
+        msg = f"refusing PR from protected branch '{head}'"
+        log(f"[{repo_name}] {msg}")
+        return False, msg
+    if not shutil.which("gh"):
+        msg = "gh CLI not found on PATH; skipping PR creation"
+        log(f"[{repo_name}] WARNING: {msg}")
+        return False, msg
+
+    try:
+        existing = run_cmd(["gh", "pr", "view", head, "--json", "url", "-q", ".url"], repo, 30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = f"gh pr view failed: {exc}"
+        log(f"[{repo_name}] WARNING: {msg}")
+        return False, msg
+    existing_url = (existing.stdout or "").strip()
+    if existing.returncode == 0 and existing_url:
+        log(f"[{repo_name}] PR already exists for '{head}': {existing_url}")
+        return True, existing_url
+    view_out = f"{existing.stdout or ''}\n{existing.stderr or ''}".strip()
+    if existing.returncode != 0 and _gh_auth_error(view_out):
+        msg = "gh CLI is not authenticated; skipping PR creation"
+        log(f"[{repo_name}] WARNING: {msg}")
+        return False, msg
+
+    try:
+        created = run_cmd(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--base",
+                base,
+                "--head",
+                head,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            repo,
+            60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = f"gh pr create failed: {exc}"
+        log(f"[{repo_name}] WARNING: {msg}")
+        return False, msg
+    if created.returncode == 0:
+        lines = [line.strip() for line in (created.stdout or "").splitlines() if line.strip()]
+        url = lines[-1] if lines else ""
+        log(f"[{repo_name}] created PR for '{head}' -> '{base}': {url}")
+        return True, url
+    err = f"{created.stdout or ''}\n{created.stderr or ''}".strip()
+    if _gh_auth_error(err):
+        msg = "gh CLI is not authenticated; skipping PR creation"
+    else:
+        msg = f"gh pr create failed: {_truncate_detail(err, 300)}"
+    log(f"[{repo_name}] WARNING: {msg}")
+    return False, msg
+
+
+def _classify_pr_check(check: dict[str, Any]) -> str:
+    bucket = str(check.get("bucket") or "").strip().lower()
+    state = str(check.get("state") or "").strip().lower()
+    if bucket == "pass" or state in {"success", "successful", "passed", "pass"}:
+        return "pass"
+    if bucket == "fail" or state in {
+        "failure",
+        "failed",
+        "error",
+        "timed_out",
+        "startup_failure",
+        "cancelled",
+        "canceled",
+        "action_required",
+    }:
+        return "fail"
+    if bucket in {"skipping", "skip"} or state in {"skipped", "neutral"}:
+        return "skip"
+    if bucket in {"cancel"}:
+        return "fail"
+    return "pending"
+
+
+def poll_pr_checks(
+    repo: pathlib.Path,
+    pr_url_or_branch: str,
+    timeout_sec: int,
+    poll_sec: int,
+) -> tuple[str, str]:
+    """Poll `gh pr checks` until checks settle or timeout.
+
+    Returns (status, detail) where status is one of 'passed', 'failed',
+    'timeout', or 'unavailable' and detail is a concise truncated failure text.
+    """
+    ref = str(pr_url_or_branch or "").strip()
+    if not ref:
+        return "unavailable", "no PR reference provided"
+    if not shutil.which("gh"):
+        return "unavailable", "gh CLI not found on PATH"
+    timeout = max(0, _resolve_opt_int(timeout_sec, 900))
+    poll = max(0, _resolve_opt_int(poll_sec, 30))
+    deadline = time.monotonic() + timeout
+    last_detail = ""
+
+    while True:
+        cmd_timeout = min(60, max(10, poll or 10))
+        try:
+            res = run_cmd(["gh", "pr", "checks", ref, "--json", "name,state,bucket,link"], repo, cmd_timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "unavailable", _truncate_detail(f"gh pr checks failed: {exc}", 300)
+
+        raw = (res.stdout or "").strip()
+        checks: list[Any] | None = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    checks = parsed
+            except json.JSONDecodeError:
+                checks = None
+        if checks is None:
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+            if _gh_auth_error(combined):
+                return "unavailable", "gh CLI is not authenticated"
+            return "unavailable", _truncate_detail(f"gh pr checks unavailable: {combined}", 300)
+
+        if not checks:
+            last_detail = "no checks reported yet"
+        else:
+            failures: list[str] = []
+            pending: list[str] = []
+            for check in checks:
+                if not isinstance(check, dict):
+                    continue
+                kind = _classify_pr_check(check)
+                label = str(check.get("name") or check.get("workflow") or "check").strip()
+                state = str(check.get("state") or "").strip()
+                if kind == "fail":
+                    failures.append(f"{label} ({state or 'failed'})")
+                elif kind == "pending":
+                    pending.append(label)
+            if failures:
+                return "failed", _truncate_detail("; ".join(failures), 400)
+            if not pending:
+                return "passed", ""
+            last_detail = f"pending checks: {', '.join(pending)}"
+
+        if time.monotonic() >= deadline:
+            return "timeout", _truncate_detail(last_detail or f"timed out after {timeout}s", 300)
+        time.sleep(poll)
+
+
+
 def git_branch(repo: pathlib.Path) -> str:
     r = run_cmd(["git", "branch", "--show-current"], repo, 15)
     return r.stdout.strip()
@@ -549,7 +788,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         }
     title = str(entry.get("title") or entry.get("task_id") or "task").strip()
     tid = slugify_task_id(str(entry.get("task_id") or title))
-    return {
+    result = {
         "task_id": tid,
         "title": title,
         "instructions": str(entry.get("instructions") or title),
@@ -560,6 +799,10 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
         "status": str(entry.get("status") or "pending"),
     }
+    for opt_key in ("open_pr", "wait_for_ci", "ci_timeout_sec", "ci_poll_sec"):
+        if entry.get(opt_key) is not None:
+            result[opt_key] = entry[opt_key]
+    return result
 
 
 def pop_next_queued_task(
@@ -1365,6 +1608,35 @@ def run_project_cycle(
 
     restored_from_stash = restore_task_stash(repo, task_id, name) if not allow_dirty else False
 
+    def block_after_push(commit_msg: str, pr_url: str, ci_status: str, issues: list[str]) -> str:
+        if not allow_dirty and git_is_dirty(repo):
+            stash_blocked_changes(repo, task_id)
+        extra: dict[str, Any] = {
+            "branch": target_branch,
+            "commit_msg": commit_msg,
+            "pushed": True,
+            "pr_url": pr_url,
+            "ci_status": ci_status,
+            "issues": issues,
+        }
+        pstate["blocked"].append(
+            {
+                "task_id": task_id,
+                "title": title,
+                "source": source,
+                "at": now_iso(),
+                **extra,
+            }
+        )
+        if queue_idx is not None:
+            update_queue_item_status(qpath, queue_idx, proj, "blocked", extra)
+        pstate["active_task"] = None
+        pstate["last_status"] = f"blocked:{task_id}"
+        save_state(state)
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        return "blocked"
+
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
         pstate["active_task"]["round"] = rnd
@@ -1496,19 +1768,79 @@ def run_project_cycle(
                     restore_default_branch(repo, expected_branch, name)
                 return "blocked"
 
-            pstate["completed"].append(
-                {
-                    "task_id": task_id,
-                    "title": title,
-                    "source": source,
-                    "branch": target_branch,
-                    "commit_msg": commit_msg,
-                    "at": now_iso(),
-                    "pushed": True,
-                }
-            )
+            pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
+            do_open_pr = bool(pr_cfg["open_pr"])
+            do_wait_ci = do_open_pr and bool(pr_cfg["wait_for_ci"])
+            pr_url = ""
+            ci_status = ""
+            pr_attempted = False
+            if do_open_pr:
+                if target_branch == base_branch or target_branch in PROTECTED_BRANCHES:
+                    log(
+                        f"[{name}] PR skipped: branch '{target_branch}' is not eligible "
+                        f"(base '{base_branch}')"
+                    )
+                else:
+                    pr_attempted = True
+                    pr_title = clamp_commit_header(commit_msg, 72) or f"chore({name}): {title}"
+                    pr_body = (
+                        f"Task: {task_id}\n\n{plan.get('instructions', '')}\n\n"
+                        "Acceptance criteria:\n"
+                        + ("\n".join(f"- {c}" for c in acceptance_criteria) or "- (none)")
+                        + f"\n\nVerification: {test_cmd or '(none)'}\n"
+                    )
+                    ok_pr, pr_detail = ensure_pull_request(repo, target_branch, base_branch, pr_title, pr_body)
+                    if ok_pr:
+                        pr_url = pr_detail
+                        log(f"[{name}] PR ready for '{target_branch}': {pr_url}")
+                    else:
+                        log(f"[{name}] WARNING: PR creation skipped/failed: {pr_detail}")
+                    if do_wait_ci:
+                        ci_status, ci_detail = poll_pr_checks(
+                            repo,
+                            pr_url or target_branch,
+                            int(pr_cfg["ci_timeout_sec"]),
+                            int(pr_cfg["ci_poll_sec"]),
+                        )
+                        log(
+                            f"[{name}] CI status for {pr_url or target_branch}: {ci_status}"
+                            + (f" ({ci_detail})" if ci_detail else "")
+                        )
+                        if ci_status == "failed":
+                            ci_issue = f"CI checks failed: {ci_detail}" if ci_detail else "CI checks failed"
+                            review_issues = [ci_issue]
+                            if rnd < max_rounds:
+                                log(f"[{name}] CI FAILED on round {rnd}/{max_rounds}; feeding failure back to ao-coder")
+                                continue
+                            issues = [ci_issue]
+                            return block_after_push(commit_msg, pr_url, ci_status, issues)
+                        if ci_status == "timeout":
+                            timeout_note = f"CI checks timed out after {pr_cfg['ci_timeout_sec']}s"
+                            issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
+                            log(f"[{name}] CI TIMEOUT on round {rnd}/{max_rounds}; keeping PR for inspection: {pr_url}")
+                            return block_after_push(commit_msg, pr_url, ci_status, [issue])
+
+            completed_entry: dict[str, Any] = {
+                "task_id": task_id,
+                "title": title,
+                "source": source,
+                "branch": target_branch,
+                "commit_msg": commit_msg,
+                "at": now_iso(),
+                "pushed": True,
+            }
+            if pr_attempted:
+                completed_entry["pr_url"] = pr_url
+            if pr_attempted and do_wait_ci:
+                completed_entry["ci_status"] = ci_status
+            pstate["completed"].append(completed_entry)
             if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "commit_msg": commit_msg, "pushed": True})
+                done_extra: dict[str, Any] = {"branch": target_branch, "commit_msg": commit_msg, "pushed": True}
+                if pr_attempted:
+                    done_extra["pr_url"] = pr_url
+                if pr_attempted and do_wait_ci:
+                    done_extra["ci_status"] = ci_status
+                update_queue_item_status(qpath, queue_idx, proj, "done", done_extra)
             pstate["active_task"] = None
             pstate["last_status"] = f"pushed:{task_id}"
             save_state(state)
