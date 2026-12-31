@@ -229,7 +229,9 @@ def parse_request_meta(body: bytes) -> tuple[bool, str | None, tuple[str, ...]]:
                         name = fn.get("name") if isinstance(fn, dict) else item.get("name")
                         if name:
                             tool_names.append(str(name))
-            return bool(payload.get("stream", False)), payload.get("model"), tuple(sorted(set(tool_names)))
+            raw_model = payload.get("model")
+            model = raw_model if isinstance(raw_model, str) else None
+            return bool(payload.get("stream", False)), model, tuple(sorted(set(tool_names)))
     except Exception:
         pass
     return False, None, ()
@@ -344,9 +346,11 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
 
     while True:
         stats["queued"] += 1
+        dequeued = False
         try:
             async with lock:
                 stats["queued"] -= 1
+                dequeued = True
                 stats["in_flight"] += 1
                 try:
                     elapsed = time.monotonic() - last_request_at
@@ -385,7 +389,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                 last_usage: dict[str, int] | None = None
                                 last_usage_keys: list[str] | None = None
                                 try:
-                                    async for chunk in resp.aiter_raw():
+                                    async for chunk in resp.aiter_bytes():
                                         if chunk:
                                             pending += chunk
                                             while b"\n" in pending:
@@ -520,10 +524,11 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 finally:
                     stats["in_flight"] -= 1
         except httpx.HTTPError as exc:
-            if stats["queued"] > 0:
-                stats["queued"] -= 1
             wait = compute_wait(attempt, None)
             status_note = f"{type(exc).__name__}: {exc}"
+        finally:
+            if not dequeued:
+                stats["queued"] = max(0, stats["queued"] - 1)
 
         attempt += 1
         stats["total_retries"] += 1

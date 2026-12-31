@@ -127,7 +127,7 @@ Usually called automatically by `runner.py`, but runnable directly:
 - **`ERROR: TokenRouter queue proxy is not reachable`:** Run `./start.sh`, or check `logs/proxy.log`. Common cause: missing `TOKENROUTER_API_KEY` in `.env` or wrong `PROXY_PORT`.
 - **`SKIP: working tree is dirty`:** Commit or stash manual edits in the target repo before running `runner.py`.
 - **`SKIP: on branch 'X', expected 'staging'`:** Switch the repo to `staging` (or update `"branch"` in `projects.json`).
-- **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.) or secret regex matches, or resolve rebase conflicts manually in the target repo.
+- **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.; `.env.example`/`.env.sample`/`.env.template` are exempt) or secret regex matches, or resolve rebase conflicts manually in the target repo.
 - **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons.
 - **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
 - **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.

@@ -4,25 +4,49 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$DIR/logs" "$DIR/state"
 
+env_get() {
+  local key="$1" file="$DIR/.env" line
+  [[ -f "$file" ]] || return 0
+  line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$file" | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 0
+  printf '%s' "${line#*=}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+if [[ -z "${PROXY_PORT:-}" ]]; then
+  PROXY_PORT="$(env_get PROXY_PORT)"
+fi
+PORT="${PROXY_PORT:-47821}"
+
 # 1. Start TokenRouter queue proxy if not already healthy
-if ! curl -sf http://127.0.0.1:${PROXY_PORT:-47821}/health >/dev/null 2>&1; then
-  echo "[start] Starting TokenRouter queue proxy on 127.0.0.1:${PROXY_PORT:-47821}..."
+if ! curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  if [[ ! -x "$DIR/.venv/bin/uvicorn" ]]; then
+    echo "[start] ERROR: $DIR/.venv/bin/uvicorn not found. Create .venv and install deps (see README)." >&2
+    exit 1
+  fi
+  echo "[start] Starting TokenRouter queue proxy on 127.0.0.1:${PORT}..."
   nohup "$DIR/.venv/bin/uvicorn" proxy:app \
     --app-dir "$DIR" \
     --host 127.0.0.1 \
-    --port "${PROXY_PORT:-47821}" \
+    --port "$PORT" \
     --no-access-log \
     >> "$DIR/logs/proxy.log" 2>&1 &
   echo $! > "$DIR/proxy.pid"
+  PROXY_READY=0
   for _ in $(seq 1 15); do
-    if curl -sf http://127.0.0.1:${PROXY_PORT:-47821}/health >/dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      PROXY_READY=1
       echo "[start] Proxy is healthy (PID $(cat "$DIR/proxy.pid"))"
       break
     fi
     sleep 1
   done
+  if [[ "$PROXY_READY" -eq 0 ]]; then
+    echo "[start] ERROR: Proxy did not become healthy on 127.0.0.1:${PORT}. Check logs/proxy.log." >&2
+    tail -n 20 "$DIR/logs/proxy.log" >&2 2>/dev/null || true
+    exit 1
+  fi
 else
-  echo "[start] Proxy already running on 127.0.0.1:${PROXY_PORT:-47821}"
+  echo "[start] Proxy already running on 127.0.0.1:${PORT}"
 fi
 
 # 2. Start watchdog loop for runner.py (pass through optional args, e.g. --project echo-gate)

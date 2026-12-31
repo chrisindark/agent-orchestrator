@@ -7,7 +7,7 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 | Component | Role |
 | :--- | :--- |
 | `proxy.py` | Local FastAPI OpenAI-compatible proxy (`http://127.0.0.1:47821/v1`). Serializes upstream calls via `asyncio.Lock`, enforces minimum spacing and `-free` model guard, retries transient failures with backoff/jitter, tracks token usage (streaming SSE & JSON), and serves `GET /health`. |
-| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`/signals, enforces pre-flight guards, watches all resolved queue locations for idle wake-up, rotates/prunes logs, and sends a one-shot macOS notification on busy → idle. |
+| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`/signals, enforces pre-flight guards, watches all resolved queue locations for idle wake-up, rotates/prunes logs, and sends a one-shot desktop notification (`osascript` / `notify-send`) on busy → idle. |
 | `discover.py` | Standalone, manual task discovery script. Runs `ao-orchestrator` read-only against target repos, deduplicates proposals against queues/history, prints candidate tasks, and optionally appends them as `pending` via `--enqueue`. Never edits repos or pushes git. |
 | `preview.py` | Zero-LLM queue inspector showing pending FIFO items, git status, and next action per project. Optionally supports `--discover` for a single read-only preview on empty queues. |
 | `git_push_staging.sh` | Deterministic commit and push guard. Enforces branch check, remote existence, blocked secret/local-agent file list, staged diff secret regex scan, `git pull --rebase`, and no force-push. |
@@ -79,7 +79,7 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
   - `state/stop.requested` — sentinel created by `stop.sh` for graceful exit between tasks/projects.
   - `logs/` — `proxy.log`, `runner.log` (+ `.1`–`.3` rotated backups and `runner.log.lock`), `watchdog.log`, per-step OpenCode logs (`<repo>-<label>.log`), and diff backups (`<repo>-blocked-<task_id>.patch`, `<repo>-interrupted-<task_id>-<timestamp>.patch`).
   - `proxy.pid` / `watchdog.pid` — PID files managed by `start.sh` / `stop.sh`.
-- **Startup recovery (`recover_interrupted_state`):** After acquiring `state/runner.lock`, any `in_progress` queue item is guaranteed orphaned and is reconciled back to `done` (if in `completed`), `blocked` (if in `blocked`), or `pending` (`last_error: "interrupted_before_completion"`). If a project had an `active_task` recorded and its worktree is dirty on the expected branch (and `--allow-dirty` is false), `runner.py` saves `git diff` to `logs/` and runs `git stash push -u -m "ao-interrupted-<task_id>"` before clearing `active_task`.
+- **Startup recovery (`recover_interrupted_state`):** After acquiring `state/runner.lock`, any `in_progress` queue item is guaranteed orphaned and is reconciled back to `done` (if in `completed`), `blocked` (if in `blocked`), or `pending` (`last_error: "interrupted_before_completion"`). If a project had an `active_task` recorded and its worktree is dirty on the expected branch (and `--allow-dirty` is false), `runner.py` saves `git diff` to `logs/` and runs `git stash push -u -m "ao-interrupted-<task_id>"` before clearing `active_task`. If `ao-coder` or `ao-reviewer` invocation fails (e.g., timeout or missing binary), its WIP is likewise stashed as `ao-interrupted-<task_id>`, the queue item is reset to `pending`, and `active_task` is cleared so the next retry can restore cleanly.
 
 ## Git & Secret Guardrails
 
@@ -87,7 +87,7 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 2. `git_push_staging.sh` refuses to commit/push if:
    - current branch != `expected_branch`,
    - no `origin` remote is configured,
-   - `git status --porcelain` matches `.env`, `credentials`, `id_rsa`, `id_ed25519`, `.pem`, `.key`, `.claude/`, or `.repowise/`,
-   - staged diff matches `TOKENROUTER_API_KEY`, `sk-[A-Za-z0-9]{24,}`, `ghp_[A-Za-z0-9]{30,}`, or `AKIA[0-9A-Z]{16}`,
+   - `git status --porcelain -z --untracked-files=all` matches `.env`/`.env.*` (except `.env.example`, `.env.sample`, `.env.template`), `credentials`, `id_rsa`, `id_ed25519`, `.pem`, `.key`, `.claude/`, or `.repowise/` (rename origin paths, quoted/spaced paths, and files inside untracked directories are all inspected),
+   - staged diff matches a non-empty `TOKENROUTER_API_KEY=...`/`TOKENROUTER_API_KEY: ...` assignment, `sk-[A-Za-z0-9]{24,}`, `ghp_[A-Za-z0-9]{30,}`, or `AKIA[0-9A-Z]{16}`,
    - `git pull --rebase origin <branch>` hits a conflict (aborts rebase and keeps the commit locally; never force-pushes).
 3. `git_push_staging.sh` stages all changes via `git add -A` only after those checks pass.
