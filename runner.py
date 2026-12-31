@@ -1800,6 +1800,45 @@ def run_repo_worker(
     watch_queues: bool = True,
     idle_log_interval_sec: int | None = None,
 ) -> list[str]:
+    """Run one repo worker loop, isolating unexpected failures to this project."""
+    name = proj["name"]
+    try:
+        return _run_repo_worker_loop(
+            proj,
+            cfg,
+            state,
+            dry_run=dry_run,
+            no_push=no_push,
+            allow_dirty=allow_dirty,
+            force_orchestrator=force_orchestrator,
+            once=once,
+            max_tasks_per_run=max_tasks_per_run,
+            coordinator=coordinator,
+            guard_paths=guard_paths,
+            watch_queues=watch_queues,
+            idle_log_interval_sec=idle_log_interval_sec,
+        )
+    except Exception as exc:
+        log(f"[{name}] WORKER ERROR: {type(exc).__name__}: {exc}")
+        return []
+
+
+def _run_repo_worker_loop(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    no_push: bool = False,
+    allow_dirty: bool = False,
+    force_orchestrator: bool = False,
+    once: bool = False,
+    max_tasks_per_run: int = 0,
+    coordinator: RunCoordinator | None = None,
+    guard_paths: list[pathlib.Path] | None = None,
+    watch_queues: bool = True,
+    idle_log_interval_sec: int | None = None,
+) -> list[str]:
     """Strictly FIFO single-repo worker loop for parallel execution.
 
     Only this thread runs cycles for `proj`, so no two tasks ever run
@@ -1854,29 +1893,31 @@ def run_repo_worker(
 
         if not coordinator.acquire_task_slot():
             break
-        coordinator.mark_busy(name)
-        if not coordinator.acquire_concurrency():
-            coordinator.finish_task_slot(processed=False)
-            break
-
+        processed = False
         outcome = "error"
         try:
-            outcome = run_project_cycle(
-                proj,
-                cfg,
-                state,
-                dry_run=dry_run,
-                no_push=no_push,
-                allow_dirty=allow_dirty,
-                force_orchestrator=force_orchestrator,
-            )
+            coordinator.mark_busy(name)
+            if not coordinator.acquire_concurrency():
+                break
+            try:
+                outcome = run_project_cycle(
+                    proj,
+                    cfg,
+                    state,
+                    dry_run=dry_run,
+                    no_push=no_push,
+                    allow_dirty=allow_dirty,
+                    force_orchestrator=force_orchestrator,
+                )
+            except Exception as exc:
+                log(f"[{name}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
+            finally:
+                coordinator.release_concurrency()
+            processed = outcome in {"done", "blocked"}
         except Exception as exc:
-            log(f"[{name}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
+            log(f"[{name}] UNHANDLED WORKER ERROR: {type(exc).__name__}: {exc}")
         finally:
-            coordinator.release_concurrency()
-
-        processed = outcome in {"done", "blocked"}
-        coordinator.finish_task_slot(processed=processed)
+            coordinator.finish_task_slot(processed=processed)
         outcomes.append(outcome)
         cycles += 1
         # Match sequential behavior: force_orchestrator applies to the first pass only.
@@ -2011,6 +2052,12 @@ def main() -> int:
         log("No enabled projects in projects.json.")
         return 0
     effective_parallel = resolve_max_parallel_repos(cfg, args.max_parallel_repos, len(projects))
+    mode = "parallel" if effective_parallel > 1 else "sequential"
+    project_names = ", ".join(str(proj.get("name", "?")) for proj in projects)
+    log(
+        f"Startup: mode={mode} max_parallel_repos={effective_parallel} "
+        f"enabled_projects=[{project_names}]"
+    )
     watch_paths = queue_watch_paths(projects, cfg)
     guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"]) for proj in projects]
 
@@ -2057,14 +2104,18 @@ def main() -> int:
         )
         if args.once:
             def _run_once(proj: dict[str, Any]) -> list[str]:
-                return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
+                try:
+                    return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
+                except BaseException as exc:
+                    log(f"[{proj['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    return []
 
             with ThreadPoolExecutor(max_workers=effective_parallel) as pool:
                 futures = [pool.submit(_run_once, proj) for proj in projects]
                 for fut in futures:
                     try:
                         fut.result()
-                    except Exception as exc:
+                    except BaseException as exc:
                         log(f"Parallel --once worker error: {type(exc).__name__}: {exc}")
             if coordinator.limit_reached:
                 log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
@@ -2076,7 +2127,7 @@ def main() -> int:
             def _run_worker(p: dict[str, Any] = proj) -> None:
                 try:
                     run_repo_worker(p, cfg, state, once=False, **worker_kwargs)
-                except Exception as exc:
+                except BaseException as exc:
                     log(f"[{p['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
 
             th = threading.Thread(target=_run_worker, name=f"repo-worker-{proj['name']}")

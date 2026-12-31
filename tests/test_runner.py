@@ -157,6 +157,82 @@ class TestRunnerHelpers(unittest.TestCase):
             finally:
                 runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
 
+    def test_recover_interrupted_state_two_projects_simultaneously(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qdir = t / "queues"
+            qdir.mkdir()
+            projects = []
+            state_projects = {}
+            queue_items = {}
+            repos = {}
+            for name in ("alpha", "beta"):
+                repo = t / f"{name}-repo"
+                _init_repo(repo)
+                (repo / "base.txt").write_text(f"{name}-wip\n", encoding="utf-8")
+                repos[name] = repo
+                projects.append({"name": name, "path": str(repo), "branch": "staging"})
+                task_id = f"{name}-interrupted"
+                qfile = qdir / f"{name}.json"
+                qfile.write_text(
+                    json.dumps(
+                        [
+                            {"task_id": task_id, "title": f"{name} active", "status": "in_progress"},
+                            {"task_id": f"{name}-pending", "title": "Pending", "status": "pending"},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                queue_items[name] = qfile
+                state_projects[name] = {
+                    "completed": [],
+                    "blocked": [],
+                    "active_task": {"task_id": task_id, "title": f"{name} active"},
+                    "last_status": f"coding:{task_id}",
+                }
+
+            orig_logs, orig_state, orig_lock = (
+                runner.LOGS_DIR,
+                runner.STATE_PATH,
+                runner.STATE_LOCK_PATH,
+            )
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            runner.STATE_LOCK_PATH = t / "state" / "state.lock"
+            try:
+                cfg = {"queues_dir": str(qdir)}
+                state = {"projects": state_projects, "daily_usage": {}, "idle_notified": False}
+                runner.recover_interrupted_state(projects, cfg, state, allow_dirty=False)
+
+                for name in ("alpha", "beta"):
+                    task_id = f"{name}-interrupted"
+                    items = json.loads(queue_items[name].read_text(encoding="utf-8"))
+                    self.assertEqual(items[0]["status"], "pending")
+                    self.assertIn("recovered_at", items[0])
+                    self.assertEqual(items[0]["last_error"], "interrupted_before_completion")
+                    self.assertEqual(items[1]["status"], "pending")
+                    self.assertFalse(runner.git_is_dirty(repos[name]))
+                    self.assertIsNone(state["projects"][name]["active_task"])
+                    self.assertEqual(
+                        state["projects"][name]["last_status"], f"recovered:{task_id}"
+                    )
+                    patches = list(
+                        runner.LOGS_DIR.glob(f"{name}-repo-interrupted-{task_id}-*.patch")
+                    )
+                    self.assertEqual(len(patches), 1)
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                for name in ("alpha", "beta"):
+                    self.assertIsNone(saved["projects"][name]["active_task"])
+                    self.assertEqual(
+                        saved["projects"][name]["last_status"], f"recovered:{name}-interrupted"
+                    )
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = (
+                    orig_logs,
+                    orig_state,
+                    orig_lock,
+                )
+
     def test_prune_old_logs_preserves_core_and_recent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logs = pathlib.Path(tmp) / "logs"

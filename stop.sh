@@ -18,7 +18,7 @@ for arg in "$@"; do
 Usage: stop.sh [--all] [--force|--now] [--no-wait]
 
 Default (graceful): creates state/stop.requested and waits for runner.py to
-finish the active task cleanly before exiting.
+finish all active repo task(s) cleanly before exiting.
   --all      Also stop proxy.py once the watchdog has stopped.
   --force    Stop immediately (kills watchdog, runner.py, and grandchild opencode
              processes). Next start.sh auto-recovers interrupted tasks and
@@ -60,13 +60,13 @@ if [[ -f "$DIR/watchdog.pid" ]]; then
       echo "[stop] Force-stopped watchdog + runner + child opencode processes (PID $PID)."
       echo "[stop] Next ./start.sh will reset interrupted queue items and safely stash any interrupted WIP."
     elif [[ "$NO_WAIT" -eq 1 ]]; then
-      echo "[stop] Graceful stop requested ($STOP_SENTINEL). Watchdog (PID $PID) will exit after current task finishes."
+      echo "[stop] Graceful stop requested ($STOP_SENTINEL). Watchdog (PID $PID) will exit after all active repo task(s) finish."
       if [[ "$STOP_PROXY" -eq 1 ]]; then
         echo "[stop] Note: proxy left running because --no-wait was used; run './stop.sh --all' once watchdog exits."
       fi
       exit 0
     else
-      echo "[stop] Graceful stop requested. Waiting for watchdog (PID $PID) to finish the active task..."
+      echo "[stop] Graceful stop requested. Waiting for watchdog (PID $PID) to finish all active repo task(s)..."
       WAITED=0
       while kill -0 "$PID" 2>/dev/null; do
         if (( WAITED > 0 && WAITED % 15 == 0 )); then
