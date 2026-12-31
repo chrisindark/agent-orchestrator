@@ -28,6 +28,7 @@ Configuration is split across three files:
 | `ENFORCE_FREE_ONLY` | `proxy.py` | `1` | `1` | When truthy (`1`/`true`/`yes`), rejects models not ending in `-free` or `:free` on `tokenrouter`/`openrouter` with HTTP `403`. Groq free-tier models do not use a `-free` suffix, so Groq relies on the account's free-tier limit. |
 | `REQUEST_TIMEOUT_SEC` | `proxy.py` | `300.0` | `300.0` | `httpx` request timeout in seconds (connect timeout is fixed at `30.0s`). |
 | `OPENCODE_BIN` | `runner.py` | auto (`PATH`, else `~/.opencode/bin/opencode`) | *(not set)* | Override path to the OpenCode CLI executable. |
+| `AO_NO_STDOUT_LOG` | `runner.py` / `start.sh` | *(unset)* | *(not set)* | When `1`, suppresses echoing `runner.log` lines to stdout (used by `start.sh` to avoid duplicating every line in `logs/watchdog.log`; errors/tracebacks still land there via stderr). |
 
 ---
 
@@ -42,10 +43,18 @@ Configuration is split across three files:
 | `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
 | `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
 | `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
-| `pause_between_tasks_sec` | `int` | `15` | Sleep duration between project cycles in continuous mode. |
-| `pause_when_idle_sec` | `int` | `300` | Sleep duration when a full pass makes no progress (`done`/`blocked`). |
+| `pause_between_tasks_sec` | `int` | `15` | Sleep duration (seconds, clamped `>= 1`) between active project cycles in continuous mode. Skipped for `idle`/`skip` outcomes. |
+| `pause_when_idle_sec` | `int` | `300` | Maximum idle wait (seconds, clamped `>= 60`) when a full pass makes no progress. With `watch_queues: true`, queue edits wake earlier (kqueue on macOS/BSD, ~1s poll fallback on Linux) and this acts as the fallback sweep interval (e.g., `900`–`1800`). |
+| `idle_log_interval_sec` | `int` | `3600` | Minimum interval (seconds, clamped `>= 60`) between repeated idle/guard log lines. Guard reason details (e.g., changing disk %) are deduplicated by reason kind. |
 | `idle_recheck_sec` | `int` | `0` | Only used when `queue_only: false`. `0` waits indefinitely after `idle_none` until `HEAD`/docs change; positive value re-checks after N seconds. |
+| `watch_queues` | `bool` | `true` | Watch all resolved queue locations (`queues_dir`, per-project `tasks_file`, `<queues_dir>/<name>.json`, `<repo>/tasks.json`) and `state/` so queue edits or `stop.requested` wake the idle wait promptly. Uses stdlib `kqueue` on macOS/BSD and a 1s `Event.wait` poll fallback elsewhere. |
+| `log_retention_days` | `int` | `14` | Days to retain per-step `logs/*.log` and `*.patch` files (`0` disables pruning). Pruned at startup and once every 24h while the loop runs. Core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved and `runner.log` rotates at 5 MB × 3 backups (cross-process locked via `runner.log.lock`). |
+| `min_free_disk_pct` | `float` | `15` | Pre-flight guard: pause execution passes when free disk space drops below this percentage on the orchestrator directory or any enabled project repo (`0` disables; unreadable paths are skipped). |
+| `pause_on_battery` | `bool` | `false` | Pre-flight guard: when `true`, pause execution passes while a laptop is running on battery power (macOS `pmset`; Linux sysfs `power_supply` including USB/Wireless online supplies). |
+| `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
+| `max_calls_per_day` | `int` | `0` | Pause execution passes once `daily_usage[today].total_calls` reaches this budget (`0` = unlimited). State is refreshed from disk before checks; checked between projects/tasks, so an in-flight task may finish slightly above the cap. |
 | `queue_only` | `bool` | `true` | When `true`, empty queues go idle instead of invoking `ao-orchestrator`. Set `false` to re-enable automatic roadmap discovery. |
+| `opencode_standalone` | `bool` | `false` | When `false` (default), `opencode run` reuses the shared background OpenCode service (start it with `opencode service start`) to save RAM/swap. Set `true` to pass `--standalone` and skip the service dependency. |
 | `opencode_timeout_sec` | `int` | `1800` | Per-invocation timeout for `opencode run`. |
 | `proxy_url` | `string` | `http://127.0.0.1:47821` | Health-check URL used by `runner.py`, `preview.py --discover`, and `discover.py`. |
 | `queues_dir` | `string` | `<repo>/queues` | Optional override directory for `<project>.json` queue files (`~` expanded). |

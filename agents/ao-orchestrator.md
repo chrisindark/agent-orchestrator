@@ -31,7 +31,7 @@ Your job is READ-ONLY planning. NEVER edit, create, or delete files, and NEVER r
 Inspect (be token-efficient — aim for <= 6 tool calls, avoid dumping whole files or running broad `find`/`cat` loops):
 1. The project's `AGENTS.md`, `ROADMAP.md` / `roadmap.md`, `PRIORITIES.md`, and `README.md` (whatever exists).
 2. Recent commits (`git log -n 10 --oneline`) and current status (`git status --short`).
-3. Use `repowise` (`search_codebase`, `get_context` with `include=["skeleton"]`, `get_answer`) and/or `codebase-memory-mcp` (`search_graph`, `trace_path`, `get_code_snippet`, `check_index_coverage`) FIRST for code discovery instead of reading entire source directories via bash. Fall back to `read`/`grep`/`glob` only for config/non-code files or missed coverage.
+3. Use `repowise` (`search_codebase`, `get_context` with `include=["skeleton"]`, `get_answer`) and/or `codebase-memory-mcp` (`search_graph`, `trace_path`, `get_code_snippet`, `check_index_coverage`) FIRST for code discovery instead of reading entire source directories via bash. Fall back to `read`/`grep`/`glob` only for config/non-code files or missed coverage, and always exclude `.git/objects`, `node_modules`, `.venv`, `__pycache__`, `dist`, `build`, and cache folders.
 4. Any completed/blocked task history passed in the prompt so you never repeat a finished or blocked task.
 
 Pick ONE small, concrete, independently verifiable engineering task (bug fix, missing unit test, incomplete roadmap item, typecheck/lint fix, or small feature slice) that fits inside a single focused commit on the target branch.
