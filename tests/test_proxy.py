@@ -4,16 +4,24 @@ import json
 import os
 import pathlib
 import sys
+import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("TOKENROUTER_API_KEY", "test-key")
+os.environ.setdefault("OPENROUTER_API_KEY", "test-openrouter-key")
+os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
 try:
+    import httpx  # noqa: E402
     import proxy  # noqa: E402
+    from fastapi.testclient import TestClient  # noqa: E402
 except (ImportError, RuntimeError) as exc:  # optional server deps may be absent
     proxy = None  # type: ignore[assignment]
+    httpx = None  # type: ignore[assignment]
+    TestClient = None  # type: ignore[assignment]
     PROXY_IMPORT_ERROR: Exception | None = exc
 else:
     PROXY_IMPORT_ERROR = None
@@ -21,6 +29,14 @@ else:
 
 @unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
 class TestProxyHelpers(unittest.TestCase):
+    def test_parse_retry_after(self) -> None:
+        self.assertEqual(proxy.parse_retry_after("5", 300.0), 5.0)
+        self.assertEqual(proxy.parse_retry_after("0.2", 300.0), 1.0)
+        self.assertEqual(proxy.parse_retry_after("-3", 300.0), 1.0)
+        self.assertEqual(proxy.parse_retry_after("not-a-number", 300.0), 300.0)
+        self.assertEqual(proxy.parse_retry_after("not-a-number", 0.0), 1.0)
+        self.assertEqual(proxy.parse_retry_after(None, 300.0), 300.0)
+
     def test_compute_wait_bounds_and_jitter(self) -> None:
         for attempt in range(8):
             for _ in range(25):
@@ -129,6 +145,191 @@ class TestProxyHelpers(unittest.TestCase):
 
         self.assertEqual(proxy.parse_request_meta(b""), (False, None, ()))
         self.assertEqual(proxy.parse_request_meta(b"{bad json"), (False, None, ()))
+
+
+@unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
+class TestProxyRoutingAndCooldowns(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(proxy.app)
+        now = time.monotonic()
+        for name in proxy.PROVIDERS:
+            proxy.provider_stats[name] = {
+                "total_requests": 0,
+                "total_success": 0,
+                "total_429": 0,
+                "cooldown_until": 0.0,
+            }
+        # Never sleep for spacing in tests and keep cooldown timestamps sane.
+        self._patches = [
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch.object(proxy, "last_request_at", now - 60.0),
+            mock.patch.object(proxy, "ENFORCE_FREE_ONLY", True),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.client.close)
+
+    def _ok_response(self) -> object:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 3,
+                    "total_tokens": 15,
+                },
+            },
+        )
+
+    def _post(self, path: str, model: str) -> object:
+        return self.client.post(
+            path,
+            json={
+                "model": model,
+                "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    def test_free_only_rejects_non_free_models_on_tokenrouter_and_openrouter(self) -> None:
+        with mock.patch.object(
+            proxy.client, "request", new=mock.AsyncMock(return_value=self._ok_response())
+        ) as wrapped:
+            for provider_path, model in (
+                ("/v1/chat/completions", "meta/llama-3-70b-instruct"),
+                ("/providers/openrouter/v1/chat/completions", "openai/gpt-4o"),
+            ):
+                resp = self._post(provider_path, model)
+                self.assertEqual(resp.status_code, 403)
+                self.assertEqual(resp.json()["error"]["type"], "free_only_guard")
+                self.assertIn("ENFORCE_FREE_ONLY=1 blocked non-free model", resp.json()["error"]["message"])
+            self.assertEqual(wrapped.call_count, 0)
+
+    def test_free_only_allows_dash_and_colon_free_suffixes(self) -> None:
+        with mock.patch.object(
+            proxy.client, "request", new=mock.AsyncMock(return_value=self._ok_response())
+        ) as wrapped:
+            resp = self._post("/v1/chat/completions", "deepseek/deepseek-v4.1-flash-1214-free")
+            self.assertEqual(resp.status_code, 200)
+
+            resp = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(wrapped.call_count, 2)
+            first_call, second_call = wrapped.call_args_list
+            self.assertIn(
+                b"deepseek/deepseek-v4.1-flash-1214-free", first_call.kwargs["content"]
+            )
+            self.assertIn("https://api.tokenrouter.com/v1/chat/completions", first_call.args[1])
+            self.assertIn(b"meta-llama/llama-3.3-70b-instruct:free", second_call.kwargs["content"])
+            self.assertIn("https://openrouter.ai/api/v1/chat/completions", second_call.args[1])
+
+    def test_free_only_guard_can_be_disabled(self) -> None:
+        with (
+            mock.patch.object(proxy, "ENFORCE_FREE_ONLY", False),
+            mock.patch.object(
+                proxy.client, "request", new=mock.AsyncMock(return_value=self._ok_response())
+            ) as wrapped,
+        ):
+            resp = self._post("/v1/chat/completions", "paid/model")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(wrapped.call_count, 1)
+
+    def test_groq_allows_models_without_free_suffix(self) -> None:
+        with mock.patch.object(
+            proxy.client, "request", new=mock.AsyncMock(return_value=self._ok_response())
+        ) as wrapped:
+            resp = self._post("/providers/groq/v1/chat/completions", "llama3-8b-8192")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(wrapped.call_count, 1)
+
+    def test_openrouter_fail_fast_429_enters_cooldown(self) -> None:
+        upstream_429 = httpx.Response(
+            429,
+            headers={"retry-after": "7"},
+            json={"error": {"message": "rate limited"}},
+        )
+        with mock.patch.object(
+            proxy.client, "request", new=mock.AsyncMock(return_value=upstream_429)
+        ) as wrapped:
+            resp = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(resp.headers.get("Retry-After"), "7")
+            self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+            self.assertEqual(proxy.provider_stats["openrouter"]["total_429"], 1)
+            self.assertGreater(
+                proxy.provider_stats["openrouter"]["cooldown_until"], time.monotonic()
+            )
+            self.assertEqual(wrapped.call_count, 1)
+
+            # Subsequent request is rejected locally without touching upstream.
+            resp2 = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+            self.assertEqual(resp2.status_code, 429)
+            self.assertEqual(resp2.json()["error"]["type"], "proxy_provider_cooldown")
+            self.assertIn("hard-429 cooldown", resp2.json()["error"]["message"])
+            self.assertEqual(wrapped.call_count, 1)
+
+    def test_groq_fail_fast_429_uses_default_cooldown(self) -> None:
+        with (
+            mock.patch.object(proxy, "PROVIDER_COOLDOWN_SEC", 123.0),
+            mock.patch.object(
+                proxy.client,
+                "request",
+                new=mock.AsyncMock(
+                    return_value=httpx.Response(
+                        429, json={"error": {"message": "rate limited"}}
+                    )
+                ),
+            ) as wrapped,
+        ):
+            before = time.monotonic()
+            resp = self._post("/providers/groq/v1/chat/completions", "llama3-8b-8192")
+            self.assertEqual(resp.status_code, 429)
+            self.assertEqual(resp.headers.get("Retry-After"), "123")
+            self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+            self.assertGreaterEqual(
+                proxy.provider_stats["groq"]["cooldown_until"], before + 120.0
+            )
+            self.assertEqual(wrapped.call_count, 1)
+
+            resp2 = self._post("/providers/groq/v1/chat/completions", "llama3-8b-8192")
+            self.assertEqual(resp2.status_code, 429)
+            self.assertEqual(resp2.json()["error"]["type"], "proxy_provider_cooldown")
+            self.assertEqual(wrapped.call_count, 1)
+
+    def test_tokenrouter_429_retries_instead_of_cooldown(self) -> None:
+        with (
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 1),
+            mock.patch.object(
+                proxy.client,
+                "request",
+                new=mock.AsyncMock(
+                    return_value=httpx.Response(
+                        429,
+                        headers={"retry-after": "5"},
+                        json={"error": {"message": "rate limited"}},
+                    )
+                ),
+            ) as wrapped,
+        ):
+            resp = self._post(
+                "/v1/chat/completions", "deepseek/deepseek-v4.1-flash-1214-free"
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(resp.json()["error"]["type"], "proxy_max_attempts")
+            self.assertEqual(proxy.provider_stats["tokenrouter"]["total_429"], 1)
+            self.assertEqual(proxy.provider_stats["tokenrouter"]["cooldown_until"], 0.0)
+            self.assertEqual(wrapped.call_count, 1)
 
 
 if __name__ == "__main__":
