@@ -12,7 +12,7 @@ Configuration is split across three files:
 | Variable | Component | Code Default | `.env.example` | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `TOKENROUTER_API_KEY` | `proxy.py` | *(optional if another key set)* | *(empty)* | Bearer token for TokenRouter. At least one provider key (`TOKENROUTER_API_KEY`, `OPENROUTER_API_KEY`, or `GROQ_API_KEY`) must be set at startup. |
-| `PROXY_PORT` | `start.sh` / `status.sh` | `47821` | `47821` | Localhost port for `uvicorn proxy:app` and health checks. |
+| `PROXY_PORT` | `start.sh` / `status.sh` | `47821` | `47821` | Localhost port for `uvicorn proxy:app` and health checks. Read from the shell environment first, then `.env`, then defaults to `47821`. |
 | `TOKENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://api.tokenrouter.com/v1` | `https://api.tokenrouter.com/v1` | Upstream OpenAI-compatible base URL for TokenRouter (trailing slash stripped). |
 | `OPENROUTER_API_KEY` | `proxy.py` | *(empty)* | *(empty)* | Optional OpenRouter API key exposed via `/providers/openrouter/v1/...`. |
 | `OPENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://openrouter.ai/api/v1` | `https://openrouter.ai/api/v1` | Upstream base URL for OpenRouter. |

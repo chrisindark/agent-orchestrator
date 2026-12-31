@@ -20,6 +20,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -378,7 +379,7 @@ def check_proxy_health(proxy_url: str) -> dict[str, Any] | None:
     try:
         with urllib.request.urlopen(f"{proxy_url.rstrip('/')}/health", timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return None
 
 
@@ -520,6 +521,17 @@ def save_queue(qpath: pathlib.Path, items: list[Any]) -> None:
     save_json_atomic(qpath, items)
 
 
+def _to_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [str(value).strip()] if str(value).strip() else []
+
+
 def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
     default_branch = str(proj.get("branch") or "staging").strip()
     if isinstance(entry, str):
@@ -541,8 +553,8 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         "task_id": tid,
         "title": title,
         "instructions": str(entry.get("instructions") or title),
-        "acceptance_criteria": list(entry.get("acceptance_criteria") or []),
-        "files_to_check": list(entry.get("files_to_check") or []),
+        "acceptance_criteria": _to_str_list(entry.get("acceptance_criteria")),
+        "files_to_check": _to_str_list(entry.get("files_to_check")),
         "test_cmd": str(entry.get("test_cmd") or proj.get("test_cmd") or "").strip(),
         "branch": str(entry.get("branch") or "").strip(),
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
@@ -577,7 +589,9 @@ def update_queue_item_status(
     items = load_queue(qpath)
     if idx < 0 or idx >= len(items):
         return
-    nt = normalize_task(items[idx], proj)
+    existing = items[idx]
+    nt = dict(existing) if isinstance(existing, dict) else {}
+    nt.update(normalize_task(existing, proj))
     nt["status"] = status
     nt["updated_at"] = now_iso()
     if extra:
@@ -604,15 +618,15 @@ def should_skip_idle_orchestrator(
     if idle_docs_sig is not None and docs_sig != idle_docs_sig:
         return False, ""
 
-    recheck_sec = int(cfg.get("idle_recheck_sec", 0))
+    recheck_sec = max(0, _cfg_int(cfg, "idle_recheck_sec", 0))
     if recheck_sec > 0 and pstate.get("idle_since"):
         try:
-            since = dt.datetime.fromisoformat(pstate["idle_since"])
+            since = dt.datetime.fromisoformat(str(pstate["idle_since"]))
             elapsed = (dt.datetime.now(since.tzinfo) - since).total_seconds()
             if elapsed >= recheck_sec:
                 return False, ""
             return True, f"HEAD {head[:8]} & docs unchanged (recheck in {int(recheck_sec - elapsed)}s)"
-        except ValueError:
+        except (TypeError, ValueError):
             pass
     return True, f"HEAD {head[:8]} & roadmap unchanged since idle_none"
 
@@ -675,18 +689,32 @@ def pick_models(cfg: dict[str, Any], state: dict[str, Any]) -> list[str]:
     primary = cfg["primary_model"]
     models = [primary]
     daily = state.setdefault("daily_usage", {})
+    if not isinstance(daily, dict):
+        daily = {}
+        state["daily_usage"] = daily
     day_key = today_str()
-    opencode_used = daily.get(day_key, {}).get("opencode_free_calls", 0)
-    cap = int(cfg.get("max_opencode_free_calls_per_day", 30))
-    cooldowns = state.get("model_cooldowns", {})
+    day_entry = daily.get(day_key)
+    opencode_used = 0
+    if isinstance(day_entry, dict):
+        try:
+            opencode_used = int(day_entry.get("opencode_free_calls", 0) or 0)
+        except (TypeError, ValueError):
+            opencode_used = 0
+    cap = max(0, _cfg_int(cfg, "max_opencode_free_calls_per_day", 30))
+    cooldowns = state.get("model_cooldowns")
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
     now_ts = time.time()
 
-    for fb in cfg.get("fallback_models", []):
+    for fb in cfg.get("fallback_models", []) or []:
         if fb in models:
             continue
         if is_opencode_free_model(fb) and opencode_used >= cap:
             continue
-        until = float(cooldowns.get(fb, 0) or 0)
+        try:
+            until = float(cooldowns.get(fb, 0) or 0)
+        except (TypeError, ValueError):
+            until = 0.0
         if until > now_ts:
             continue
         models.append(fb)
@@ -733,7 +761,7 @@ def invoke_opencode(
     label: str,
 ) -> tuple[bool, str, str]:
     """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries."""
-    timeout = int(cfg.get("opencode_timeout_sec", 1800))
+    timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
     models = pick_models(cfg, state)
 
     last_out = ""
@@ -767,7 +795,7 @@ def invoke_opencode(
 
             lower = output.lower()
             if model != cfg["primary_model"] and is_rate_limit_error(output):
-                cooldown_sec = int(cfg.get("fallback_cooldown_sec", 300))
+                cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                 record_model_cooldown(state, model, cooldown_sec)
                 log(f"[{repo.name}] {agent} hit 429/rate-limit on fallback {model}; cooling down {cooldown_sec}s")
             else:
@@ -777,6 +805,10 @@ def invoke_opencode(
         except subprocess.TimeoutExpired:
             last_out = f"Timed out after {timeout}s on {model}"
             log(f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s")
+        except OSError as exc:
+            last_out = f"Failed to launch {OPENCODE_BIN}: {exc}"
+            log(f"[{repo.name}] could not launch OpenCode ({OPENCODE_BIN}) for {agent}: {exc}")
+            break
 
     return False, last_out, models[-1]
 
@@ -1069,6 +1101,7 @@ def restore_task_stash(repo: pathlib.Path, task_id: str, name: str) -> bool:
     if ap.returncode != 0:
         log(f"[{name}] STASH RESTORE FAILED for {task_id} ({ref}: {subj}); keeping stash intact: {(ap.stderr or ap.stdout).strip()[:200]}")
         run_cmd(["git", "reset", "--hard", "HEAD"], repo, 15)
+        run_cmd(["git", "clean", "-fd"], repo, 30)
         return False
     dr = run_cmd(["git", "stash", "drop", ref], repo, 15)
     if dr.returncode != 0:
@@ -1109,7 +1142,8 @@ def recover_interrupted_state(
                 items = load_queue(qpath)
                 q_changed = False
                 for idx, raw in enumerate(items):
-                    nt = normalize_task(raw, proj)
+                    nt = dict(raw) if isinstance(raw, dict) else {}
+                    nt.update(normalize_task(raw, proj))
                     if nt["status"] == "in_progress":
                         if nt["task_id"] in completed_ids:
                             nt["status"] = "done"
@@ -1164,6 +1198,8 @@ def run_project_cycle(
     pstate = state.setdefault("projects", {}).setdefault(
         name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
     )
+    pstate.setdefault("completed", [])
+    pstate.setdefault("blocked", [])
     prev_status = pstate.get("last_status")
 
     if not repo.exists():
@@ -1310,8 +1346,10 @@ def run_project_cycle(
             return "blocked"
         log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
 
-    max_rounds = int(cfg.get("max_review_rounds", 3))
+    max_rounds = max(1, _cfg_int(cfg, "max_review_rounds", 3))
     review_issues: list[str] = []
+    acceptance_criteria = _to_str_list(plan.get("acceptance_criteria"))
+    files_to_check = _to_str_list(plan.get("files_to_check"))
 
     log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
     pstate["active_task"] = {
@@ -1354,14 +1392,19 @@ def run_project_cycle(
             f"TARGET BRANCH: {target_branch}\n"
             f"INSTRUCTIONS:\n{plan.get('instructions', '')}\n\n"
             f"ACCEPTANCE CRITERIA:\n"
-            + "\n".join(f"- {c}" for c in plan.get("acceptance_criteria", []))
-            + f"\n\nFILES TO CHECK FIRST: {', '.join(plan.get('files_to_check', []))}\n"
+            + "\n".join(f"- {c}" for c in acceptance_criteria)
+            + f"\n\nFILES TO CHECK FIRST: {', '.join(files_to_check)}\n"
             + f"VERIFICATION COMMAND: {test_cmd or '(choose appropriate repo test/lint check)'}"
             + restored_section
             + rework_section
         )
         ok, _, _ = invoke_opencode(repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}")
         if not ok:
+            if not allow_dirty and git_is_dirty(repo):
+                stash_worktree_changes(repo, task_id, prefix="interrupted")
+            if switched_branch:
+                restore_default_branch(repo, expected_branch, name)
+            pstate["active_task"] = None
             pstate["last_status"] = f"coder_failed:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "coder_failed"})
@@ -1393,12 +1436,17 @@ def run_project_cycle(
         rev_prompt = (
             f"Review changes for task {task_id} on branch '{target_branch}': {title}\n"
             f"ACCEPTANCE CRITERIA:\n"
-            + "\n".join(f"- {c}" for c in plan.get("acceptance_criteria", []))
+            + "\n".join(f"- {c}" for c in acceptance_criteria)
             + f"\n\nTEST GATE RESULT:\n{test_summary}\n\n"
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
         ok, rev_out, _ = invoke_opencode(repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}")
         if not ok:
+            if not allow_dirty and git_is_dirty(repo):
+                stash_worktree_changes(repo, task_id, prefix="interrupted")
+            if switched_branch:
+                restore_default_branch(repo, expected_branch, name)
+            pstate["active_task"] = None
             pstate["last_status"] = f"reviewer_failed:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "reviewer_failed"})
@@ -1468,7 +1516,7 @@ def run_project_cycle(
                 restore_default_branch(repo, expected_branch, name)
             return "done"
 
-        review_issues = [str(x) for x in verdict.get("issues", ["Changes requested"])]
+        review_issues = _to_str_list(verdict.get("issues")) or ["Changes requested"]
         log(f"[{name}] CHANGES_REQUESTED on round {rnd}/{max_rounds}: {verdict.get('summary', '')}")
 
     # Exhausted review rounds — stash safely so nothing is lost and keep repo clean
@@ -1629,6 +1677,7 @@ def main() -> int:
                 if not mid_ok:
                     guard_paused_reason = mid_reason
                     break
+            outcome = "error"
             try:
                 outcome = run_project_cycle(
                     proj,
@@ -1640,17 +1689,13 @@ def main() -> int:
                     force_orchestrator=args.force_orchestrator,
                 )
                 outcomes.append(outcome)
-                if outcome == "done":
+                if outcome in {"done", "blocked"}:
                     any_progress = True
                     tasks_processed += 1
                     last_idle_log_at = 0.0
                     if state.get("idle_notified"):
                         state["idle_notified"] = False
                         save_state(state)
-                elif outcome == "blocked":
-                    any_progress = True
-                    tasks_processed += 1
-                    last_idle_log_at = 0.0
             except Exception as exc:
                 outcomes.append("error")
                 log(f"[{proj['name']}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
@@ -1694,7 +1739,7 @@ def main() -> int:
                 notify_macos("Orchestrator", "All enabled repos have no pending tasks.")
                 state["idle_notified"] = True
                 save_state(state)
-                log("Transitioned busy -> idle; sent macOS notification.")
+                log("Transitioned busy -> idle; sent desktop notification.")
 
             now_m = time.monotonic()
             wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))

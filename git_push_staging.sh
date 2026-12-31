@@ -24,10 +24,51 @@ if ! git remote get-url origin >/dev/null 2>&1; then
 fi
 
 # Block accidental secret or local agent metadata commits
-BAD_FILES="$(git status --porcelain | awk '{print $NF}' | grep -E '(^|/)\.env($|\.)|credentials|id_rsa|id_ed25519|\.pem$|\.key$|(^\.claude/)|(^\.repowise/)' || true)"
+is_blocked_path() {
+  local path="$1"
+  case "$path" in
+    .claude/*|*/.claude/*|.repowise/*|*/.repowise/*)
+      return 0
+      ;;
+    *.pem|*.key)
+      return 0
+      ;;
+    .env|.env.*|*/.env|*/.env.*)
+      case "$path" in
+        *.env.example|*.env.sample|*.env.template)
+          return 1
+          ;;
+      esac
+      return 0
+      ;;
+    *credentials*|*id_rsa*|*id_ed25519*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+BAD_FILES=""
+while IFS= read -r -d '' entry; do
+  if [[ ${#entry} -lt 4 ]]; then
+    continue
+  fi
+  status="${entry:0:2}"
+  path="${entry:3}"
+  if is_blocked_path "$path"; then
+    BAD_FILES+="$path"$'\n'
+  fi
+  if [[ "${status:0:1}" == "R" || "${status:0:1}" == "C" || "${status:1:1}" == "R" || "${status:1:1}" == "C" ]]; then
+    IFS= read -r -d '' orig_path || orig_path=""
+    if [[ -n "$orig_path" ]] && is_blocked_path "$orig_path"; then
+      BAD_FILES+="$orig_path"$'\n'
+    fi
+  fi
+done < <(git status --porcelain -z --untracked-files=all)
+
 if [[ -n "$BAD_FILES" ]]; then
   echo "[git-guard] REFUSING COMMIT: sensitive or local-tool files detected:"
-  echo "$BAD_FILES"
+  printf '%s' "$BAD_FILES"
   exit 1
 fi
 
@@ -38,8 +79,8 @@ if git diff --cached --quiet; then
   exit 0
 fi
 
-# Scan staged diff for obvious secret patterns
-if git diff --cached | grep -qE '^\+.*(TOKENROUTER_API_KEY|sk-[A-Za-z0-9]{24,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})'; then
+# Scan staged diff for obvious secret patterns (require a non-empty value for the API key name)
+if git diff --cached | grep -qE '^\+.*(TOKENROUTER_API_KEY[[:space:]]*[=:][[:space:]]*[^[:space:]#]|sk-[A-Za-z0-9]{24,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})'; then
   git reset -q
   echo "[git-guard] REFUSING COMMIT: potential secret token detected in staged diff"
   exit 1
