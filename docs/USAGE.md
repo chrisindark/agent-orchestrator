@@ -84,7 +84,30 @@ python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none c
 
 ### Maintenance & Disk Cleanup
 
-`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting. To prune OpenCode's own local cache/worktrees manually:
+`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting.
+
+#### `cleanup.sh` — Manual maintenance (dry-run by default)
+
+`cleanup.sh` is a manual maintenance script at the repo root. It changes **nothing** unless `--apply` is passed:
+
+```bash
+./cleanup.sh                                  # dry-run everything (default, --days 14)
+./cleanup.sh --apply                          # prune logs, archive old done queue items, clean OpenCode data
+./cleanup.sh --days 30                        # change the age threshold
+./cleanup.sh --apply --skip-opencode --skip-audit
+./cleanup.sh --help
+```
+
+Sections:
+
+1. **Orchestrator logs:** dry-run lists expired per-step `*.log`/`*.patch` files in `logs/` older than `--days` while preserving `runner.log*`, `proxy.log*`, and `watchdog.log*`. With `--apply` it runs `python3 runner.py --prune-logs` (which uses `log_retention_days` from config).
+2. **Queue archiving:** moves `status == "done"` items whose `updated_at` is older than `--days` from `queues/<project>.json` into `queues/archive/<project>.json` atomically (unique temp file + `os.replace`, deduplicated by `task_id`). `pending`, `in_progress`, and `blocked` items are never moved, `_template.json` is skipped, and `state/state.json` is never modified.
+3. **OpenCode data:** inspects `~/.local/share/opencode/{log,shell,snapshot,worktree}` (or `--opencode-dir PATH`) for entries older than `--days`. If any `opencode` process is running (`pgrep -f opencode`), destructive cleanup is skipped with a clear warning. `opencode.db` is **never** deleted or modified; the script prints its size and reminds you to stop the OpenCode service before manually vacuuming it.
+4. **Repo hygiene report (always report-only):** for enabled repos in `projects.json`, lists leftover `ao-interrupted-*`/`ao-blocked-*` git stash entries and non-default local branches (skipping `main`, `master`, `staging`, `production`, `prod`, and the repo's configured branch). It never drops stashes or deletes branches.
+
+Flags: `--apply`, `--dry-run` (default), `--days N` (default `14`), `--skip-logs`, `--skip-archive`, `--skip-opencode`, `--skip-audit`, `--opencode-dir PATH`, `--queues-dir PATH`, `--help`.
+
+For manual OpenCode cleanup of its own local cache/worktrees when no opencode run is active:
 
 ```bash
 du -sh ~/.local/share/opencode/*

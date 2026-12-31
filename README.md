@@ -71,6 +71,11 @@ python3 runner.py --prune-logs          # delete expired step logs/patches and e
 ./stop.sh                     # graceful stop (finish active task, keep proxy running)
 ./stop.sh --force             # immediate stop (next start auto-recovers & stashes WIP)
 ./stop.sh --all               # graceful stop + stop proxy
+
+# Manual maintenance (dry-run by default; pass --apply to delete/archive)
+./cleanup.sh                  # report expired logs, old done queue items, OpenCode data, stash/branch audit
+./cleanup.sh --apply --days 14
+./cleanup.sh --skip-opencode --skip-audit
 ```
 
 ## CI / Verification
@@ -85,7 +90,7 @@ The only extra dev dependency is pinned `coverage` in `requirements-dev.txt`; ru
 ```bash
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m py_compile runner.py preview.py discover.py proxy.py tests/*.py
-bash -n start.sh stop.sh git_push_staging.sh status.sh
+bash -n start.sh stop.sh git_push_staging.sh status.sh cleanup.sh
 .venv/bin/python -m coverage run -m unittest discover -s tests -v
 .venv/bin/python -m coverage report --fail-under=70 --show-missing
 ```
