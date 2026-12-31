@@ -5,5 +5,8 @@ state/
 *.pid
 __pycache__/
 projects.json
+.coverage
+coverage.xml
+coverage/
 queues/*.json
 !queues/_template.json

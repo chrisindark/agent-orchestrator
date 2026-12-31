@@ -1,0 +1,13 @@
+[run]
+source =
+    runner
+    proxy
+    preview
+    discover
+
+[report]
+omit =
+    tests/*
+    .venv/*
+show_missing = True
+skip_covered = False
