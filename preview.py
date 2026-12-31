@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Preview queued FIFO tasks and next action per project before starting runner.py.
 
-By default this makes ZERO LLM calls. Pass --discover to invoke tr-orchestrator
+By default this makes ZERO LLM calls. Pass --discover to invoke ao-orchestrator
 read-only for enabled clean repos whose FIFO queue is currently empty.
 """
 
@@ -22,8 +22,10 @@ def fmt_task(task: dict[str, Any], idx: int) -> str:
     tid = task["task_id"]
     status = task.get("status", "pending")
     title = task.get("title", tid)
+    branch = task.get("branch")
+    br_tag = f" [branch:{branch}]" if branch else ""
     marker = "→ NEXT" if idx == 0 and status == "pending" else f"  #{idx + 1} "
-    return f"    {marker} [{status}] {tid}: {title}"
+    return f"    {marker} [{status}]{br_tag} {tid}: {title}"
 
 
 def main() -> int:
@@ -34,7 +36,7 @@ def main() -> int:
     parser.add_argument(
         "--discover",
         action="store_true",
-        help="For enabled clean repos with an empty queue, ask tr-orchestrator (read-only) what it would pick",
+        help="For enabled clean repos with an empty queue, ask ao-orchestrator (read-only) what it would pick",
     )
     args = parser.parse_args()
 
@@ -123,6 +125,7 @@ def main() -> int:
             else:
                 print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
         else:
+            queue_only = runner.is_queue_only(proj, cfg)
             idle_skip, idle_reason = runner.should_skip_idle_orchestrator(repo, pstate, cfg)
             if not enabled:
                 print("  next:      DISABLED")
@@ -130,13 +133,11 @@ def main() -> int:
                 print(f"  next:      SKIP (wrong branch '{branch}')")
             elif dirty:
                 print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
-            elif idle_skip:
-                print(f"  next:      IDLE (skipping tr-orchestrator: {idle_reason})")
             elif args.discover:
-                print("  next:      Querying tr-orchestrator (read-only)...")
+                print("  next:      Querying ao-orchestrator (read-only)...")
                 ok, plan = runner.ask_orchestrator(repo, proj, cfg, state, pstate)
                 if not ok:
-                    print("             (tr-orchestrator invocation failed)")
+                    print("             (ao-orchestrator invocation failed)")
                 elif not plan:
                     print("             (no valid JSON returned)")
                 elif plan.get("action") == "NONE":
@@ -145,8 +146,12 @@ def main() -> int:
                     print(f"             → SUGGESTED: {plan.get('task_id')}: {plan.get('title')}")
                     if plan.get("rationale"):
                         print(f"               rationale: {plan.get('rationale')}")
+            elif queue_only:
+                print(f"  next:      IDLE (queue-only mode; run discover.py --project {name} to find tasks)")
+            elif idle_skip:
+                print(f"  next:      IDLE (skipping ao-orchestrator: {idle_reason})")
             else:
-                print("  next:      Queue empty → fallback to tr-orchestrator on roadmap (pass --discover to preview)")
+                print("  next:      Queue empty → fallback to ao-orchestrator on roadmap (pass --discover to preview)")
 
         if other_items:
             print("  non-pending queue entries:")

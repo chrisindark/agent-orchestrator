@@ -30,10 +30,23 @@ if [[ -f "$DIR/watchdog.pid" ]] && kill -0 "$(cat "$DIR/watchdog.pid")" 2>/dev/n
   exit 0
 fi
 
+# Clear any prior graceful-stop sentinel before launching
+rm -f "$DIR/state/stop.requested"
+
 nohup bash -c '
   while true; do
+    if [[ -f "$1/state/stop.requested" ]]; then
+      echo "[watchdog] $(date -Iseconds) stop requested; exiting cleanly." >> "$1/logs/watchdog.log"
+      rm -f "$1/state/stop.requested"
+      break
+    fi
     echo "[watchdog] $(date -Iseconds) starting runner.py ${*:2}" >> "$1/logs/watchdog.log"
     python3 "$1/runner.py" "${@:2}" >> "$1/logs/watchdog.log" 2>&1 || true
+    if [[ -f "$1/state/stop.requested" ]]; then
+      echo "[watchdog] $(date -Iseconds) runner stopped gracefully; exiting watchdog." >> "$1/logs/watchdog.log"
+      rm -f "$1/state/stop.requested"
+      break
+    fi
     echo "[watchdog] $(date -Iseconds) runner exited; restarting in 30s..." >> "$1/logs/watchdog.log"
     sleep 30
   done

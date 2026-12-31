@@ -1,11 +1,13 @@
 {
   "primary_model": "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
   "fallback_models": ["opencode/deepseek-v4.1-flash-free"],
+  "fallback_cooldown_sec": 300,
   "max_opencode_free_calls_per_day": 30,
   "max_review_rounds": 3,
   "pause_between_tasks_sec": 15,
   "pause_when_idle_sec": 300,
   "idle_recheck_sec": 0,
+  "queue_only": true,
   "opencode_timeout_sec": 1800,
   "proxy_url": "http://127.0.0.1:47821",
   "projects": [

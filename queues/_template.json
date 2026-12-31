@@ -11,6 +11,8 @@
       "tests/"
     ],
     "test_cmd": "",
+    "branch": "",
+    "base_branch": "",
     "status": "pending"
   }
 ]

@@ -7,7 +7,7 @@ Uses OpenCode CLI (`opencode run`) routed through the local TokenRouter queueing
 Task selection order per project:
 1. First pending task in the project's FIFO tasks.json queue
    (`tasks_file` in projects.json, else `queues/<project>.json`, else `<repo>/tasks.json`).
-2. Fallback to `tr-orchestrator` on the repo roadmap ONLY when the queue is empty
+2. Fallback to `ao-orchestrator` on the repo roadmap ONLY when the queue is empty
    and the repo has not already been marked `idle_none` at the current HEAD/roadmap state.
 
 Zero AGY quota used by default; OpenCode free fallbacks are strictly capped per day.
@@ -16,27 +16,38 @@ Zero AGY quota used by default; OpenCode free fallbacks are strictly capped per 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "projects.json"
 STATE_PATH = BASE_DIR / "state" / "state.json"
+STATE_LOCK_PATH = BASE_DIR / "state" / "state.lock"
+STOP_SENTINEL = BASE_DIR / "state" / "stop.requested"
 LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
 GIT_GUARD = BASE_DIR / "git_push_staging.sh"
-OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/Users/christopherpaul/.opencode/bin/opencode")
+OPENCODE_BIN = (
+    os.environ.get("OPENCODE_BIN")
+    or shutil.which("opencode")
+    or str(pathlib.Path.home() / ".opencode" / "bin" / "opencode")
+)
 PLANNING_DOCS = ("ROADMAP.md", "roadmap.md", "PRIORITIES.md", "priorities.md", "TODO.md", "TASKS.md")
+PROTECTED_BRANCHES = {"main", "master", "production", "prod"}
 
 
 def now_iso() -> str:
@@ -55,18 +66,29 @@ def log(msg: str) -> None:
         f.write(line + "\n")
 
 
-def notify_macos(title: str, message: str) -> None:
+def notify_desktop(title: str, message: str) -> None:
     try:
-        safe_title = title.replace('"', '\\"')
-        safe_msg = message.replace('"', '\\"')
-        subprocess.run(
-            ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            safe_title = title.replace('"', '\\"')
+            safe_msg = message.replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        elif sys.platform.startswith("linux") and shutil.which("notify-send"):
+            subprocess.run(
+                ["notify-send", title, message],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
     except Exception as exc:
-        log(f"macOS notification failed: {exc}")
+        log(f"Desktop notification failed: {exc}")
+
+
+notify_macos = notify_desktop
 
 
 def load_json(path: pathlib.Path, default: Any) -> Any:
@@ -82,8 +104,21 @@ def save_json_atomic(path: pathlib.Path, data: Any) -> None:
     tmp.replace(path)
 
 
+@contextlib.contextmanager
+def state_lock() -> Iterator[None]:
+    """Serialize read-modify-write access to state/state.json across runner.py and discover.py."""
+    STATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with STATE_LOCK_PATH.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def save_state(state: dict[str, Any]) -> None:
-    save_json_atomic(STATE_PATH, state)
+    with state_lock():
+        save_json_atomic(STATE_PATH, state)
 
 
 def check_proxy_health(proxy_url: str) -> dict[str, Any] | None:
@@ -127,6 +162,64 @@ def git_head(repo: pathlib.Path) -> str:
 def git_is_dirty(repo: pathlib.Path) -> bool:
     r = run_cmd(["git", "status", "--porcelain"], repo, 15)
     return bool(r.stdout.strip())
+
+
+def validate_task_branch(task_branch: str, default_branch: str) -> tuple[bool, str]:
+    branch = task_branch.strip()
+    if not branch or branch == default_branch:
+        return True, ""
+    if branch in PROTECTED_BRANCHES:
+        return False, f"refusing protected branch '{branch}' as a per-task target"
+    chk = subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True, text=True)
+    if chk.returncode != 0:
+        return False, f"invalid git branch name '{branch}'"
+    return True, ""
+
+
+def ensure_task_branch(repo: pathlib.Path, target_branch: str, base_branch: str) -> tuple[bool, bool, str]:
+    """Checkout target_branch (creating from origin or base_branch if needed).
+
+    Returns (ok, switched, error_message).
+    """
+    current = git_branch(repo)
+    if current == target_branch:
+        return True, False, ""
+
+    local_ref = run_cmd(["git", "rev-parse", "--verify", f"refs/heads/{target_branch}"], repo, 15)
+    if local_ref.returncode == 0:
+        co = run_cmd(["git", "checkout", target_branch], repo, 30)
+        if co.returncode != 0:
+            return False, False, (co.stderr or co.stdout).strip()
+        return True, True, ""
+
+    remote_ref = run_cmd(["git", "ls-remote", "--exit-code", "--heads", "origin", target_branch], repo, 30)
+    if remote_ref.returncode == 0:
+        run_cmd(["git", "fetch", "origin", target_branch], repo, 60)
+        co = run_cmd(["git", "checkout", "-b", target_branch, "--track", f"origin/{target_branch}"], repo, 30)
+        if co.returncode != 0:
+            return False, False, (co.stderr or co.stdout).strip()
+        return True, True, ""
+
+    base_ref = run_cmd(["git", "rev-parse", "--verify", f"refs/heads/{base_branch}"], repo, 15)
+    if base_ref.returncode != 0:
+        return False, False, f"base_branch '{base_branch}' does not exist locally"
+    co = run_cmd(["git", "checkout", "-b", target_branch, base_branch], repo, 30)
+    if co.returncode != 0:
+        return False, False, (co.stderr or co.stdout).strip()
+    return True, True, ""
+
+
+def restore_default_branch(repo: pathlib.Path, default_branch: str, name: str) -> None:
+    if git_branch(repo) == default_branch:
+        return
+    if git_is_dirty(repo):
+        log(f"[{name}] leaving repo on '{git_branch(repo)}' (worktree has uncommitted changes)")
+        return
+    co = run_cmd(["git", "checkout", default_branch], repo, 30)
+    if co.returncode == 0:
+        log(f"[{name}] switched back to default branch '{default_branch}'")
+    else:
+        log(f"[{name}] WARNING: failed to switch back to '{default_branch}': {(co.stderr or co.stdout).strip()}")
 
 
 def planning_docs_signature(repo: pathlib.Path) -> str:
@@ -175,6 +268,7 @@ def save_queue(qpath: pathlib.Path, items: list[Any]) -> None:
 
 
 def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
+    default_branch = str(proj.get("branch") or "staging").strip()
     if isinstance(entry, str):
         title = entry.strip()
         return {
@@ -184,6 +278,8 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
             "acceptance_criteria": [],
             "files_to_check": [],
             "test_cmd": proj.get("test_cmd", ""),
+            "branch": "",
+            "base_branch": default_branch,
             "status": "pending",
         }
     title = str(entry.get("title") or entry.get("task_id") or "task").strip()
@@ -195,6 +291,8 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         "acceptance_criteria": list(entry.get("acceptance_criteria") or []),
         "files_to_check": list(entry.get("files_to_check") or []),
         "test_cmd": str(entry.get("test_cmd") or proj.get("test_cmd") or "").strip(),
+        "branch": str(entry.get("branch") or "").strip(),
+        "base_branch": str(entry.get("base_branch") or default_branch).strip(),
         "status": str(entry.get("status") or "pending"),
     }
 
@@ -235,6 +333,10 @@ def update_queue_item_status(
     save_queue(qpath, items)
 
 
+def is_queue_only(proj: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    return bool(proj.get("queue_only", cfg.get("queue_only", True)))
+
+
 def should_skip_idle_orchestrator(
     repo: pathlib.Path, pstate: dict[str, Any], cfg: dict[str, Any]
 ) -> tuple[bool, str]:
@@ -264,65 +366,109 @@ def should_skip_idle_orchestrator(
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
     text = text.strip()
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    for block in reversed(fenced):
+    for strict in (True, False):
         try:
-            obj = json.loads(block)
+            obj = json.loads(text, strict=strict)
             if isinstance(obj, dict):
                 return obj
         except json.JSONDecodeError:
-            continue
+            pass
 
-    decoder = json.JSONDecoder()
-    best: dict[str, Any] | None = None
-    for i, ch in enumerate(text):
-        if ch != "{":
-            continue
-        try:
-            obj, _ = decoder.raw_decode(text[i:])
-            if isinstance(obj, dict) and ("action" in obj or "verdict" in obj):
-                best = obj
-        except json.JSONDecodeError:
-            continue
-    return best
+        fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+        for block in reversed(fenced):
+            try:
+                obj = json.loads(block, strict=strict)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+
+        decoder = json.JSONDecoder(strict=strict)
+        best: dict[str, Any] | None = None
+        for i, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(text[i:])
+                if isinstance(obj, dict) and ("action" in obj or "verdict" in obj):
+                    best = obj
+            except json.JSONDecodeError:
+                continue
+        if best is not None:
+            return best
+    return None
 
 
 def is_opencode_free_model(model: str) -> bool:
     return model.startswith("opencode/")
 
 
+def is_rate_limit_error(output: str) -> bool:
+    lower = output.lower()
+    return any(
+        token in lower
+        for token in (
+            "429",
+            "too many requests",
+            "rate limit",
+            "rate_limit",
+            "proxy_provider_cooldown",
+            "quota exceeded",
+        )
+    )
+
+
 def pick_models(cfg: dict[str, Any], state: dict[str, Any]) -> list[str]:
-    models = [cfg["primary_model"]]
+    primary = cfg["primary_model"]
+    models = [primary]
     daily = state.setdefault("daily_usage", {})
     day_key = today_str()
     opencode_used = daily.get(day_key, {}).get("opencode_free_calls", 0)
     cap = int(cfg.get("max_opencode_free_calls_per_day", 30))
+    cooldowns = state.get("model_cooldowns", {})
+    now_ts = time.time()
 
     for fb in cfg.get("fallback_models", []):
         if fb in models:
             continue
         if is_opencode_free_model(fb) and opencode_used >= cap:
             continue
+        until = float(cooldowns.get(fb, 0) or 0)
+        if until > now_ts:
+            continue
         models.append(fb)
     return models
 
 
+def record_model_cooldown(state: dict[str, Any], model: str, seconds: int) -> None:
+    if seconds <= 0:
+        return
+    until = round(time.time() + seconds, 1)
+    with state_lock():
+        latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        cooldowns = latest.setdefault("model_cooldowns", {})
+        cooldowns[model] = max(float(cooldowns.get(model, 0) or 0), until)
+        # Prune expired entries
+        now_ts = time.time()
+        latest["model_cooldowns"] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
+        save_json_atomic(STATE_PATH, latest)
+        state["model_cooldowns"] = latest["model_cooldowns"]
+
+
 def record_model_call(state: dict[str, Any], model: str) -> None:
-    daily = state.setdefault("daily_usage", {})
-    day = daily.setdefault(today_str(), {"total_calls": 0, "opencode_free_calls": 0, "by_model": {}})
-    day["total_calls"] = day.get("total_calls", 0) + 1
-    if is_opencode_free_model(model):
-        day["opencode_free_calls"] = day.get("opencode_free_calls", 0) + 1
-    by_m = day.setdefault("by_model", {})
-    by_m[model] = by_m.get(model, 0) + 1
-    save_state(state)
+    """Increment daily usage under state_lock() so concurrent discover.py cannot clobber runner state."""
+    day_key = today_str()
+    with state_lock():
+        latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        daily = latest.setdefault("daily_usage", {})
+        day = daily.setdefault(day_key, {"total_calls": 0, "opencode_free_calls": 0, "by_model": {}})
+        day["total_calls"] = day.get("total_calls", 0) + 1
+        if is_opencode_free_model(model):
+            day["opencode_free_calls"] = day.get("opencode_free_calls", 0) + 1
+        by_m = day.setdefault("by_model", {})
+        by_m[model] = by_m.get(model, 0) + 1
+        save_json_atomic(STATE_PATH, latest)
+        state["daily_usage"] = latest["daily_usage"]
 
 
 def invoke_opencode(
@@ -367,7 +513,12 @@ def invoke_opencode(
                 return True, output, model
 
             lower = output.lower()
-            log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
+            if model != cfg["primary_model"] and is_rate_limit_error(output):
+                cooldown_sec = int(cfg.get("fallback_cooldown_sec", 300))
+                record_model_cooldown(state, model, cooldown_sec)
+                log(f"[{repo.name}] {agent} hit 429/rate-limit on fallback {model}; cooling down {cooldown_sec}s")
+            else:
+                log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
             if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:
                 log(f"[{repo.name}] auth error detected on {model}")
         except subprocess.TimeoutExpired:
@@ -396,19 +547,174 @@ def ask_orchestrator(
         f"Blocked task_ids (do NOT repeat): {json.dumps(blocked_ids)}\n\n"
         "Inspect the repo docs/roadmap/git log and output the single next small task JSON (or action=NONE)."
     )
-    ok, out, _ = invoke_opencode(repo, "tr-orchestrator", orch_prompt, cfg, state, "orchestrator")
+    ok, out, _ = invoke_opencode(repo, "ao-orchestrator", orch_prompt, cfg, state, "orchestrator")
     if not ok:
         return False, None
     return True, extract_json_object(out)
 
 
-def stash_blocked_changes(repo: pathlib.Path, task_id: str) -> None:
-    patch_file = LOGS_DIR / f"{repo.name}-blocked-{task_id}.patch"
+_STOP_SIGNALED = False
+
+
+def _handle_stop_signal(signum: int, _frame: Any) -> None:
+    global _STOP_SIGNALED
+    _STOP_SIGNALED = True
+    log(f"Received signal {signum}; will exit cleanly after the current step/task finishes.")
+
+
+def stop_requested() -> bool:
+    return _STOP_SIGNALED or STOP_SENTINEL.exists()
+
+
+def stash_worktree_changes(repo: pathlib.Path, task_id: str, prefix: str = "blocked") -> None:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"{repo.name}-{prefix}-{task_id}-{stamp}.patch" if prefix != "blocked" else f"{repo.name}-blocked-{task_id}.patch"
+    patch_file = LOGS_DIR / name
     diff = run_cmd(["git", "diff"], repo, 30).stdout
     if diff:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
         patch_file.write_text(diff, encoding="utf-8")
-    r = run_cmd(["git", "stash", "push", "-u", "-m", f"tr-blocked-{task_id}"], repo, 30)
-    log(f"[{repo.name}] stashed blocked changes for {task_id} (rc={r.returncode}); patch saved at {patch_file.name}")
+    r = run_cmd(["git", "stash", "push", "-u", "-m", f"ao-{prefix}-{task_id}"], repo, 30)
+    log(f"[{repo.name}] stashed {prefix} changes for {task_id} (rc={r.returncode}); patch saved at {patch_file.name}")
+
+
+def stash_blocked_changes(repo: pathlib.Path, task_id: str) -> None:
+    stash_worktree_changes(repo, task_id, prefix="blocked")
+
+
+def clamp_commit_header(commit_msg: str, max_len: int = 72) -> str:
+    """Keep Conventional Commit header line within max_len chars without breaking body lines."""
+    lines = commit_msg.strip().splitlines()
+    if not lines:
+        return ""
+    header = lines[0].strip().rstrip(".")
+    if len(header) > max_len:
+        cut = header[:max_len]
+        if " " in cut:
+            word_cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-.")
+            # Prefer word boundary unless it loses too much of the header
+            header = word_cut if len(word_cut) >= max_len // 2 else cut.rstrip(" ,;:-.")
+        else:
+            header = cut.rstrip(" ,;:-.")
+    rest = "\n".join(lines[1:])
+    return f"{header}\n{rest}".rstrip() if rest.strip() else header
+
+
+def find_task_stash(repo: pathlib.Path, task_id: str) -> tuple[str, str] | None:
+    """Return (stash_ref, subject) for the newest matching ao-/tr- stash for task_id."""
+    r = run_cmd(["git", "stash", "list", "--format=%gd%x00%s"], repo, 15)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    suffixes = (
+        f"ao-interrupted-{task_id}",
+        f"ao-blocked-{task_id}",
+        f"tr-interrupted-{task_id}",
+        f"tr-blocked-{task_id}",
+    )
+    for line in r.stdout.splitlines():
+        if "\x00" not in line:
+            continue
+        ref, subj = line.split("\x00", 1)
+        subj_clean = subj.strip()
+        if any(subj_clean.endswith(s) for s in suffixes):
+            return ref.strip(), subj_clean
+    return None
+
+
+def restore_task_stash(repo: pathlib.Path, task_id: str, name: str) -> bool:
+    """Safely restore an orphaned stash for task_id when the worktree is clean.
+
+    Uses `git stash apply` first and only drops the stash if apply succeeds.
+    On conflict/failure, leaves the stash intact and restores tracked files to HEAD.
+    """
+    if git_is_dirty(repo):
+        return False
+    match = find_task_stash(repo, task_id)
+    if not match:
+        return False
+    ref, subj = match
+    ap = run_cmd(["git", "stash", "apply", ref], repo, 30)
+    if ap.returncode != 0:
+        log(f"[{name}] STASH RESTORE FAILED for {task_id} ({ref}: {subj}); keeping stash intact: {(ap.stderr or ap.stdout).strip()[:200]}")
+        run_cmd(["git", "reset", "--hard", "HEAD"], repo, 15)
+        return False
+    dr = run_cmd(["git", "stash", "drop", ref], repo, 15)
+    if dr.returncode != 0:
+        log(f"[{name}] WARNING: applied {ref} for {task_id} but failed to drop stash: {(dr.stderr or dr.stdout).strip()[:160]}")
+    else:
+        log(f"[{name}] RESTORED stash {ref} ({subj}) for {task_id}; continuing from saved WIP.")
+    return True
+
+
+def recover_interrupted_state(
+    projects: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    allow_dirty: bool,
+) -> None:
+    """Recover orphaned active tasks and in_progress queue items after a crash/force-stop.
+
+    Called only after acquiring state/runner.lock, so any active_task or in_progress
+    queue entry is guaranteed to belong to a dead runner. Never discards work: dirty
+    worktrees are ONLY stashed when that project had an active_task recorded, and a
+    diff patch is saved under logs/ first.
+    """
+    changed = False
+    for proj in projects:
+        name = proj["name"]
+        repo = pathlib.Path(proj["path"])
+        expected_branch = proj.get("branch", "staging")
+        pstate = state.setdefault("projects", {}).setdefault(
+            name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
+        )
+        completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
+        blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
+
+        # 1. Recover any orphaned in_progress queue items
+        qpath = resolve_queue_path(proj, cfg)
+        if qpath.exists():
+            try:
+                items = load_queue(qpath)
+                q_changed = False
+                for idx, raw in enumerate(items):
+                    nt = normalize_task(raw, proj)
+                    if nt["status"] == "in_progress":
+                        if nt["task_id"] in completed_ids:
+                            nt["status"] = "done"
+                            log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already completed; marked done.")
+                        elif nt["task_id"] in blocked_ids:
+                            nt["status"] = "blocked"
+                            log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already blocked; marked blocked.")
+                        else:
+                            nt["status"] = "pending"
+                            nt["last_error"] = "interrupted_before_completion"
+                            nt["recovered_at"] = now_iso()
+                            log(f"[{name}] RECOVERY: reset interrupted queue task '{nt['task_id']}' from in_progress -> pending.")
+                        nt["updated_at"] = now_iso()
+                        items[idx] = nt
+                        q_changed = True
+                if q_changed:
+                    save_queue(qpath, items)
+            except Exception as exc:
+                log(f"[{name}] RECOVERY WARNING: failed to inspect queue {qpath}: {exc}")
+
+        # 2. Recover orphaned active_task & safely stash its WIP if worktree is dirty
+        active = pstate.get("active_task")
+        if active:
+            tid = slugify_task_id(str(active.get("task_id", "task")))
+            active_branch = str(active.get("branch") or expected_branch)
+            if not allow_dirty and repo.exists() and git_branch(repo) == active_branch and git_is_dirty(repo):
+                stash_worktree_changes(repo, tid, prefix="interrupted")
+                if active_branch != expected_branch:
+                    restore_default_branch(repo, expected_branch, name)
+            else:
+                log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (worktree clean or skipped).")
+            pstate["active_task"] = None
+            pstate["last_status"] = f"recovered:{tid}"
+            changed = True
+
+    if changed:
+        save_state(state)
 
 
 def run_project_cycle(
@@ -449,21 +755,26 @@ def run_project_cycle(
 
     qpath = resolve_queue_path(proj, cfg)
     queued = pop_next_queued_task(qpath, proj, pstate)
+    queue_only = is_queue_only(proj, cfg)
 
     if dry_run:
         if queued:
             _, nt, _ = queued
-            src_desc = f"FIFO queue '{nt['task_id']}'"
+            task_br = nt.get("branch") or expected_branch
+            br_note = f" on branch '{task_br}'" if task_br != expected_branch else ""
+            src_desc = f"FIFO queue '{nt['task_id']}'{br_note}"
+        elif queue_only:
+            src_desc = f"IDLE (queue-only mode; {qpath.name} has no pending tasks)"
         else:
             idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
-            src_desc = f"IDLE ({idle_reason})" if (idle_skip and not force_orchestrator) else "tr-orchestrator (roadmap)"
+            src_desc = f"IDLE ({idle_reason})" if (idle_skip and not force_orchestrator) else "ao-orchestrator (roadmap)"
         log(
             f"[{name}] DRY RUN OK: branch={branch}, dirty={git_is_dirty(repo)}, "
-            f"next={src_desc}, test_cmd='{proj.get('test_cmd', '')}'"
+            f"queue_only={queue_only}, next={src_desc}, test_cmd='{proj.get('test_cmd', '')}'"
         )
         return "dry_run"
 
-    # 1. Exact FIFO queue first, else fallback to tr-orchestrator on roadmap
+    # 1. Exact FIFO queue first, else go idle in queue-only mode (or fallback to ao-orchestrator)
     queue_idx: int | None = None
     source = "roadmap"
     if queued:
@@ -475,6 +786,12 @@ def run_project_cycle(
         pstate.pop("idle_head", None)
         pstate.pop("idle_docs_sig", None)
         pstate.pop("idle_since", None)
+    elif queue_only:
+        if pstate.get("last_status") != "idle_queue_empty":
+            pstate["last_status"] = "idle_queue_empty"
+            save_state(state)
+        log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
+        return "idle"
     else:
         if not force_orchestrator:
             idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
@@ -510,18 +827,66 @@ def run_project_cycle(
     task_id = slugify_task_id(str(plan.get("task_id", "task")))
     title = str(plan.get("title", task_id))
     test_cmd = str(plan.get("test_cmd") or proj.get("test_cmd") or "").strip()
+    target_branch = str(plan.get("branch") or expected_branch).strip()
+    base_branch = str(plan.get("base_branch") or expected_branch).strip()
+    switched_branch = False
+
+    valid_br, br_err = validate_task_branch(target_branch, expected_branch)
+    if not valid_br:
+        log(f"[{name}] BLOCKED task {task_id}: {br_err}")
+        pstate["blocked"].append(
+            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
+        )
+        if queue_idx is not None:
+            update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": br_err, "branch": target_branch})
+        pstate["last_status"] = f"blocked:{task_id}"
+        save_state(state)
+        return "blocked"
+
+    if target_branch != branch:
+        ok_br, switched_branch, co_err = ensure_task_branch(repo, target_branch, base_branch)
+        if not ok_br:
+            log(f"[{name}] BLOCKED task {task_id}: failed to checkout branch '{target_branch}': {co_err}")
+            pstate["blocked"].append(
+                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
+            )
+            if queue_idx is not None:
+                update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": co_err, "branch": target_branch})
+            pstate["last_status"] = f"blocked:{task_id}"
+            save_state(state)
+            return "blocked"
+        log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
+
     max_rounds = int(cfg.get("max_review_rounds", 3))
     review_issues: list[str] = []
 
-    log(f"[{name}] SELECTED TASK ({source}) {task_id}: {title}")
-    pstate["active_task"] = {"task_id": task_id, "title": title, "source": source, "started_at": now_iso(), "round": 0}
+    log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
+    pstate["active_task"] = {
+        "task_id": task_id,
+        "title": title,
+        "source": source,
+        "branch": target_branch,
+        "started_at": now_iso(),
+        "round": 0,
+    }
     pstate["last_status"] = f"coding:{task_id}"
     save_state(state)
+
+    restored_from_stash = restore_task_stash(repo, task_id, name) if not allow_dirty else False
 
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
         pstate["active_task"]["round"] = rnd
         save_state(state)
+
+        restored_section = ""
+        if restored_from_stash and rnd == 1:
+            restored_section = (
+                "\n\nRESTORED WIP FROM PREVIOUS INTERRUPTED RUN:\n"
+                "Previous edits for this task were automatically restored from git stash. "
+                "Inspect `git status --short` and `git diff` first, reuse valid changes, "
+                "finish anything incomplete, and re-run the verification command."
+            )
 
         rework_section = ""
         if review_issues:
@@ -533,14 +898,16 @@ def run_project_cycle(
         coder_prompt = (
             f"TASK ID: {task_id}\n"
             f"TITLE: {title}\n"
+            f"TARGET BRANCH: {target_branch}\n"
             f"INSTRUCTIONS:\n{plan.get('instructions', '')}\n\n"
             f"ACCEPTANCE CRITERIA:\n"
             + "\n".join(f"- {c}" for c in plan.get("acceptance_criteria", []))
             + f"\n\nFILES TO CHECK FIRST: {', '.join(plan.get('files_to_check', []))}\n"
             + f"VERIFICATION COMMAND: {test_cmd or '(choose appropriate repo test/lint check)'}"
+            + restored_section
             + rework_section
         )
-        ok, _, _ = invoke_opencode(repo, "tr-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}")
+        ok, _, _ = invoke_opencode(repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}")
         if not ok:
             pstate["last_status"] = f"coder_failed:{task_id}"
             if queue_idx is not None:
@@ -571,13 +938,13 @@ def run_project_cycle(
         pstate["last_status"] = f"reviewing:{task_id}:r{rnd}"
         save_state(state)
         rev_prompt = (
-            f"Review changes for task {task_id}: {title}\n"
+            f"Review changes for task {task_id} on branch '{target_branch}': {title}\n"
             f"ACCEPTANCE CRITERIA:\n"
             + "\n".join(f"- {c}" for c in plan.get("acceptance_criteria", []))
             + f"\n\nTEST GATE RESULT:\n{test_summary}\n\n"
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
-        ok, rev_out, _ = invoke_opencode(repo, "tr-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}")
+        ok, rev_out, _ = invoke_opencode(repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}")
         if not ok:
             pstate["last_status"] = f"reviewer_failed:{task_id}"
             if queue_idx is not None:
@@ -591,28 +958,41 @@ def run_project_cycle(
             continue
 
         if verdict.get("verdict") == "APPROVED":
-            commit_msg = str(verdict.get("commit_message") or f"chore({name}): {title}").strip()
+            raw_commit_msg = str(verdict.get("commit_message") or f"chore({name}): {title}").strip()
+            commit_msg = clamp_commit_header(raw_commit_msg, 72)
+            if commit_msg != raw_commit_msg:
+                log(f"[{name}] clamped commit header ({len(raw_commit_msg.splitlines()[0])} -> {len(commit_msg.splitlines()[0])} chars): {commit_msg.splitlines()[0]}")
             log(f"[{name}] APPROVED on round {rnd}: {commit_msg}")
 
             if no_push:
-                log(f"[{name}] --no-push active; leaving approved changes uncommitted")
+                log(f"[{name}] --no-push active; leaving approved changes uncommitted on '{target_branch}'")
                 pstate["completed"].append(
-                    {"task_id": task_id, "title": title, "source": source, "at": now_iso(), "pushed": False}
+                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "pushed": False}
                 )
                 if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "done", {"pushed": False})
+                    update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "pushed": False})
                 pstate["active_task"] = None
                 pstate["last_status"] = f"approved_no_push:{task_id}"
                 save_state(state)
                 return "done"
 
-            pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, expected_branch], repo, timeout=120)
+            pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
             if pr.returncode != 0:
-                log(f"[{name}] git-guard FAILED: {pr.stdout} {pr.stderr}")
+                guard_out = f"{pr.stdout} {pr.stderr}".strip()
+                log(f"[{name}] git-guard FAILED: {guard_out}")
+                if rnd < max_rounds and any(k in guard_out.lower() for k in ("commit-msg", "commitlint", "header-max-length")):
+                    review_issues = [f"Commit hook rejected message '{commit_msg.splitlines()[0]}': {guard_out[-800:]}"]
+                    log(f"[{name}] retrying after commit-msg hook rejection on round {rnd}/{max_rounds}")
+                    continue
+                if not allow_dirty and git_is_dirty(repo):
+                    stash_blocked_changes(repo, task_id)
                 pstate["last_status"] = f"git_push_failed:{task_id}"
                 if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": "git_push_failed"})
+                    update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "last_error": "git_push_failed"})
+                pstate["active_task"] = None
                 save_state(state)
+                if switched_branch:
+                    restore_default_branch(repo, expected_branch, name)
                 return "blocked"
 
             pstate["completed"].append(
@@ -620,16 +1000,19 @@ def run_project_cycle(
                     "task_id": task_id,
                     "title": title,
                     "source": source,
+                    "branch": target_branch,
                     "commit_msg": commit_msg,
                     "at": now_iso(),
                     "pushed": True,
                 }
             )
             if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "done", {"commit_msg": commit_msg, "pushed": True})
+                update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "commit_msg": commit_msg, "pushed": True})
             pstate["active_task"] = None
             pstate["last_status"] = f"pushed:{task_id}"
             save_state(state)
+            if switched_branch:
+                restore_default_branch(repo, expected_branch, name)
             return "done"
 
         review_issues = [str(x) for x in verdict.get("issues", ["Changes requested"])]
@@ -638,11 +1021,13 @@ def run_project_cycle(
     # Exhausted review rounds — stash safely so nothing is lost and keep repo clean
     if not allow_dirty and git_is_dirty(repo):
         stash_blocked_changes(repo, task_id)
+    if switched_branch:
+        restore_default_branch(repo, expected_branch, name)
     pstate["blocked"].append(
-        {"task_id": task_id, "title": title, "source": source, "at": now_iso(), "issues": review_issues[-3:]}
+        {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": review_issues[-3:]}
     )
     if queue_idx is not None:
-        update_queue_item_status(qpath, queue_idx, proj, "blocked", {"issues": review_issues[-3:]})
+        update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "issues": review_issues[-3:]})
     pstate["active_task"] = None
     pstate["last_status"] = f"blocked:{task_id}"
     save_state(state)
@@ -661,7 +1046,7 @@ def main() -> int:
     parser.add_argument(
         "--force-orchestrator",
         action="store_true",
-        help="Bypass cached idle_none HEAD/roadmap check and invoke tr-orchestrator anyway",
+        help="Bypass cached idle_none HEAD/roadmap check and invoke ao-orchestrator anyway",
     )
     args = parser.parse_args()
 
@@ -669,6 +1054,23 @@ def main() -> int:
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
     proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
+
+    lock_fh = None
+    if not args.dry_run:
+        lock_path = BASE_DIR / "state" / "runner.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("ERROR: another runner.py instance is already running (state/runner.lock held); exiting.")
+            return 1
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(f"{os.getpid()}\n")
+        lock_fh.flush()
+        signal.signal(signal.SIGTERM, _handle_stop_signal)
+        signal.signal(signal.SIGINT, _handle_stop_signal)
 
     if not args.dry_run and not wait_for_proxy(proxy_url, max_wait_sec=20):
         log(f"ERROR: TokenRouter queue proxy is not reachable at {proxy_url}/health. Start it with ./start.sh")
@@ -689,10 +1091,19 @@ def main() -> int:
         log("No enabled projects in projects.json.")
         return 0
 
+    if not args.dry_run:
+        recover_interrupted_state(projects, cfg, state, allow_dirty=args.allow_dirty)
+
     while True:
+        if not args.once and not args.dry_run and stop_requested():
+            log("Graceful stop requested; exiting cleanly before next pass.")
+            break
         any_progress = False
         outcomes: list[str] = []
         for proj in projects:
+            if not args.once and not args.dry_run and stop_requested():
+                log("Graceful stop requested; exiting cleanly before next project.")
+                break
             try:
                 outcome = run_project_cycle(
                     proj,
@@ -716,9 +1127,12 @@ def main() -> int:
                 log(f"[{proj['name']}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
 
             if not args.once and not args.dry_run:
+                if stop_requested():
+                    log("Graceful stop requested; finished current task cleanly, exiting.")
+                    break
                 time.sleep(int(cfg.get("pause_between_tasks_sec", 15)))
 
-        if args.once or args.dry_run:
+        if args.once or args.dry_run or stop_requested():
             break
 
         # Clear force flag after the first pass so future idle passes stay quiet
@@ -735,7 +1149,11 @@ def main() -> int:
 
             wait_sec = int(cfg.get("pause_when_idle_sec", 300))
             log(f"No progress in pass; sleeping {wait_sec}s before next poll...")
-            time.sleep(wait_sec)
+            for _ in range(wait_sec):
+                if stop_requested():
+                    log("Graceful stop requested during idle sleep; exiting cleanly.")
+                    return 0
+                time.sleep(1)
 
     return 0
 

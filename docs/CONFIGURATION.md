@@ -1,0 +1,111 @@
+# Configuration Reference
+
+Configuration is split across three files:
+1. `.env` — proxy secrets and retry tuning (gitignored; copy from `.env.example`).
+2. `projects.json` — models, timing, `queue_only` policy, and target repositories (gitignored; copy from `projects.example.json`).
+3. `queues/<project>.json` — per-project FIFO task list (copy format from `queues/_template.json`).
+
+---
+
+## 1. Environment Variables (`.env` / Proxy & Runner)
+
+| Variable | Component | Code Default | `.env.example` | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `TOKENROUTER_API_KEY` | `proxy.py` | *(optional if another key set)* | *(empty)* | Bearer token for TokenRouter. At least one provider key (`TOKENROUTER_API_KEY`, `OPENROUTER_API_KEY`, or `GROQ_API_KEY`) must be set at startup. |
+| `PROXY_PORT` | `start.sh` / `status.sh` | `47821` | `47821` | Localhost port for `uvicorn proxy:app` and health checks. |
+| `TOKENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://api.tokenrouter.com/v1` | `https://api.tokenrouter.com/v1` | Upstream OpenAI-compatible base URL for TokenRouter (trailing slash stripped). |
+| `OPENROUTER_API_KEY` | `proxy.py` | *(empty)* | *(empty)* | Optional OpenRouter API key exposed via `/providers/openrouter/v1/...`. |
+| `OPENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://openrouter.ai/api/v1` | `https://openrouter.ai/api/v1` | Upstream base URL for OpenRouter. |
+| `GROQ_API_KEY` | `proxy.py` | *(empty)* | *(empty)* | Optional Groq API key exposed via `/providers/groq/v1/...`. |
+| `GROQ_UPSTREAM_BASE` | `proxy.py` | `https://api.groq.com/openai/v1` | `https://api.groq.com/openai/v1` | Upstream base URL for Groq. |
+| `PROVIDER_COOLDOWN_SEC` | `proxy.py` | `300.0` | `300.0` | Cooldown duration after HTTP `429` on fail-fast providers (`openrouter`, `groq`) when `Retry-After` is absent. |
+| `MIN_INTERVAL_SEC` | `proxy.py` | `2.0` | `2.0` | Minimum spacing in seconds between consecutive upstream requests. |
+| `MAX_WAIT_SEC` | `proxy.py` | `35.0` | `35.0` | Upper cap (seconds) on retry wait duration, including `Retry-After`. |
+| `MAX_ATTEMPTS` | `proxy.py` | `0` | `0` | Max retries for transient errors on retry-enabled providers (`0` = retry indefinitely). When exceeded, returns HTTP `503`. |
+| `BACKOFF_BASE_SEC` | `proxy.py` | `2.0` | `2.0` | Base delay in seconds for exponential backoff (`base * 2^min(attempt, max_exp)`). |
+| `BACKOFF_MAX_EXPONENT` | `proxy.py` | `4` | `4` | Maximum exponent applied to exponential backoff. |
+| `JITTER_RATIO` | `proxy.py` | `0.3` | `0.3` | Symmetric random jitter ratio applied to backoff delays (clamped to `0.0–0.9`). |
+| `ENFORCE_FREE_ONLY` | `proxy.py` | `1` | `1` | When truthy (`1`/`true`/`yes`), rejects models not ending in `-free` or `:free` on `tokenrouter`/`openrouter` with HTTP `403`. Groq free-tier models do not use a `-free` suffix, so Groq relies on the account's free-tier limit. |
+| `REQUEST_TIMEOUT_SEC` | `proxy.py` | `300.0` | `300.0` | `httpx` request timeout in seconds (connect timeout is fixed at `30.0s`). |
+| `OPENCODE_BIN` | `runner.py` | auto (`PATH`, else `~/.opencode/bin/opencode`) | *(not set)* | Override path to the OpenCode CLI executable. |
+
+---
+
+## 2. `projects.json` Schema
+
+### Global fields
+
+| Key | Type | Default in code | Purpose |
+| :--- | :--- | :--- | :--- |
+| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). |
+| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if `primary_model` fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. |
+| `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
+| `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
+| `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
+| `pause_between_tasks_sec` | `int` | `15` | Sleep duration between project cycles in continuous mode. |
+| `pause_when_idle_sec` | `int` | `300` | Sleep duration when a full pass makes no progress (`done`/`blocked`). |
+| `idle_recheck_sec` | `int` | `0` | Only used when `queue_only: false`. `0` waits indefinitely after `idle_none` until `HEAD`/docs change; positive value re-checks after N seconds. |
+| `queue_only` | `bool` | `true` | When `true`, empty queues go idle instead of invoking `ao-orchestrator`. Set `false` to re-enable automatic roadmap discovery. |
+| `opencode_timeout_sec` | `int` | `1800` | Per-invocation timeout for `opencode run`. |
+| `proxy_url` | `string` | `http://127.0.0.1:47821` | Health-check URL used by `runner.py`, `preview.py --discover`, and `discover.py`. |
+| `queues_dir` | `string` | `<repo>/queues` | Optional override directory for `<project>.json` queue files (`~` expanded). |
+| `projects` | `object[]` | `[]` | List of managed repositories (schema below). |
+
+### Per-project fields (`projects[]`)
+
+| Key | Type | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | *(required)* | Unique project identifier; used for `queues/<name>.json`, `--project`, state keys, and log filenames. |
+| `path` | `string` | *(required)* | Absolute path to the target git repository. |
+| `branch` | `string` | `"staging"` | Expected checked-out branch. `runner.py` and `git_push_staging.sh` refuse any other branch. |
+| `enabled` | `bool` | `false` | Whether the project is processed during default loop/preview runs. |
+| `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
+| `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
+| `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
+
+---
+
+## 3. Queue File Format (`queues/<project>.json`)
+
+Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. Each entry can be either a plain string (shorthand title + instructions) or an object:
+
+```json
+[
+  {
+    "task_id": "example-fix-health-check",
+    "title": "Add unit test for health endpoint timeout handling",
+    "instructions": "Add a focused unit test verifying the health endpoint handles upstream timeouts cleanly without crashing.",
+    "acceptance_criteria": [
+      "Test covers timeout case",
+      "Project lint and test suite pass"
+    ],
+    "files_to_check": [
+      "tests/"
+    ],
+    "test_cmd": "",
+    "branch": "",
+    "base_branch": "",
+    "status": "pending"
+  }
+]
+```
+
+- `task_id` is slugified (`[a-zA-Z0-9_-]`, lowercase, max 48 chars).
+- Optional `branch` targets a specific branch for this task (e.g., `feat/payments` or `test/self-suite`). Protected branches (`main`, `master`, `production`, `prod`) are refused as per-task overrides.
+- Optional `base_branch` specifies where to branch from when `branch` does not yet exist locally or on `origin` (defaults to the project's configured `branch`, usually `staging`). After pushing or stashing on a task branch, `runner.py` switches cleanly back to the project's default branch.
+- If `test_cmd` is empty or omitted, the project's default `test_cmd` is used.
+- `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`.
+- `discover.py --enqueue` also attaches `"source": "discovery"`, `"discovered_at"`, and `"rationale"` (when provided by `ao-orchestrator`).
+- Items whose `task_id` already appears in `state/state.json` `completed` or `blocked` lists are skipped even if marked `pending`.
+
+---
+
+## 4. `GET /health` Response Fields
+
+`proxy.py` exposes live metrics at `GET http://127.0.0.1:${PROXY_PORT}/health`:
+- Config echoes: `ok`, `upstream`, `min_interval_sec`, `max_wait_sec`, `max_attempts`, `backoff_base_sec`, `backoff_max_exponent`, `jitter_ratio`, `enforce_free_only`, `uptime_sec`.
+- Counters: `total_requests`, `total_success`, `total_retries`, `consecutive_retries`, `total_retry_sleep_sec`, `in_flight`, `queued`.
+- Last call info: `last_status`, `last_error`, `last_model`, `last_retry_wait_sec`.
+- Token usage: `usage_requests`, `tokens_input`, `tokens_cache_read`, `tokens_output`, `tokens_reasoning`, `tokens_total`, `last_tokens`.
+- Provider status: `provider_cooldown_sec` and `providers.{tokenrouter,openrouter,groq}` (`configured`, `upstream`, `fail_fast_429`, `cooldown_remaining_sec`, `total_requests`, `total_success`, `total_429`).
