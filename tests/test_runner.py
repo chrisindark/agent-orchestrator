@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -156,6 +157,82 @@ class TestRunnerHelpers(unittest.TestCase):
             finally:
                 runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
 
+    def test_recover_interrupted_state_two_projects_simultaneously(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qdir = t / "queues"
+            qdir.mkdir()
+            projects = []
+            state_projects = {}
+            queue_items = {}
+            repos = {}
+            for name in ("alpha", "beta"):
+                repo = t / f"{name}-repo"
+                _init_repo(repo)
+                (repo / "base.txt").write_text(f"{name}-wip\n", encoding="utf-8")
+                repos[name] = repo
+                projects.append({"name": name, "path": str(repo), "branch": "staging"})
+                task_id = f"{name}-interrupted"
+                qfile = qdir / f"{name}.json"
+                qfile.write_text(
+                    json.dumps(
+                        [
+                            {"task_id": task_id, "title": f"{name} active", "status": "in_progress"},
+                            {"task_id": f"{name}-pending", "title": "Pending", "status": "pending"},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                queue_items[name] = qfile
+                state_projects[name] = {
+                    "completed": [],
+                    "blocked": [],
+                    "active_task": {"task_id": task_id, "title": f"{name} active"},
+                    "last_status": f"coding:{task_id}",
+                }
+
+            orig_logs, orig_state, orig_lock = (
+                runner.LOGS_DIR,
+                runner.STATE_PATH,
+                runner.STATE_LOCK_PATH,
+            )
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            runner.STATE_LOCK_PATH = t / "state" / "state.lock"
+            try:
+                cfg = {"queues_dir": str(qdir)}
+                state = {"projects": state_projects, "daily_usage": {}, "idle_notified": False}
+                runner.recover_interrupted_state(projects, cfg, state, allow_dirty=False)
+
+                for name in ("alpha", "beta"):
+                    task_id = f"{name}-interrupted"
+                    items = json.loads(queue_items[name].read_text(encoding="utf-8"))
+                    self.assertEqual(items[0]["status"], "pending")
+                    self.assertIn("recovered_at", items[0])
+                    self.assertEqual(items[0]["last_error"], "interrupted_before_completion")
+                    self.assertEqual(items[1]["status"], "pending")
+                    self.assertFalse(runner.git_is_dirty(repos[name]))
+                    self.assertIsNone(state["projects"][name]["active_task"])
+                    self.assertEqual(
+                        state["projects"][name]["last_status"], f"recovered:{task_id}"
+                    )
+                    patches = list(
+                        runner.LOGS_DIR.glob(f"{name}-repo-interrupted-{task_id}-*.patch")
+                    )
+                    self.assertEqual(len(patches), 1)
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                for name in ("alpha", "beta"):
+                    self.assertIsNone(saved["projects"][name]["active_task"])
+                    self.assertEqual(
+                        saved["projects"][name]["last_status"], f"recovered:{name}-interrupted"
+                    )
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = (
+                    orig_logs,
+                    orig_state,
+                    orig_lock,
+                )
+
     def test_prune_old_logs_preserves_core_and_recent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logs = pathlib.Path(tmp) / "logs"
@@ -203,6 +280,300 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse((logs / "runner.log.4").exists())
             finally:
                 runner.LOGS_DIR = orig_logs
+
+    def test_save_json_atomic_concurrent_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            target = t / "shared.json"
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(8)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for iter_idx in range(25):
+                        runner.save_json_atomic(
+                            target, {"writer": idx, "iter": iter_idx, "payload": "x" * 200}
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            final = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("writer", final)
+            self.assertIn("iter", final)
+            self.assertEqual([p.name for p in t.iterdir()], ["shared.json"])
+
+            with mock.patch.object(runner.os, "replace", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    runner.save_json_atomic(t / "failed.json", {"a": 1})
+            self.assertEqual([p.name for p in t.iterdir()], ["shared.json"])
+
+    def test_save_state_concurrent_projects_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                for use_project_name in (True, False):
+                    if runner.STATE_PATH.exists():
+                        runner.STATE_PATH.unlink()
+                    errors: list[BaseException] = []
+                    barrier = threading.Barrier(2)
+                    iterations = 15
+
+                    def worker(name: str) -> None:
+                        st = {
+                            "projects": {
+                                name: {
+                                    "completed": [],
+                                    "blocked": [],
+                                    "last_run": None,
+                                    "last_status": "idle",
+                                }
+                            },
+                            "daily_usage": {},
+                            "idle_notified": False,
+                        }
+                        try:
+                            barrier.wait(timeout=5)
+                            for idx in range(iterations):
+                                pstate = st["projects"][name]
+                                pstate["completed"].append({"task_id": f"{name}-done-{idx}"})
+                                if idx % 2 == 0:
+                                    pstate["blocked"].append({"task_id": f"{name}-blocked-{idx}"})
+                                pstate["last_status"] = f"{name}-status-{idx}"
+                                if use_project_name:
+                                    runner.save_state(st, project_name=name)
+                                else:
+                                    runner.save_state(st)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    threads = [
+                        threading.Thread(target=worker, args=(name,))
+                        for name in ("alpha", "beta")
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=15)
+                    self.assertEqual(errors, [])
+                    saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                    for name in ("alpha", "beta"):
+                        self.assertIn(name, saved["projects"])
+                        pstate = saved["projects"][name]
+                        self.assertEqual(pstate["last_status"], f"{name}-status-{iterations - 1}")
+                        self.assertEqual(
+                            [item["task_id"] for item in pstate["completed"]],
+                            [f"{name}-done-{idx}" for idx in range(iterations)],
+                        )
+                        self.assertEqual(
+                            [item["task_id"] for item in pstate["blocked"]],
+                            [f"{name}-blocked-{idx}" for idx in range(0, iterations, 2)],
+                        )
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_save_state_project_name_preserves_other_disk_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                runner.save_json_atomic(
+                    runner.STATE_PATH,
+                    {
+                        "projects": {
+                            "alpha": {
+                                "completed": [{"task_id": "alpha-done"}],
+                                "blocked": [{"task_id": "alpha-blocked"}],
+                                "active_task": {"task_id": "alpha-active"},
+                                "last_status": "coding:alpha-active",
+                            },
+                            "beta": {
+                                "completed": [],
+                                "blocked": [],
+                                "active_task": None,
+                                "last_status": "idle",
+                            },
+                        },
+                        "daily_usage": {},
+                        "idle_notified": False,
+                    },
+                )
+                # Stale in-memory snapshot for alpha must not clobber alpha on disk
+                # when beta is the project being saved.
+                mem = {
+                    "projects": {
+                        "alpha": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                        },
+                        "beta": {
+                            "completed": [{"task_id": "beta-done"}],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "pushed:beta-done",
+                        },
+                    },
+                    "daily_usage": {},
+                    "idle_notified": False,
+                }
+                runner.save_state(mem, project_name="beta")
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                alpha = saved["projects"]["alpha"]
+                self.assertEqual([i["task_id"] for i in alpha["completed"]], ["alpha-done"])
+                self.assertEqual([i["task_id"] for i in alpha["blocked"]], ["alpha-blocked"])
+                self.assertEqual(alpha["active_task"], {"task_id": "alpha-active"})
+                self.assertEqual(alpha["last_status"], "coding:alpha-active")
+                beta = saved["projects"]["beta"]
+                self.assertEqual([i["task_id"] for i in beta["completed"]], ["beta-done"])
+                self.assertEqual(beta["last_status"], "pushed:beta-done")
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_record_model_call_concurrent_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                state: dict = {
+                    "projects": {},
+                    "daily_usage": {},
+                    "idle_notified": False,
+                }
+                thread_count = 6
+                calls_per_thread = 5
+                errors: list[BaseException] = []
+                barrier = threading.Barrier(thread_count)
+
+                def worker() -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        for _ in range(calls_per_thread):
+                            runner.record_model_call(state, "opencode/demo-free")
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(thread_count)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=15)
+                self.assertEqual(errors, [])
+                expected = thread_count * calls_per_thread
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                day = saved["daily_usage"][runner.today_str()]
+                self.assertEqual(day["total_calls"], expected)
+                self.assertEqual(day["opencode_free_calls"], expected)
+                self.assertEqual(day["by_model"]["opencode/demo-free"], expected)
+                mem_day = state["daily_usage"][runner.today_str()]
+                self.assertEqual(mem_day["total_calls"], expected)
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
+    def test_log_concurrent_lines_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs = runner.LOGS_DIR
+            runner.LOGS_DIR = t / "logs"
+            try:
+                thread_count = 4
+                lines_per_thread = 5
+                errors: list[BaseException] = []
+                barrier = threading.Barrier(thread_count)
+
+                def worker(idx: int) -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        for j in range(lines_per_thread):
+                            runner.log(f"thread-{idx:02d}-line-{j:02d}")
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 400), mock.patch.dict(
+                    os.environ, {"AO_NO_STDOUT_LOG": "1"}
+                ):
+                    threads = [
+                        threading.Thread(target=worker, args=(i,))
+                        for i in range(thread_count)
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=10)
+                self.assertEqual(errors, [])
+                log_files = [
+                    p
+                    for p in runner.LOGS_DIR.iterdir()
+                    if p.is_file()
+                    and (p.name == "runner.log" or p.name.startswith("runner.log."))
+                    and not p.name.endswith(".lock")
+                ]
+                self.assertTrue(log_files)
+                markers: list[str] = []
+                for path in log_files:
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        match = re.fullmatch(r"\[[^\]]+\] (thread-\d{2}-line-\d{2})", line)
+                        self.assertIsNotNone(match, f"malformed log line: {line!r}")
+                        markers.append(match.group(1))
+                expected = {
+                    f"thread-{idx:02d}-line-{j:02d}"
+                    for idx in range(thread_count)
+                    for j in range(lines_per_thread)
+                }
+                self.assertEqual(len(markers), len(expected))
+                self.assertEqual(set(markers), expected)
+            finally:
+                runner.LOGS_DIR = orig_logs
+
+    def test_update_queue_item_status_concurrent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            count = 12
+            items = [
+                {"task_id": f"task-{idx}", "title": f"Task {idx}", "status": "pending"}
+                for idx in range(count)
+            ]
+            runner.save_json_atomic(qpath, items)
+            proj = {"name": "demo", "branch": "staging"}
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(count)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    runner.update_queue_item_status(
+                        qpath, idx, proj, "done", {"last_error": f"err-{idx}"}
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            updated = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertEqual(len(updated), count)
+            for idx in range(count):
+                self.assertEqual(updated[idx]["task_id"], f"task-{idx}")
+                self.assertEqual(updated[idx]["status"], "done")
+                self.assertEqual(updated[idx]["last_error"], f"err-{idx}")
 
     def test_save_state_merges_daily_usage_and_cooldowns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,6 +1054,188 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
 
 
+class TestRoleModelRouting(unittest.TestCase):
+    def _state(self, **day_overrides: object) -> dict:
+        state: dict = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+        if day_overrides:
+            state["daily_usage"][runner.today_str()] = day_overrides
+        return state
+
+    def test_pick_models_defaults_and_unset_roles_use_primary_and_fallbacks(self) -> None:
+        cfg = {"primary_model": "primary", "fallback_models": ["fb1", "fb2"]}
+        state = self._state()
+        self.assertEqual(runner.pick_models(cfg, state), ["primary", "fb1", "fb2"])
+        for role in ("coder", "reviewer", "orchestrator"):
+            self.assertEqual(
+                runner.pick_models(cfg, state, role=role), ["primary", "fb1", "fb2"]
+            )
+            self.assertEqual(
+                runner.pick_models(cfg, state, role, {}), ["primary", "fb1", "fb2"]
+            )
+
+    def test_pick_models_distinct_role_models_and_fallbacks(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "coder-m",
+            "coder_fallback_models": ["coder-fb"],
+            "reviewer_model": "reviewer-m",
+            "reviewer_fallback_models": ["reviewer-fb"],
+            "orchestrator_model": "orchestrator-m",
+        }
+        state = self._state()
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder"), ["coder-m", "coder-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer"),
+            ["reviewer-m", "reviewer-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator"),
+            ["orchestrator-m", "global-fb"],
+        )
+
+    def test_pick_models_per_project_override_precedence(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "global-coder",
+            "coder_fallback_models": ["global-coder-fb"],
+            "reviewer_model": "global-reviewer",
+            "reviewer_fallback_models": ["global-reviewer-fb"],
+        }
+        proj = {
+            "coder_model": "project-coder",
+            "coder_fallback_models": ["project-coder-fb"],
+            "reviewer_model": "",
+            "reviewer_fallback_models": [],
+        }
+        state = self._state()
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder", proj=proj),
+            ["project-coder", "project-coder-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer", proj=proj),
+            ["global-reviewer", "global-reviewer-fb"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator", proj=proj),
+            ["primary", "global-fb"],
+        )
+
+    def test_pick_models_empty_string_overrides_fall_back_cleanly(self) -> None:
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb"],
+            "coder_model": "",
+            "reviewer_model": "   ",
+            "coder_fallback_models": [],
+            "reviewer_fallback_models": "",
+        }
+        proj = {"coder_model": "", "reviewer_fallback_models": []}
+        state = self._state()
+        for role in ("coder", "reviewer", "orchestrator"):
+            self.assertEqual(
+                runner.pick_models(cfg, state, role=role, proj=proj),
+                ["primary", "global-fb"],
+            )
+
+    def test_pick_models_cooldown_and_daily_cap_apply_to_each_role(self) -> None:
+        future = time.time() + 300
+        cfg = {
+            "primary_model": "primary",
+            "fallback_models": ["global-fb", "opencode/global-free"],
+            "max_opencode_free_calls_per_day": 2,
+            "coder_model": "coder-m",
+            "coder_fallback_models": ["coder-cooled", "coder-fb", "opencode/coder-free"],
+            "reviewer_model": "reviewer-m",
+            "reviewer_fallback_models": ["reviewer-fb", "opencode/reviewer-free"],
+            "orchestrator_model": "orch-m",
+            "orchestrator_fallback_models": ["orch-cooled", "opencode/orch-free"],
+        }
+        state = self._state(opencode_free_calls=2)
+        state["model_cooldowns"] = {"coder-cooled": future, "orch-cooled": future}
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="coder"), ["coder-m", "coder-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="reviewer"), ["reviewer-m", "reviewer-fb"]
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state, role="orchestrator"), ["orch-m"]
+        )
+
+        # Below the daily cap, opencode/* role fallbacks are allowed again.
+        state_under_cap = self._state(opencode_free_calls=1)
+        state_under_cap["model_cooldowns"] = {"coder-cooled": future}
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="coder"),
+            ["coder-m", "coder-fb", "opencode/coder-free"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="reviewer"),
+            ["reviewer-m", "reviewer-fb", "opencode/reviewer-free"],
+        )
+        self.assertEqual(
+            runner.pick_models(cfg, state_under_cap, role="orchestrator"),
+            ["orch-m", "orch-cooled", "opencode/orch-free"],
+        )
+
+    def test_invoke_opencode_routes_agents_to_role_models_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs, orig_state, orig_lock = (
+                runner.LOGS_DIR,
+                runner.STATE_PATH,
+                runner.STATE_LOCK_PATH,
+            )
+            runner.LOGS_DIR = t / "logs"
+            runner.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            runner.STATE_PATH = t / "state" / "state.json"
+            runner.STATE_LOCK_PATH = t / "state" / "state.lock"
+            repo = t / "demo-repo"
+            try:
+                cfg = {
+                    "primary_model": "primary",
+                    "fallback_models": ["global-fb"],
+                    "coder_model": "coder-m",
+                    "reviewer_model": "reviewer-m",
+                    "orchestrator_model": "orchestrator-m",
+                    "opencode_timeout_sec": 5,
+                }
+                proj = {"name": "demo", "coder_model": "project-coder-m"}
+                fake = subprocess.CompletedProcess([], 0, "ok\n", "")
+                cases = [
+                    ("ao-coder", "project-coder-m", "role=coder"),
+                    ("ao-reviewer", "reviewer-m", "role=reviewer"),
+                    ("ao-orchestrator", "orchestrator-m", "role=orchestrator"),
+                ]
+                for agent, expected_model, role_log in cases:
+                    state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+                    with mock.patch.object(runner, "run_cmd", return_value=fake) as run_mock, mock.patch.object(
+                        runner, "log"
+                    ) as log_mock:
+                        ok, _, used_model = runner.invoke_opencode(
+                            repo, agent, "prompt", cfg, state, f"label-{agent}", proj=proj
+                        )
+                    self.assertTrue(ok)
+                    self.assertEqual(used_model, expected_model)
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("-m") + 1], expected_model)
+                    self.assertEqual(cmd[cmd.index("--agent") + 1], agent)
+                    logged = " ".join(str(c.args[0]) for c in log_mock.call_args_list)
+                    self.assertIn(role_log, logged)
+                    self.assertIn(expected_model, logged)
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = (
+                    orig_logs,
+                    orig_state,
+                    orig_lock,
+                )
+
+
 class TestRunnerProjectCycle(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1079,6 +1632,366 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
+
+
+class TestParallelRepoWorkers(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.base = self.tmp / "base"
+        self.base.mkdir()
+        self.state_dir = self.tmp / "state"
+        self.state_dir.mkdir()
+        self.state_path = self.state_dir / "state.json"
+        self.orig = (
+            runner.BASE_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.LOGS_DIR,
+        )
+        self.old_term = signal.getsignal(signal.SIGTERM)
+        self.old_int = signal.getsignal(signal.SIGINT)
+        runner.BASE_DIR = self.base
+        runner.STATE_PATH = self.state_path
+        runner.STATE_LOCK_PATH = self.state_dir / "state.lock"
+        runner.STOP_SENTINEL = self.state_dir / "stop.requested"
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+        runner._LAST_LOGGED_SKIP.clear()
+        runner.save_json_atomic(
+            self.state_path, {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        )
+
+    def tearDown(self) -> None:
+        signal.signal(signal.SIGTERM, self.old_term)
+        signal.signal(signal.SIGINT, self.old_int)
+        (
+            runner.BASE_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.LOGS_DIR,
+        ) = self.orig
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+        runner._LAST_LOGGED_SKIP.clear()
+        if runner._STOP_PIPE is not None:
+            runner._drain_fd(runner._STOP_PIPE[0])
+
+    def _project(self, name: str) -> dict[str, object]:
+        repo = self.tmp / f"repo-{name}"
+        repo.mkdir(exist_ok=True)
+        return {
+            "name": name,
+            "path": str(repo),
+            "branch": "staging",
+            "enabled": True,
+            "test_cmd": "",
+        }
+
+    def _config(self, projects: list[dict[str, object]], **extra: object) -> pathlib.Path:
+        cfg: dict[str, object] = {
+            "min_free_disk_pct": 0,
+            "max_calls_per_day": 0,
+            "queue_only": True,
+            "pause_between_tasks_sec": 0,
+            "pause_when_idle_sec": 60,
+            "log_retention_days": 0,
+            "projects": projects,
+        }
+        cfg.update(extra)
+        path = self.tmp / "projects.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return path
+
+    def test_resolve_max_parallel_repos(self) -> None:
+        self.assertEqual(runner.resolve_max_parallel_repos({}, None, 3), 1)
+        self.assertEqual(runner.resolve_max_parallel_repos({}, 0, 3), 3)
+        self.assertEqual(runner.resolve_max_parallel_repos({"max_parallel_repos": 0}, None, 4), 4)
+        self.assertEqual(runner.resolve_max_parallel_repos({"max_parallel_repos": 2}, None, 4), 2)
+        self.assertEqual(runner.resolve_max_parallel_repos({"max_parallel_repos": 1}, 3, 4), 3)
+        self.assertEqual(runner.resolve_max_parallel_repos({"max_parallel_repos": 5}, None, 2), 2)
+        self.assertEqual(runner.resolve_max_parallel_repos({"max_parallel_repos": -3}, None, 2), 1)
+
+    def test_projects_example_has_max_parallel_repos_default(self) -> None:
+        data = json.loads((ROOT / "projects.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(data.get("max_parallel_repos"), 1)
+
+    def test_two_repos_overlap_when_max_parallel_repos_is_two(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                barrier.wait(timeout=3)
+                time.sleep(0.05)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                with lock:
+                    active -= 1
+            return "idle"
+
+        cfg_path = self._config(
+            [self._project("alpha"), self._project("beta")],
+            max_parallel_repos=2,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--once"]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(max_active, 2)
+
+    def test_cli_max_parallel_repos_overrides_config(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        barrier = threading.Barrier(2)
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                barrier.wait(timeout=3)
+            finally:
+                with lock:
+                    active -= 1
+            return "idle"
+
+        # Config says sequential (1), CLI overrides to 2.
+        cfg_path = self._config(
+            [self._project("alpha"), self._project("beta")],
+            max_parallel_repos=1,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["runner.py", "--config", str(cfg_path), "--once", "--max-parallel-repos", "2"],
+            ),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(max_active, 2)
+
+    def test_single_repo_worker_runs_tasks_strictly_fifo(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "pause_between_tasks_sec": 0,
+            "min_free_disk_pct": 0,
+        }
+        tasks = ["task-1", "task-2", "task-3"]
+        order: list[str] = []
+        active = 0
+        max_active = 0
+        overlap = False
+        lock = threading.Lock()
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            nonlocal active, max_active, overlap
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                if active != 1:
+                    overlap = True
+                order.append(tasks.pop(0))
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+                remaining = len(tasks)
+            if remaining == 0:
+                runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+            return "done"
+
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        coordinator = runner.RunCoordinator(["demo"], max_concurrency=1)
+        with (
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            outcomes = runner.run_repo_worker(
+                proj,
+                cfg,
+                state,
+                no_push=True,
+                allow_dirty=True,
+                coordinator=coordinator,
+                guard_paths=[self.tmp],
+                watch_queues=False,
+            )
+        self.assertFalse(overlap)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(order, ["task-1", "task-2", "task-3"])
+        self.assertEqual(outcomes, ["done", "done", "done"])
+
+    def test_stop_wakes_all_idle_workers_concurrently(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "pause_when_idle_sec": 60,
+            "min_free_disk_pct": 0,
+        }
+        projects = [self._project("alpha"), self._project("beta"), self._project("gamma")]
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        coordinator = runner.RunCoordinator(
+            [p["name"] for p in projects], max_concurrency=len(projects)
+        )
+        started = 0
+        cv = threading.Condition()
+        results: dict[str, list[str]] = {}
+        errors: list[BaseException] = []
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            nonlocal started
+            with cv:
+                started += 1
+                cv.notify_all()
+            return "idle"
+
+        def run_one(proj: dict[str, object]) -> None:
+            try:
+                results[str(proj["name"])] = runner.run_repo_worker(
+                    proj,
+                    cfg,
+                    state,
+                    no_push=True,
+                    allow_dirty=True,
+                    coordinator=coordinator,
+                    guard_paths=[self.tmp],
+                    watch_queues=True,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.object(runner, "notify_macos"),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            threads = [
+                threading.Thread(target=run_one, args=(p,), daemon=True) for p in projects
+            ]
+            for th in threads:
+                th.start()
+            with cv:
+                self.assertTrue(cv.wait_for(lambda: started >= len(projects), timeout=5))
+            time.sleep(0.1)
+            t_signal = time.monotonic()
+            runner._handle_stop_signal(signal.SIGTERM, None)
+            for th in threads:
+                th.join(timeout=5)
+            elapsed = time.monotonic() - t_signal
+        self.assertEqual(errors, [])
+        for th in threads:
+            self.assertFalse(th.is_alive())
+        self.assertEqual(set(results), {"alpha", "beta", "gamma"})
+        for name in results:
+            self.assertEqual(results[name], ["idle"])
+        self.assertLess(elapsed, 2.0)
+
+    def test_max_tasks_parallel_halts_without_overshoot(self) -> None:
+        lock = threading.Lock()
+        calls: list[str] = []
+        active = 0
+        max_active = 0
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                calls.append(str(proj["name"]))
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.1)
+            with lock:
+                active -= 1
+            return "done"
+
+        projects = [self._project(n) for n in ("alpha", "beta", "gamma", "delta")]
+        cfg_path = self._config(
+            projects,
+            max_parallel_repos=2,
+            max_tasks_per_run=2,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, runner.EXIT_MAX_TASKS)
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(max_active, 2)
+
+    def test_idle_notification_fires_once_after_all_workers_idle(self) -> None:
+        lock = threading.Lock()
+        calls: dict[str, int] = {}
+        idle_times: dict[str, float] = {}
+        notifications: list[tuple[float, str, str]] = []
+
+        def fake_cycle(proj, cfg, state, **kwargs):
+            name = str(proj["name"])
+            with lock:
+                n = calls.get(name, 0)
+                calls[name] = n + 1
+            if n == 0:
+                time.sleep(0.25 if name == "alpha" else 0.05)
+                return "done"
+            with lock:
+                idle_times[name] = time.monotonic()
+            return "idle"
+
+        def fake_notify(title: str, message: str) -> None:
+            with lock:
+                notifications.append((time.monotonic(), title, message))
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        cfg_path = self._config(
+            [self._project("alpha"), self._project("beta")],
+            max_parallel_repos=2,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", side_effect=fake_cycle),
+            mock.patch.object(runner, "notify_macos", side_effect=fake_notify),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(notifications), 1)
+        notify_time, title, _message = notifications[0]
+        self.assertEqual(title, "Orchestrator")
+        self.assertEqual(set(idle_times), {"alpha", "beta"})
+        self.assertGreaterEqual(notify_time, max(idle_times.values()))
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved["idle_notified"])
 
 
 if __name__ == "__main__":

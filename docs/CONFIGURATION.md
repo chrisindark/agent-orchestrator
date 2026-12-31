@@ -38,8 +38,14 @@ Configuration is split across three files:
 
 | Key | Type | Default in code | Purpose |
 | :--- | :--- | :--- | :--- |
-| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). |
-| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if `primary_model` fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. |
+| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). Used for any role without a role-specific model. |
+| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if the active primary model fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. Used for any role without a role-specific fallback list. |
+| `coder_model` | `string` | *(optional)* | Optional model override for `ao-coder`. Empty/unset falls back to `primary_model`. |
+| `reviewer_model` | `string` | *(optional)* | Optional model override for `ao-reviewer`. Empty/unset falls back to `primary_model`. |
+| `orchestrator_model` | `string` | *(optional)* | Optional model override for `ao-orchestrator` (including `discover.py` via `ask_orchestrator`). Empty/unset falls back to `primary_model`. |
+| `coder_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-coder`. Empty/unset falls back to `fallback_models`. |
+| `reviewer_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-reviewer`. Empty/unset falls back to `fallback_models`. |
+| `orchestrator_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-orchestrator`. Empty/unset falls back to `fallback_models`. |
 | `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
 | `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
 | `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
@@ -51,7 +57,8 @@ Configuration is split across three files:
 | `log_retention_days` | `int` | `14` | Days to retain per-step `logs/*.log` and `*.patch` files (`0` disables pruning). Pruned at startup and once every 24h while the loop runs. Core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved and `runner.log` rotates at 5 MB × 3 backups (cross-process locked via `runner.log.lock`). |
 | `min_free_disk_pct` | `float` | `15` | Pre-flight guard: pause execution passes when free disk space drops below this percentage on the orchestrator directory or any enabled project repo (`0` disables; unreadable paths are skipped). |
 | `pause_on_battery` | `bool` | `false` | Pre-flight guard: when `true`, pause execution passes while a laptop is running on battery power (macOS `pmset`; Linux sysfs `power_supply` including USB/Wireless online supplies). |
-| `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
+| `max_parallel_repos` | `int` | `1` | Max enabled repos processed concurrently. `1` (default) keeps the sequential loop; `N > 1` starts one strictly FIFO worker per enabled repo with up to `N` active repo cycles at once (clamped to enabled count); `0` means all enabled repos; negative values fall back to `1`. Overridden by `--max-parallel-repos`. Within any single repo, tasks always run one at a time in FIFO order. |
+| `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Slots are reserved before dispatch so parallel repo workers cannot overshoot the limit; `idle`/`skip` cycles release their slot. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
 | `max_calls_per_day` | `int` | `0` | Pause execution passes once `daily_usage[today].total_calls` reaches this budget (`0` = unlimited). State is refreshed from disk before checks; checked between projects/tasks, so an in-flight task may finish slightly above the cap. |
 | `queue_only` | `bool` | `true` | When `true`, empty queues go idle instead of invoking `ao-orchestrator`. Set `false` to re-enable automatic roadmap discovery. |
 | `opencode_standalone` | `bool` | `false` | When `false` (default), `opencode run` reuses the shared background OpenCode service (start it with `opencode service start`) to save RAM/swap. Set `true` to pass `--standalone` and skip the service dependency. |
@@ -71,6 +78,8 @@ Configuration is split across three files:
 | `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
 | `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
 | `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `coder_model` / `reviewer_model` / `orchestrator_model` | `string` | *(inherits global role key, then `primary_model`)* | Optional per-project role model overrides. Precedence: per-project role key → global role key → `primary_model`. |
+| `coder_fallback_models` / `reviewer_fallback_models` / `orchestrator_fallback_models` | `string[]` | *(inherits global role key, then `fallback_models`)* | Optional per-project role fallback lists. Precedence: per-project role list → global role list → `fallback_models`. The `opencode/*` daily cap and `model_cooldowns` filtering apply identically across all roles. |
 | `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
 
 ---
