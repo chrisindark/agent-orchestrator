@@ -22,10 +22,14 @@ would not distribute load or fail over between accounts.
    request/success/429 counters (`KEY_POOLS`). `acquire_key_state()` round-robins
    to an unlocked, non-cooling key; a single-key pool behaves exactly like the
    old global lock.
-3. **Account-level failover.** On a patient-retry provider 429 (TokenRouter),
-   the used key gets a cooldown and the next attempt rotates to a healthy
+3. **Account-level failover for every provider.** On a 429 the used key gets an
+   account-level cooldown. Patient TokenRouter retries rotate to a healthy
    alternate key with a short sleep instead of the full same-account backoff.
-   Fail-fast providers keep their existing per-model cooldown behavior.
+   Fail-fast OpenRouter/Groq requests rotate through every currently-healthy
+   pool key **within the same incoming request**; only when all configured
+   accounts are exhausted does the proxy set the per-model cooldown and return
+   429 to the runner (preserving the old single-key behavior). Stale pool state
+   for keys removed from configuration is ignored when choosing alternates.
 4. **Observability.** `GET /health` adds `key_count` and a masked `keys[]`
    array (masked key, in-flight, cooldown, counters); secrets are never logged.
 5. **No client/config change.** OpenCode still points at the single local
@@ -43,5 +47,8 @@ would not distribute load or fail over between accounts.
   accounts with different limits are treated equally.
 - Key cooldown state is in-memory and resets with the proxy (same trade-off as
   existing proxy cooldowns); runner-side model cooldowns remain persisted.
-- Adding more accounts is an `.env`-only change and needs no code or OpenCode
-  model edits.
+- Adding more accounts (TokenRouter, OpenRouter, or Groq) is an `.env`-only
+  change and needs no code or OpenCode model edits.
+- Fail-fast rotation consumes one upstream attempt per healthy account inside a
+  single client request; with all accounts limited, the runner still receives a
+  fast 429 and applies its own model/provider fallback and wait-and-retry.

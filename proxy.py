@@ -62,14 +62,11 @@ def _configured_keys(provider: str, pcfg: dict[str, Any]) -> list[str]:
         key = raw.strip()
         if key and key not in keys:
             keys.append(key)
-    idx = 2
-    while True:
+    # Scan a small range so a gap (e.g. _2 unset but _3 set) does not hide keys.
+    for idx in range(2, 21):
         extra = os.getenv(f"{prefix}_API_KEY_{idx}", "").strip()
-        if not extra:
-            break
-        if extra not in keys:
+        if extra and extra not in keys:
             keys.append(extra)
-        idx += 1
     return keys
 PROVIDER_COOLDOWN_SEC = float(os.getenv("PROVIDER_COOLDOWN_SEC", "300.0"))
 MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "2.0"))
@@ -200,17 +197,80 @@ async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, An
     return states[_KEY_CURSORS.get(provider, 0) % n]
 
 
-def healthy_alternate_key(provider: str, current: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Another pool key that is not currently cooling down (for fast failover)."""
+def healthy_alternate_key(
+    provider: str,
+    current: dict[str, Any] | None,
+    pcfg: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Another *currently configured* pool key that is not cooling down."""
     if current is None:
         return None
+    allowed = set(_configured_keys(provider, pcfg)) if pcfg is not None else None
     now = time.monotonic()
-    for st in KEY_POOLS.get(provider, {}).values():
+    for key, st in KEY_POOLS.get(provider, {}).items():
         if st is current:
             continue
+        if allowed is not None and key not in allowed:
+            continue  # stale state for a key removed from configuration
         if st["cooldown_until"] <= now:
             return st
     return None
+
+
+def fail_fast_429_response(
+    provider: str,
+    pcfg: dict[str, Any],
+    pstats: dict[str, Any],
+    model: str | None,
+    ks: dict[str, Any] | None,
+    retry_after: str | None,
+    err_preview: str,
+    task_ctx: str,
+    key_tag: str,
+) -> JSONResponse | None:
+    """Handle a hard 429 for a fail-fast provider (OpenRouter/Groq).
+
+    Records account-level cooldown on the rejected key. When another pool key
+    is healthy, returns ``None`` so the shared retry loop rotates accounts;
+    when every configured account is exhausted (or there is only one key),
+    records the model cooldown and returns the immediate 429 response that
+    tells the runner to fall back to another model/provider.
+    """
+    cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
+    until = time.monotonic() + cooldown
+    if ks is not None:
+        try:
+            ks["cooldown_until"] = max(float(ks.get("cooldown_until") or 0.0), until)
+        except (TypeError, ValueError):
+            ks["cooldown_until"] = until
+
+    if healthy_alternate_key(provider, ks, pcfg) is not None:
+        stats["last_error"] = (
+            f"{provider} HTTP 429 on {_mask_key(ks['key']) if ks else '?'} "
+            "(alternate account key available; rotating)"
+        )[:300]
+        return None
+
+    pstats.setdefault("model_cooldowns", {})[model or ""] = until
+    stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
+    print(
+        f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+        f"{task_ctx}{key_tag} HTTP 429 on all account keys; cooling down {cooldown:.0f}s",
+        flush=True,
+    )
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(int(round(cooldown)))},
+        content={
+            "error": {
+                "message": (
+                    f"Provider '{provider}' model '{model}' hit HTTP 429 on every configured "
+                    f"account key; entering {cooldown:.0f}s cooldown. {err_preview}"
+                ),
+                "type": "proxy_provider_cooldown",
+            }
+        },
+    )
 
 
 def _model_cooldown_remaining(pstats: dict[str, Any], model: str | None) -> float:
@@ -654,24 +714,19 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             attempt_had_429 = True
                             ks["rate_limited"] += 1
                             if pcfg["fail_fast_429"]:
-                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
-                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
-                                print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
-                                    f"{task_ctx}{key_tag} HTTP 429; cooling down {cooldown:.0f}s",
-                                    flush=True,
+                                exhausted = fail_fast_429_response(
+                                    provider,
+                                    pcfg,
+                                    pstats,
+                                    model,
+                                    ks,
+                                    retry_after,
+                                    err_preview,
+                                    task_ctx,
+                                    key_tag,
                                 )
-                                return JSONResponse(
-                                    status_code=429,
-                                    headers={"Retry-After": str(int(round(cooldown)))},
-                                    content={
-                                        "error": {
-                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
-                                            "type": "proxy_provider_cooldown",
-                                        }
-                                    },
-                                )
+                                if exhausted is not None:
+                                    return exhausted
                         wait = compute_wait(attempt, retry_after)
                         status_note = f"HTTP {status_code}: {err_preview}"
                     else:
@@ -721,24 +776,19 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             attempt_had_429 = True
                             ks["rate_limited"] += 1
                             if pcfg["fail_fast_429"]:
-                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
-                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
-                                print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
-                                    f"{task_ctx}{key_tag} HTTP 429; cooling down {cooldown:.0f}s",
-                                    flush=True,
+                                exhausted = fail_fast_429_response(
+                                    provider,
+                                    pcfg,
+                                    pstats,
+                                    model,
+                                    ks,
+                                    retry_after,
+                                    err_preview,
+                                    task_ctx,
+                                    key_tag,
                                 )
-                                return JSONResponse(
-                                    status_code=429,
-                                    headers={"Retry-After": str(int(round(cooldown)))},
-                                    content={
-                                        "error": {
-                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
-                                            "type": "proxy_provider_cooldown",
-                                        }
-                                    },
-                                )
+                                if exhausted is not None:
+                                    return exhausted
                         wait = compute_wait(attempt, retry_after)
                         status_note = f"HTTP {resp.status_code}: {err_preview}"
                 finally:
@@ -773,7 +823,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         # almost immediately instead of sleeping the full same-account backoff.
         if attempt_had_429 and ks is not None and not pcfg["fail_fast_429"]:
             ks["cooldown_until"] = time.monotonic() + wait
-        alternate = healthy_alternate_key(provider, ks) if attempt_had_429 else None
+        alternate = healthy_alternate_key(provider, ks, pcfg) if attempt_had_429 else None
         if alternate is not None:
             sleep_for = min(wait, 0.5)
             print(

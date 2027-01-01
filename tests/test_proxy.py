@@ -16,6 +16,14 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("TOKENROUTER_API_KEY", "test-key")
 os.environ.setdefault("OPENROUTER_API_KEY", "test-openrouter-key")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
+# Isolate multi-account pool extras from the developer's real .env; individual
+# tests override these via mock.patch.dict.
+for _pool_var in (
+    "TOKENROUTER_API_KEY_2", "TOKENROUTER_API_KEY_3", "TOKENROUTER_API_KEYS",
+    "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3", "OPENROUTER_API_KEYS",
+    "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEYS",
+):
+    os.environ.setdefault(_pool_var, "")
 
 try:
     import httpx  # noqa: E402
@@ -162,6 +170,10 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
                 "total_429": 0,
                 "model_cooldowns": {},
             }
+        # Key-pool state is module-global and keyed by key string; reset it so
+        # keys patched in other test classes cannot leak as "alternate accounts".
+        proxy.KEY_POOLS.clear()
+        proxy._KEY_CURSORS.clear()
         # Never sleep for spacing in tests and keep cooldown timestamps sane.
         self._patches = [
             mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
@@ -625,6 +637,95 @@ class TestApiKeyPool(unittest.TestCase):
         pool = proxy.KEY_POOLS["tokenrouter"]
         self.assertEqual(pool["test-key"]["rate_limited"], 1)
         self.assertEqual(pool["test-key-two"]["success"], 1)
+
+    def test_fail_fast_openrouter_rotates_to_second_key(self) -> None:
+        upstream_429 = httpx.Response(
+            429, headers={"retry-after": "1"}, json={"error": {"message": "rate limited"}}
+        )
+        upstream_ok = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-or-pool",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                "choices": [{"message": {"content": "ok"}}],
+            },
+        )
+        seen_auth: list[str] = []
+
+        async def fake_request(method: str, url: str, headers: dict, content: bytes):
+            seen_auth.append(headers["Authorization"])
+            return upstream_429 if len(seen_auth) == 1 else upstream_ok
+
+        with (
+            mock.patch.dict(os.environ, {"OPENROUTER_API_KEY_2": "test-openrouter-key-two"}, clear=False),
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 3),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch("asyncio.sleep", new=mock.AsyncMock()),
+            mock.patch.object(proxy.client, "request", new=fake_request),
+        ):
+            proxy.KEY_POOLS.pop("openrouter", None)
+            proxy.provider_stats["openrouter"]["model_cooldowns"] = {}
+            client = TestClient(proxy.app)
+            resp = client.post(
+                "/providers/openrouter/v1/chat/completions",
+                json={
+                    "model": "google/gemma-4-31b-it:free",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(seen_auth), 2)
+        self.assertEqual(
+            seen_auth, ["Bearer test-openrouter-key", "Bearer test-openrouter-key-two"]
+        )
+        # Successful rotation must not park the model globally.
+        self.assertEqual(proxy.provider_stats["openrouter"]["model_cooldowns"], {})
+        pool = proxy.KEY_POOLS["openrouter"]
+        self.assertEqual(pool["test-openrouter-key"]["rate_limited"], 1)
+        self.assertEqual(pool["test-openrouter-key-two"]["success"], 1)
+
+    def test_fail_fast_openrouter_all_keys_limited_returns_429(self) -> None:
+        upstream_429 = httpx.Response(
+            429, headers={"retry-after": "9"}, json={"error": {"message": "rate limited"}}
+        )
+        with (
+            mock.patch.dict(os.environ, {"OPENROUTER_API_KEY_2": "or-key-two"}, clear=False),
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 5),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch("asyncio.sleep", new=mock.AsyncMock()),
+            mock.patch.object(proxy.client, "request", new=mock.AsyncMock(return_value=upstream_429)),
+        ):
+            proxy.KEY_POOLS.pop("openrouter", None)
+            proxy.provider_stats["openrouter"]["model_cooldowns"] = {}
+            client = TestClient(proxy.app)
+            resp = client.post(
+                "/providers/openrouter/v1/chat/completions",
+                json={
+                    "model": "google/gemma-4-31b-it:free",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+        self.assertIn(
+            "google/gemma-4-31b-it:free",
+            proxy.provider_stats["openrouter"]["model_cooldowns"],
+        )
+
+    def test_groq_and_openrouter_numbered_keys_collected(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"GROQ_API_KEY_2": "groq-two", "OPENROUTER_API_KEY_3": "or-three"},
+            clear=False,
+        ):
+            groq_keys = proxy._configured_keys("groq", proxy.PROVIDERS["groq"])
+            or_keys = proxy._configured_keys("openrouter", proxy.PROVIDERS["openrouter"])
+        self.assertEqual(groq_keys[0], "test-groq-key")
+        self.assertIn("groq-two", groq_keys)
+        self.assertEqual(or_keys[0], "test-openrouter-key")
+        self.assertIn("or-three", or_keys)
 
     def test_extract_task_id_from_coder_and_reviewer_prompts(self) -> None:
         coder_body = json.dumps(
