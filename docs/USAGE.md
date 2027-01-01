@@ -41,23 +41,25 @@ cp queues/_template.json queues/my-project.json
 # Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch"/"depends_on")
 
 # 6. Sanity-check without calling any LLM
-python3 preview.py
-python3 runner.py --dry-run
+./preview.sh
+./runner.sh --dry-run
 ```
 
 > `OPENCODE_BIN` is auto-detected from `PATH`, falling back to `~/.opencode/bin/opencode`. Set `OPENCODE_BIN` explicitly if `opencode` is installed elsewhere.
 
 ## CLI Reference
 
-### `preview.py` — Inspect queues (0 LLM calls by default)
+### `preview.sh` — Inspect queues (0 LLM calls by default)
+
+Thin bash wrapper around `preview.py` (uses `.venv/bin/python` when present); all arguments pass through.
 
 ```bash
-python3 preview.py                       # Enabled projects
-python3 preview.py --all                 # Include disabled projects
-python3 preview.py --project echo-gate   # One project
-python3 preview.py --discover            # Read-only ao-orchestrator preview on empty queues (requires proxy)
-python3 preview.py --hygiene             # Read-only audit of leftover ao stashes & extra local branches
-python3 preview.py --hygiene --all --json
+./preview.sh                       # Enabled projects
+./preview.sh --all                 # Include disabled projects
+./preview.sh --project echo-gate   # One project
+./preview.sh --discover            # Read-only ao-orchestrator preview on empty queues (requires proxy)
+./preview.sh --hygiene             # Read-only audit of leftover ao stashes & extra local branches
+./preview.sh --hygiene --all --json
 ```
 
 `--hygiene` is strictly read-only (0 LLM calls) and never modifies git state. Per repo it lists
@@ -66,31 +68,55 @@ stashes matching `ao-interrupted-*` / `ao-blocked-*` and local branches other th
 non-git repo paths are reported gracefully as empty. `./status.sh` includes this report under
 `=== REPO HYGIENE ===`.
 
-### `discover.py` — Manual on-demand task discovery
+### `plan.sh` — Plan tasks from the roadmap and populate queues
 
-Never edits target repositories, never commits, and never pushes. Requires the proxy running.
+This is the native planning entrypoint: `ao-orchestrator` reads the project's
+`ROADMAP.md`/`roadmap.md`, `MILESTONES.md`/`milestones/` (when present), `AGENTS.md`,
+README, and recent commits, dedupes against the queue + completed/blocked history, and
+appends suggested tasks to `queues/<project>.json` as `pending`. `plan.sh` adds
+`--enqueue` by default (it wraps `discover.py`, which remains the underlying script).
+Never edits target repositories, never commits, and never pushes. Requires the proxy
+running (`./start.sh`). If the `./start.sh` loop is running it will pick up enqueued
+tasks automatically — run `./stop.sh` first if you want to review/edit queue entries
+before execution.
 
 ```bash
-python3 discover.py --project echo-gate                     # Print 1 suggested task (read-only)
-python3 discover.py --project echo-gate --count 3           # Print up to 3 distinct suggestions
-python3 discover.py --project echo-gate --count 3 --enqueue # Append suggestions to queues/echo-gate.json as pending
-python3 discover.py --project nexestate --json              # Machine-readable JSON on stdout (logs go to stderr)
-python3 discover.py --all                                   # Scan all projects including disabled ones
+./plan.sh --project echo-gate              # Plan 1 task from the roadmap and enqueue it as pending
+./plan.sh --project echo-gate --count 3    # Plan up to 3 distinct tasks and enqueue them
+./plan.sh --project echo-gate --dry-run    # Preview suggestions only; do not enqueue
+./plan.sh --project nexestate --json       # Machine-readable JSON on stdout (logs go to stderr)
+./plan.sh --all                            # Plan for all projects including disabled ones
 ```
 
-### `runner.py` — Task execution loop
+### `runner.sh` — Task execution loop
+
+Thin bash wrapper around `runner.py` (uses `.venv/bin/python` when present); all arguments pass through. For the long-running background loop, prefer `./start.sh`.
 
 ```bash
-python3 runner.py --dry-run                                 # Validate repos/branches/queues without LLM calls
-python3 runner.py --project echo-gate --once --no-push      # Single-pass test without committing/pushing
-python3 runner.py --project echo-gate --once                # Execute one task and push to staging if approved
-python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
-python3 runner.py --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
-python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
-python3 runner.py --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
-python3 runner.py --stats --json                            # Same summary as machine-readable JSON
-python3 runner.py --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
-python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
+./runner.sh --dry-run                                 # Validate repos/branches/queues without LLM calls
+./runner.sh --project echo-gate --once --no-push      # Single-pass test without committing/pushing
+./runner.sh --project echo-gate --once                # Execute one task and push to staging if approved
+./runner.sh --allow-dirty                             # Allow dirty worktrees (not recommended)
+./runner.sh --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
+./runner.sh --prune-logs                              # Delete expired step logs/patches and exit
+./runner.sh --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
+./runner.sh --stats --json                            # Same summary as machine-readable JSON
+./runner.sh --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
+./runner.sh --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
+```
+
+### `logs.sh` — Live logs in one place
+
+Tails `logs/runner.log`, `logs/proxy.log`, and `logs/watchdog.log` together (with
+`==> logs/<name>.log <==` headers between chunks) so you no longer need three
+separate `tail -f` terminals. Ctrl-C stops.
+
+```bash
+./logs.sh                          # Last 50 lines of all three logs, then follow live
+./logs.sh runner                   # Only runner.log
+./logs.sh proxy --lines 100        # Only proxy.log, last 100 lines, then follow
+./logs.sh watchdog --no-follow     # Snapshot only; exits immediately
+./logs.sh --lines 20 --no-follow   # Last 20 lines of all three; exits
 ```
 
 `state/history.jsonl` is append-only per-task analytics: each `done`, `blocked`, or `retry_later` outcome adds one JSON line (`timestamp`, `project`, `task_id`, `source`, `branch`, `outcome`, `rounds`, `duration_sec`, `models_used`, `error`, `commit_msg`, `pushed`). The file is gitignored and survives proxy/runner restarts; `--stats` computes overall and per-project outcome counts, average rounds/duration, and first-pass approval rate (done tasks with `rounds == 1` / total done), skipping blank or corrupt lines.

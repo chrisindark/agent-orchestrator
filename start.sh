@@ -65,9 +65,11 @@ nohup bash -c '
       rm -f "$1/state/stop.requested"
       break
     fi
+    runner_py="$1/.venv/bin/python"
+    [[ -x "$runner_py" ]] || runner_py="python3"
     echo "[watchdog] $(date -Iseconds) starting runner.py ${*:2}" >> "$1/logs/watchdog.log"
     runner_rc=0
-    AO_NO_STDOUT_LOG=1 python3 "$1/runner.py" "${@:2}" >> "$1/logs/watchdog.log" 2>&1 || runner_rc=$?
+    AO_NO_STDOUT_LOG=1 "$runner_py" "$1/runner.py" "${@:2}" >> "$1/logs/watchdog.log" 2>&1 || runner_rc=$?
     if [[ "$runner_rc" -eq 10 ]]; then
       echo "[watchdog] $(date -Iseconds) runner hit max_tasks_per_run (exit 10); exiting watchdog cleanly." >> "$1/logs/watchdog.log"
       break

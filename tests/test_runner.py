@@ -236,6 +236,7 @@ class TestRunnerHelpers(unittest.TestCase):
             "RATE_LIMIT hit",
             "provider: proxy_provider_cooldown",
             "Quota Exceeded for model",
+            "Request too large for model `x` on tokens per minute (TPM): Limit 8000",
         )
         for text in positive:
             self.assertTrue(runner.is_rate_limit_error(text), text)
@@ -1676,6 +1677,31 @@ class TestRoleModelRouting(unittest.TestCase):
                     orig_state,
                     orig_lock,
                 )
+
+    def test_invoke_cools_down_primary_role_model_on_429(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            (t / "logs").mkdir(parents=True, exist_ok=True)
+            repo = t / "demo-repo"
+            cfg = {
+                "primary_model": "tokenrouter-primary",
+                "fallback_models": ["fb-model"],
+                "reviewer_model": "groq-reviewer-m",
+                "opencode_timeout_sec": 5,
+            }
+            state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+            rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
+            ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+            with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
+                runner, "run_cmd", side_effect=[rate_limited, ok_proc]
+            ) as run_mock:
+                ok, _, used_model = runner.invoke_opencode(
+                    repo, "ao-reviewer", "prompt", cfg, state, "label-reviewer-429"
+                )
+            self.assertTrue(ok)
+            self.assertEqual(used_model, "fb-model")
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertGreater(state["model_cooldowns"]["groq-reviewer-m"], time.time())
 
 
 class TestRunnerProjectCycle(unittest.TestCase):

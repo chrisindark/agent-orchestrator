@@ -2,7 +2,7 @@
 
 Local **Queue → Coder → Test Gate → Reviewer → Git Push (`staging`)** loop backed by a serialized queueing & retry proxy (`proxy.py`) so free-tier `HTTP 429` and transient errors wait patiently instead of aborting tasks. It runs sequentially by default (`max_parallel_repos: 1`) and can opt into **one FIFO worker per repo** (`max_parallel_repos > 1` or `0`) so multiple repos progress in parallel while tasks inside any single repo stay strictly serial.
 
-By default, it runs in **queue-only mode** (`"queue_only": true`) so `staging` only receives tasks you explicitly put in `queues/<project>.json`. Roadmap/codebase discovery lives in a separate manual script (`discover.py`) that never edits repos or pushes commits.
+By default, it runs in **queue-only mode** (`"queue_only": true`) so `staging` only receives tasks you explicitly put in `queues/<project>.json`. Roadmap/codebase planning lives in a separate manual command (`./plan.sh`, wrapping `discover.py`) that reads each project's roadmap/milestones and enqueues pending tasks without ever editing repos or pushing commits.
 
 ```text
 queues/<project>.json (FIFO)  ◄── discover.py --enqueue (manual, read-only)
@@ -19,9 +19,9 @@ queues/<project>.json (FIFO)  ◄── discover.py --enqueue (manual, read-only
 ## Quick Start
 
 ```bash
-# 1. Create virtualenv and install proxy deps
-python3 -m venv .venv
-.venv/bin/pip install fastapi uvicorn httpx python-dotenv
+# 1. Create virtualenv and install pinned proxy deps
+python3 -m venv .venv   # uv users: uv venv --python 3.13 .venv (uv venvs ship without pip)
+.venv/bin/python -m pip install -r requirements.txt   # uv venvs: uv pip install --python .venv/bin/python -r requirements.txt
 
 # 2. Configure API key and target repositories
 cp .env.example .env                    # set TOKENROUTER_API_KEY
@@ -34,8 +34,8 @@ opencode service start
 cp queues/_template.json queues/my-project.json
 
 # 5. Preview & dry-run (0 LLM calls)
-python3 preview.py
-python3 runner.py --dry-run
+./preview.sh
+./runner.sh --dry-run
 
 # 6. Start background proxy + watchdog loop
 ./start.sh
@@ -48,24 +48,31 @@ python3 runner.py --dry-run
 
 ```bash
 # Inspect queues & next action (0 LLM calls)
-python3 preview.py
-python3 preview.py --all
-python3 preview.py --hygiene          # Read-only leftover ao stashes / extra local branches audit
-python3 preview.py --hygiene --json
+./preview.sh
+./preview.sh --all
+./preview.sh --hygiene          # Read-only leftover ao stashes / extra local branches audit
+./preview.sh --hygiene --json
 
-# Discover candidate tasks manually (read-only on repos, never pushes)
-python3 discover.py --project echo-gate
-python3 discover.py --project echo-gate --count 3 --enqueue
+# Plan tasks from roadmap/milestones with ao-orchestrator and enqueue them as pending
+# (read-only on repos, never pushes; requires the proxy from ./start.sh)
+./plan.sh --project echo-gate
+./plan.sh --project echo-gate --count 3
+./plan.sh --project echo-gate --dry-run   # preview suggestions only; do not enqueue
 
 # Run a single pass without committing/pushing
-python3 runner.py --project echo-gate --once --no-push
+./runner.sh --project echo-gate --once --no-push
 
 # Opt into parallel repos (up to 2 concurrent repo workers; 0 = all enabled)
-python3 runner.py --max-parallel-repos 2
+./runner.sh --max-parallel-repos 2
 
 # Bounded run (stops cleanly and tells the watchdog to stop too; exit code 10)
-python3 runner.py --max-tasks 5
-python3 runner.py --prune-logs          # delete expired step logs/patches and exit
+./runner.sh --max-tasks 5
+./runner.sh --prune-logs          # delete expired step logs/patches and exit
+
+# Live logs (runner/proxy/watchdog interleaved; Ctrl-C stops)
+./logs.sh
+./logs.sh runner --lines 100
+./logs.sh proxy --no-follow
 
 # Lifecycle
 ./start.sh                    # start proxy + watchdog loop (passes extra args to runner.py)
