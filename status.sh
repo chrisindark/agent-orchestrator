@@ -90,5 +90,8 @@ else
   echo "(no state yet)"
 fi
 
+echo "=== REPO HYGIENE ==="
+python3 "$DIR/preview.py" --hygiene || true
+
 echo "=== RECENT RUNNER LOG ==="
 tail -n 15 "$DIR/logs/runner.log" 2>/dev/null || echo "(no runner log yet)"

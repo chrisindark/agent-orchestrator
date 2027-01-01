@@ -8,7 +8,9 @@ read-only for enabled clean repos whose FIFO queue is currently empty.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
+import subprocess
 import sys
 from typing import Any
 
@@ -16,6 +18,68 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
 import runner  # noqa: E402
+
+HYGIENE_DEFAULT_BRANCHES = {"main", "master", "staging", "production", "prod"}
+HYGIENE_STASH_MARKERS = ("ao-interrupted-", "ao-blocked-")
+
+
+def _git_lines(repo: pathlib.Path, args: list[str]) -> list[str]:
+    """Run a read-only git command with a short timeout; empty list on any failure."""
+    try:
+        result = runner.run_cmd(["git", *args], repo, 10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.rstrip("\n") for line in result.stdout.splitlines() if line.strip()]
+
+
+def audit_repo_hygiene(proj: dict[str, Any]) -> dict[str, Any]:
+    """Read-only audit of leftover orchestrator stashes and extra local branches.
+
+    Never modifies git state. Missing paths and non-git directories return empty
+    lists instead of raising.
+    """
+    repo = pathlib.Path(proj["path"])
+    audit: dict[str, Any] = {
+        "name": proj.get("name", repo.name),
+        "path": str(repo),
+        "exists": repo.exists(),
+        "ao_stashes": [],
+        "extra_branches": [],
+    }
+    if not audit["exists"]:
+        return audit
+
+    stash_lines = _git_lines(repo, ["stash", "list", "--format=%gd: %s"])
+    audit["ao_stashes"] = [
+        line for line in stash_lines if any(marker in line for marker in HYGIENE_STASH_MARKERS)
+    ]
+
+    configured_branch = proj.get("branch") or "staging"
+    excluded = HYGIENE_DEFAULT_BRANCHES | {configured_branch}
+    branches = _git_lines(repo, ["branch", "--format=%(refname:short)"])
+    audit["extra_branches"] = [b for b in branches if b not in excluded]
+    return audit
+
+
+def fmt_hygiene_report(audit: dict[str, Any]) -> str:
+    lines = [f"=== {audit['name']} ===", f"  path:           {audit['path']}"]
+    if not audit["exists"]:
+        lines.append("  status:         MISSING (path does not exist)")
+        return "\n".join(lines)
+
+    stashes = audit["ao_stashes"]
+    branches = audit["extra_branches"]
+    lines.append(f"  ao stashes:     {len(stashes)}")
+    lines.extend(f"      {line}" for line in stashes)
+    lines.append(f"  extra branches: {len(branches)}")
+    lines.extend(f"      {branch}" for branch in branches)
+    if stashes or branches:
+        lines.append("  status:         NEEDS CLEANUP (inspect stashes/branches manually)")
+    else:
+        lines.append("  status:         clean")
+    return "\n".join(lines)
 
 
 def has_unmet_deps(task: dict[str, Any], done_ids: set[str]) -> bool:
@@ -59,12 +123,19 @@ def main() -> int:
         action="store_true",
         help="For enabled clean repos with an empty queue, ask ao-orchestrator (read-only) what it would pick",
     )
+    parser.add_argument(
+        "--hygiene",
+        action="store_true",
+        help="Read-only audit of leftover ao stashes and extra local task branches per repo",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --hygiene, print the audit as JSON",
+    )
     args = parser.parse_args()
 
     cfg = runner.load_json(pathlib.Path(args.config), {})
-    state = runner.load_json(
-        runner.STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False}
-    )
 
     projects = cfg.get("projects", [])
     if args.project:
@@ -74,6 +145,20 @@ def main() -> int:
             return 2
     elif not args.all:
         projects = [p for p in projects if p.get("enabled", False)]
+
+    if args.hygiene:
+        audits = [audit_repo_hygiene(p) for p in projects]
+        if args.json:
+            print(json.dumps(audits, indent=2))
+        else:
+            for audit in audits:
+                print(fmt_hygiene_report(audit))
+                print()
+        return 0
+
+    state = runner.load_json(
+        runner.STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False}
+    )
 
     if args.discover:
         proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
