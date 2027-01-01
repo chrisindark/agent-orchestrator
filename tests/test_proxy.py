@@ -313,7 +313,10 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             )
             self.assertEqual(resp.status_code, 429)
 
-            # A sibling model on the same provider still reaches upstream.
+            # The model cooldown is per-model: once the account-level key
+            # cooldown expires, a sibling model on the same provider still
+            # reaches upstream.
+            proxy.KEY_POOLS["openrouter"]["test-openrouter-key"]["cooldown_until"] = 0.0
             resp2 = self._post(
                 "/providers/openrouter/v1/chat/completions",
                 "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
@@ -381,6 +384,88 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(proxy.provider_stats["tokenrouter"]["total_429"], 1)
             self.assertEqual(proxy.provider_stats["tokenrouter"]["model_cooldowns"], {})
             self.assertEqual(wrapped.call_count, 1)
+
+    def test_single_key_pool_cooldown_blocks_dispatch(self) -> None:
+        # Patient provider (tokenrouter): a cooling single key is never sent to,
+        # and the request gets a deterministic cooldown/503 response.
+        st = asyncio.run(
+            proxy.acquire_key_state("tokenrouter", proxy.PROVIDERS["tokenrouter"])
+        )
+        self.assertIsNotNone(st)
+        st["cooldown_until"] = time.monotonic() + 120
+        with mock.patch.object(proxy.client, "request", new=mock.AsyncMock()) as wrapped:
+            resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+        self.assertGreater(int(resp.headers.get("Retry-After", "0")), 0)
+        self.assertEqual(wrapped.call_count, 0)
+
+        # Fail-fast provider (openrouter): same single-key cooldown returns 429
+        # with Retry-After and records the per-model cooldown.
+        ost = asyncio.run(
+            proxy.acquire_key_state("openrouter", proxy.PROVIDERS["openrouter"])
+        )
+        self.assertIsNotNone(ost)
+        ost["cooldown_until"] = time.monotonic() + 120
+        with mock.patch.object(proxy.client, "request", new=mock.AsyncMock()) as wrapped:
+            resp2 = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+        self.assertEqual(resp2.status_code, 429)
+        self.assertEqual(resp2.json()["error"]["type"], "proxy_provider_cooldown")
+        self.assertGreater(int(resp2.headers.get("Retry-After", "0")), 0)
+        self.assertEqual(wrapped.call_count, 0)
+        self.assertIn(
+            "meta-llama/llama-3.3-70b-instruct:free",
+            proxy.provider_stats["openrouter"]["model_cooldowns"],
+        )
+
+    def test_all_keys_cooling_multi_key_pool_blocks_dispatch(self) -> None:
+        env = {"TOKENROUTER_API_KEY_2": "test-key-two"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            async def cool_all() -> None:
+                for _ in range(2):
+                    st = await proxy.acquire_key_state(
+                        "tokenrouter", proxy.PROVIDERS["tokenrouter"]
+                    )
+                    self.assertIsNotNone(st)
+                    st["cooldown_until"] = time.monotonic() + 120
+
+            asyncio.run(cool_all())
+            with mock.patch.object(
+                proxy, "MAX_WAIT_SEC", 10.0
+            ), mock.patch.object(proxy.client, "request", new=mock.AsyncMock()) as wrapped:
+                resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
+        self.assertGreater(int(resp.headers.get("Retry-After", "0")), 0)
+        self.assertEqual(wrapped.call_count, 0)
+
+    def test_max_attempts_429_records_key_cooldown_before_503(self) -> None:
+        with (
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 1),
+            mock.patch.object(
+                proxy.client,
+                "request",
+                new=mock.AsyncMock(
+                    return_value=httpx.Response(
+                        429,
+                        headers={"retry-after": "5"},
+                        json={"error": {"message": "rate limited"}},
+                    )
+                ),
+            ) as wrapped,
+        ):
+            resp = self._post("/v1/chat/completions", "deepseek/demo-free")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["error"]["type"], "proxy_max_attempts")
+        self.assertEqual(wrapped.call_count, 1)
+        ks = proxy.KEY_POOLS["tokenrouter"]["test-key"]
+        self.assertGreater(ks["cooldown_until"], time.monotonic())
+        health = self.client.get("/health").json()
+        key_health = health["providers"]["tokenrouter"]["keys"][0]
+        self.assertGreater(key_health["cooldown_remaining_sec"], 0)
 
     def test_unknown_and_unconfigured_provider(self) -> None:
         resp = self._post("/providers/unknown/v1/chat/completions", "any-model")
@@ -642,6 +727,89 @@ class TestApiKeyPool(unittest.TestCase):
                 first["cooldown_until"] = time.monotonic() + 60
                 third = await proxy.acquire_key_state("tokenrouter", pcfg)
                 self.assertEqual(third["key"], "k2")
+
+        asyncio.run(scenario())
+
+    def test_single_key_acquire_honors_cooldown(self) -> None:
+        pcfg = {"api_key": "k1"}
+
+        async def scenario() -> None:
+            with mock.patch.object(proxy, "MAX_WAIT_SEC", 10.0):
+                st = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertIsNotNone(st)
+                st["cooldown_until"] = time.monotonic() + 5
+                sleep = mock.AsyncMock()
+                with mock.patch.object(proxy.asyncio, "sleep", new=sleep):
+                    waited = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertIs(waited, st)
+                sleep.assert_awaited_once()
+                self.assertAlmostEqual(sleep.await_args.args[0], 5.0, delta=0.5)
+                self.assertLessEqual(st["cooldown_until"], time.monotonic())
+
+                # Cooling longer than MAX_WAIT_SEC returns deterministically
+                # without sleeping or handing back the cooling key.
+                st["cooldown_until"] = time.monotonic() + 60
+                sleep2 = mock.AsyncMock()
+                with mock.patch.object(proxy.asyncio, "sleep", new=sleep2):
+                    blocked = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertIsNone(blocked)
+                sleep2.assert_not_awaited()
+
+        asyncio.run(scenario())
+
+    def test_all_keys_cooling_waits_for_earliest_or_returns_none(self) -> None:
+        pcfg = {"api_key": "k1"}
+
+        async def scenario() -> None:
+            with (
+                mock.patch.dict(os.environ, {"TOKENROUTER_API_KEY_2": "k2"}, clear=False),
+                mock.patch.object(proxy, "MAX_WAIT_SEC", 10.0),
+            ):
+                first = await proxy.acquire_key_state("tokenrouter", pcfg)
+                second = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertEqual(first["key"], "k1")
+                self.assertEqual(second["key"], "k2")
+
+                now = time.monotonic()
+                first["cooldown_until"] = now + 4
+                second["cooldown_until"] = now + 8
+                sleep = mock.AsyncMock()
+                with mock.patch.object(proxy.asyncio, "sleep", new=sleep):
+                    picked = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertIs(picked, first)
+                sleep.assert_awaited_once()
+                self.assertAlmostEqual(sleep.await_args.args[0], 4.0, delta=0.5)
+
+                # Both cooling beyond MAX_WAIT_SEC -> deterministic None, never
+                # a cooling key after the sleep cap.
+                now = time.monotonic()
+                first["cooldown_until"] = now + 60
+                second["cooldown_until"] = now + 70
+                sleep2 = mock.AsyncMock()
+                with mock.patch.object(proxy.asyncio, "sleep", new=sleep2):
+                    blocked = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertIsNone(blocked)
+                sleep2.assert_not_awaited()
+
+        asyncio.run(scenario())
+
+    def test_health_reports_key_cooldown_and_in_flight(self) -> None:
+        async def scenario() -> None:
+            st = await proxy.acquire_key_state(
+                "tokenrouter", proxy.PROVIDERS["tokenrouter"]
+            )
+            self.assertIsNotNone(st)
+            await st["lock"].acquire()
+            st["cooldown_until"] = time.monotonic() + 45
+            try:
+                health = json.loads((await proxy.health()).body)
+                tr = health["providers"]["tokenrouter"]
+                self.assertEqual(tr["key_count"], 1)
+                key_health = tr["keys"][0]
+                self.assertTrue(key_health["in_flight"])
+                self.assertGreater(key_health["cooldown_remaining_sec"], 0)
+            finally:
+                st["lock"].release()
 
         asyncio.run(scenario())
 

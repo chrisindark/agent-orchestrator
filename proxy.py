@@ -148,12 +148,25 @@ def extract_task_id(body: bytes) -> str | None:
     return match.group(1).decode("ascii", errors="ignore") if match else None
 
 
+def _key_eligible_at(st: dict[str, Any], now: float) -> bool:
+    try:
+        return float(st.get("cooldown_until") or 0.0) <= now
+    except (TypeError, ValueError):
+        return True
+
+
 async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, Any] | None:
     """Pick the next usable account key for an attempt.
 
-    Round-robin prefers an unlocked, non-cooling key; if every key is cooling
-    we wait for the earliest cooldown. The returned state's lock serializes
-    requests for that one account; different keys run concurrently.
+    Never returns a key whose ``cooldown_until`` is still in the future. A
+    round-robin scan prefers an unlocked, non-cooling key; if only locked
+    non-cooling keys remain, one is returned so the caller waits on its lock.
+    When every key is cooling, fail-fast providers return ``None`` immediately
+    (the caller emits the cooldown 429), while patient providers wait for the
+    earliest cooldown only when it expires within ``MAX_WAIT_SEC`` and otherwise
+    return ``None`` so the caller emits a deterministic cooldown/503 response.
+    The returned state's lock serializes requests for that one account; different
+    keys run concurrently.
     """
     keys = _configured_keys(provider, pcfg)
     if not keys:
@@ -175,27 +188,49 @@ async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, An
             pool[key] = st
         states.append(st)
 
-    if len(states) == 1:
-        return states[0]
-
     n = len(states)
-    now = time.monotonic()
-    for _ in range(n):
-        idx = _KEY_CURSORS.get(provider, 0) % n
-        _KEY_CURSORS[provider] = (idx + 1) % n
-        st = states[idx]
-        if st["cooldown_until"] <= now and not st["lock"].locked():
-            return st
 
-    earliest = min(st["cooldown_until"] for st in states)
-    if earliest > now:
-        await asyncio.sleep(min(max(0.1, earliest - now), MAX_WAIT_SEC))
+    def _pick(now: float) -> dict[str, Any] | None:
+        # Prefer an unlocked, non-cooling key via round-robin.
+        for _ in range(n):
+            idx = _KEY_CURSORS.get(provider, 0) % n
+            _KEY_CURSORS[provider] = (idx + 1) % n
+            st = states[idx]
+            if _key_eligible_at(st, now) and not st["lock"].locked():
+                return st
+        # All eligible keys are busy; return one so the caller waits on its
+        # lock (never dispatch a cooling key).
+        for _ in range(n):
+            idx = _KEY_CURSORS.get(provider, 0) % n
+            _KEY_CURSORS[provider] = (idx + 1) % n
+            st = states[idx]
+            if _key_eligible_at(st, now):
+                return st
+        return None
 
     now = time.monotonic()
-    for st in states:
-        if st["cooldown_until"] <= now and not st["lock"].locked():
-            return st
-    return states[_KEY_CURSORS.get(provider, 0) % n]
+    picked = _pick(now)
+    if picked is not None:
+        return picked
+
+    # Every configured key is cooling down (single- and multi-key pools alike).
+    earliest = min(states, key=lambda s: float(s.get("cooldown_until") or 0.0))
+    try:
+        remaining = float(earliest.get("cooldown_until") or 0.0) - now
+    except (TypeError, ValueError):
+        remaining = 0.0
+    if remaining <= 0:
+        return _pick(time.monotonic())
+    if pcfg.get("fail_fast_429") or remaining > MAX_WAIT_SEC:
+        return None
+
+    # Patient provider: wait exactly until the earliest key is eligible again,
+    # then clear its deadline so the selection below cannot return a cooling key
+    # even if the wall clock did not visibly advance (e.g. mocked sleep).
+    await asyncio.sleep(remaining)
+    earliest["cooldown_until"] = 0.0
+    picked = _pick(time.monotonic())
+    return picked if picked is not None else earliest
 
 
 def healthy_alternate_key(
@@ -216,6 +251,68 @@ def healthy_alternate_key(
         if st["cooldown_until"] <= now:
             return st
     return None
+
+
+def pool_cooldown_remaining(provider: str, pcfg: dict[str, Any]) -> float:
+    """Seconds until the earliest configured key leaves cooldown (0 if ready)."""
+    pool = KEY_POOLS.get(provider, {})
+    now = time.monotonic()
+    remainings: list[float] = []
+    for key in _configured_keys(provider, pcfg):
+        st = pool.get(key)
+        try:
+            until = float(st.get("cooldown_until") or 0.0) if st else 0.0
+        except (TypeError, ValueError):
+            until = 0.0
+        remainings.append(max(0.0, until - now))
+    return min(remainings) if remainings else 0.0
+
+
+def keypool_cooldown_response(
+    provider: str,
+    pcfg: dict[str, Any],
+    pstats: dict[str, Any],
+    model: str | None,
+    remaining: float,
+    task_ctx: str = "",
+) -> JSONResponse:
+    """Deterministic response when every pool key is still cooling down.
+
+    Fail-fast providers (OpenRouter/Groq) keep their immediate 429 + per-model
+    cooldown policy; patient providers return 503 so callers wait/fall back
+    instead of sending a request guaranteed to hit 429.
+    """
+    cooldown = max(1.0, remaining)
+    retry_s = max(1, int(round(cooldown)))
+    fail_fast = bool(pcfg.get("fail_fast_429"))
+    if fail_fast:
+        pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
+        status_code = 429
+    else:
+        status_code = 503
+    stats["last_error"] = (
+        f"{provider} key pool cooling down ({cooldown:.0f}s remaining)"
+    )[:300]
+    print(
+        f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+        f"{task_ctx}all configured account keys cooling; {cooldown:.0f}s remaining",
+        flush=True,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        headers={"Retry-After": str(retry_s)},
+        content={
+            "error": {
+                "message": (
+                    f"Provider '{provider}'"
+                    + (f" model '{model}'" if model else "")
+                    + f" has every configured account key in cooldown "
+                    f"({cooldown:.0f}s remaining)."
+                ),
+                "type": "proxy_provider_cooldown",
+            }
+        },
+    )
 
 
 def fail_fast_429_response(
@@ -703,14 +800,25 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         attempt_had_429 = False
         ks = await acquire_key_state(provider, pcfg)
         if ks is None:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"Provider '{provider}' has no usable API key.",
-                        "type": "provider_unconfigured",
-                    }
-                },
+            if not _configured_keys(provider, pcfg):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "message": f"Provider '{provider}' has no usable API key.",
+                            "type": "provider_unconfigured",
+                        }
+                    },
+                )
+            # Every configured key is cooling down; never dispatch to one.
+            task_ctx = f"task={task_id} " if task_id else ""
+            return keypool_cooldown_response(
+                provider,
+                pcfg,
+                pstats,
+                model,
+                pool_cooldown_remaining(provider, pcfg),
+                task_ctx,
             )
         key_tag = key_tag_for(provider, pcfg, ks["key"])
         task_ctx = f"task={task_id} " if task_id else ""
@@ -925,6 +1033,17 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         stats["last_error"] = status_note[:300]
         stats["last_retry_wait_sec"] = round(wait, 1)
 
+        # Record account-level key cooldown for any 429 before a possible
+        # MAX_ATTEMPTS 503 return so the next request does not dispatch to the
+        # rejected key. The fail-fast path already set a (longer) deadline via
+        # fail_fast_429_response; keep the max.
+        if attempt_had_429 and ks is not None:
+            try:
+                existing = float(ks.get("cooldown_until") or 0.0)
+            except (TypeError, ValueError):
+                existing = 0.0
+            ks["cooldown_until"] = max(existing, time.monotonic() + wait)
+
         if MAX_ATTEMPTS and attempt >= MAX_ATTEMPTS:
             return JSONResponse(
                 status_code=503,
@@ -936,11 +1055,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 },
             )
 
-        # Account-level key cooldown (patient TokenRouter path): avoid this
-        # key on the next attempt. If another pool key is healthy, rotate to it
-        # almost immediately instead of sleeping the full same-account backoff.
-        if attempt_had_429 and ks is not None and not pcfg["fail_fast_429"]:
-            ks["cooldown_until"] = time.monotonic() + wait
+        # If another pool key is healthy, rotate to it almost immediately
+        # instead of sleeping the full same-account backoff.
         alternate = healthy_alternate_key(provider, ks, pcfg) if attempt_had_429 else None
         if alternate is not None:
             sleep_for = min(wait, 0.5)
