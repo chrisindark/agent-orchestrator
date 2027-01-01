@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -30,16 +31,19 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterator
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "projects.json"
 STATE_PATH = BASE_DIR / "state" / "state.json"
 STATE_LOCK_PATH = BASE_DIR / "state" / "state.lock"
+HISTORY_PATH = BASE_DIR / "state" / "history.jsonl"
 STOP_SENTINEL = BASE_DIR / "state" / "stop.requested"
 LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
@@ -55,8 +59,13 @@ _LOG_MAX_BYTES = 5 * 1024 * 1024
 _LOG_BACKUP_COUNT = 3
 _CORE_LOG_PREFIXES = ("runner.log", "proxy.log", "watchdog.log")
 _LOGGER_LOCK = threading.RLock()
+_STATE_MEM_LOCK = threading.RLock()
+_LAST_LOGGED_SKIP_LOCK = threading.Lock()
+_QUEUE_LOCKS_GUARD = threading.Lock()
+_QUEUE_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
 _FALLBACK_POLL_SEC = 1.0
+_STOP_POLL_SEC = 0.25
 EXIT_MAX_TASKS = 10
 _LAST_LOGGED_SKIP: dict[str, str] = {}
 
@@ -75,6 +84,20 @@ def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
         return default if value is None else int(value)
     except (TypeError, ValueError):
         return default
+
+
+def resolve_max_parallel_repos(
+    cfg: dict[str, Any], cli_override: int | None, enabled_count: int
+) -> int:
+    """Resolve effective repo parallelism: 0 means all enabled projects, default 1."""
+    raw = cli_override if cli_override is not None else _cfg_int(cfg, "max_parallel_repos", 1)
+    if raw < 0:
+        raw = 1
+    if enabled_count <= 0:
+        return 1
+    if raw == 0:
+        return enabled_count
+    return min(raw, enabled_count)
 
 
 def _rotate_log_if_needed(log_path: pathlib.Path) -> None:
@@ -113,9 +136,10 @@ def _append_log_line(line: str) -> None:
 
 def log(msg: str) -> None:
     line = f"[{now_iso()}] {msg}"
-    if os.environ.get("AO_NO_STDOUT_LOG") != "1":
-        print(line, flush=True)
-    _append_log_line(line)
+    with _LOGGER_LOCK:
+        if os.environ.get("AO_NO_STDOUT_LOG") != "1":
+            print(line, flush=True)
+        _append_log_line(line)
 
 
 def prune_old_logs(logs_dir: pathlib.Path, retention_days: int = 14) -> int:
@@ -176,9 +200,28 @@ def load_json(path: pathlib.Path, default: Any) -> Any:
 
 def save_json_atomic(path: pathlib.Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(data, indent=2) + "\n"
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=path.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = pathlib.Path(tmp.name)
+            tmp.write(payload)
+            tmp.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @contextlib.contextmanager
@@ -186,6 +229,135 @@ def state_lock() -> Iterator[None]:
     """Serialize read-modify-write access to state/state.json across runner.py and discover.py."""
     STATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with STATE_LOCK_PATH.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_OUTCOMES = ("done", "blocked", "retry_later")
+
+
+def append_run_history(entry: dict[str, Any], path: pathlib.Path | None = None) -> None:
+    """Append one compact JSON line to the run history file under an exclusive lock."""
+    target = path if path is not None else HISTORY_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + ".lock")
+    line = json.dumps(entry, separators=(",", ":"))
+    with _HISTORY_LOCK:
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                with target.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+                    fh.flush()
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _history_number(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _finalize_history_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    bucket: dict[str, Any] = {
+        "done": 0,
+        "blocked": 0,
+        "retry_later": 0,
+        "avg_rounds": 0.0,
+        "avg_duration_sec": 0.0,
+        "first_pass_approval_rate": 0.0,
+    }
+    if not rows:
+        return bucket
+    rounds_total = 0.0
+    duration_total = 0.0
+    for entry in rows:
+        outcome = entry.get("outcome")
+        if outcome in _HISTORY_OUTCOMES:
+            bucket[outcome] += 1
+        rounds_total += _history_number(entry.get("rounds"))
+        duration_total += _history_number(entry.get("duration_sec"))
+    count = len(rows)
+    bucket["avg_rounds"] = rounds_total / count
+    bucket["avg_duration_sec"] = duration_total / count
+    done_count = bucket["done"]
+    if done_count:
+        first_pass = sum(
+            1
+            for entry in rows
+            if entry.get("outcome") == "done" and _history_number(entry.get("rounds")) == 1
+        )
+        bucket["first_pass_approval_rate"] = first_pass / done_count
+    return bucket
+
+
+def summarize_history(path: pathlib.Path | None = None) -> dict[str, Any]:
+    """Summarize state/history.jsonl, skipping blank/malformed lines."""
+    target = path if path is not None else HISTORY_PATH
+    records: list[dict[str, Any]] = []
+    projects: dict[str, list[dict[str, Any]]] = {}
+    try:
+        fh = target.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        fh = None
+    if fh is not None:
+        with fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("outcome") not in _HISTORY_OUTCOMES:
+                    continue
+                records.append(entry)
+                project = str(entry.get("project") or "unknown")
+                projects.setdefault(project, []).append(entry)
+    return {
+        "overall": _finalize_history_bucket(records),
+        "projects": {
+            name: _finalize_history_bucket(rows) for name, rows in sorted(projects.items())
+        },
+    }
+
+
+def format_history_summary(summary: dict[str, Any]) -> str:
+    def _line(label: str, data: dict[str, Any]) -> str:
+        return (
+            f"{label}: done={data.get('done', 0)} blocked={data.get('blocked', 0)} "
+            f"retry_later={data.get('retry_later', 0)} "
+            f"avg_rounds={float(data.get('avg_rounds', 0.0) or 0.0):.2f} "
+            f"avg_duration_sec={float(data.get('avg_duration_sec', 0.0) or 0.0):.2f} "
+            f"first_pass_approval_rate={float(data.get('first_pass_approval_rate', 0.0) or 0.0):.2f}"
+        )
+
+    lines = ["Run history summary", _line("Overall", summary.get("overall", {}))]
+    projects = summary.get("projects", {})
+    if not projects:
+        lines.append("No recorded task runs.")
+    for name, data in projects.items():
+        lines.append(_line(f"  {name}", data))
+    return "\n".join(lines)
+
+
+@contextlib.contextmanager
+def queue_lock(qpath: pathlib.Path) -> Iterator[None]:
+    """Serialize read-modify-write access to a queue file across runner processes."""
+    lock_path = qpath.with_name(qpath.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -250,19 +422,73 @@ def sync_shared_state_from_disk(state: dict[str, Any]) -> None:
         latest = load_json(STATE_PATH, {})
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return
-    _merge_shared_state(state, latest)
+    with _STATE_MEM_LOCK:
+        _merge_shared_state(state, latest)
 
 
-def save_state(state: dict[str, Any]) -> None:
+def _merge_projects_for_save(
+    mem_projects: Any,
+    disk_projects: Any,
+    project_name: str | None = None,
+) -> dict[str, Any]:
+    """Merge projects so saving one project cannot clobber another project's disk state."""
+    merged: dict[str, Any] = dict(disk_projects) if isinstance(disk_projects, dict) else {}
+    if isinstance(mem_projects, dict):
+        for name, pstate in mem_projects.items():
+            if project_name is None or name == project_name or name not in merged:
+                merged[name] = pstate
+    return merged
+
+
+def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
     """Atomically save state while preserving concurrent daily_usage/model_cooldowns updates."""
-    with state_lock():
-        if STATE_PATH.exists():
-            try:
-                latest = load_json(STATE_PATH, {})
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                latest = {}
-            _merge_shared_state(state, latest)
-        save_json_atomic(STATE_PATH, state)
+    with _STATE_MEM_LOCK:
+        with state_lock():
+            latest: Any = {}
+            if STATE_PATH.exists():
+                try:
+                    latest = load_json(STATE_PATH, {})
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    latest = {}
+            if isinstance(latest, dict):
+                _merge_shared_state(state, latest)
+            disk_projects = latest.get("projects") if isinstance(latest, dict) else None
+            payload = dict(state)
+            payload["projects"] = _merge_projects_for_save(
+                state.get("projects"), disk_projects, project_name
+            )
+            save_json_atomic(STATE_PATH, payload)
+
+
+def _get_project_state(state: dict[str, Any], name: str) -> dict[str, Any]:
+    default = {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
+    with _STATE_MEM_LOCK:
+        projects = state.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            projects = {}
+            state["projects"] = projects
+        pstate = projects.setdefault(name, dict(default))
+        if not isinstance(pstate, dict):
+            pstate = dict(default)
+            projects[name] = pstate
+        pstate.setdefault("completed", [])
+        pstate.setdefault("blocked", [])
+        return pstate
+
+
+def _record_skip_status(pstate: dict[str, Any], name: str, status: str) -> bool:
+    """Record a skip status in memory under state + skip-log locks.
+
+    Returns True when the persisted/logged status changed so callers can save/log once.
+    """
+    with _STATE_MEM_LOCK:
+        with _LAST_LOGGED_SKIP_LOCK:
+            if pstate.get("last_status") == status and _LAST_LOGGED_SKIP.get(name) == status:
+                return False
+            pstate["last_status"] = status
+            pstate["last_run"] = now_iso()
+            _LAST_LOGGED_SKIP[name] = status
+            return True
 
 
 def disk_free_percent(path: pathlib.Path) -> float:
@@ -363,8 +589,9 @@ def check_preflight_guards(
     except (TypeError, ValueError):
         max_calls = 0
     if max_calls > 0:
-        daily = state.get("daily_usage")
-        day = daily.get(today_str(), {}) if isinstance(daily, dict) else {}
+        with _STATE_MEM_LOCK:
+            daily = state.get("daily_usage")
+            day = daily.get(today_str(), {}) if isinstance(daily, dict) else {}
         try:
             used = int(day.get("total_calls", 0) or 0) if isinstance(day, dict) else 0
         except (TypeError, ValueError):
@@ -416,6 +643,172 @@ def git_head(repo: pathlib.Path) -> str:
 def git_is_dirty(repo: pathlib.Path) -> bool:
     r = run_cmd(["git", "status", "--porcelain"], repo, 15)
     return bool(r.stdout.strip())
+
+
+_SCOPE_GUARD_KEYS = ("max_files_changed", "max_lines_changed", "allowed_paths", "forbidden_paths")
+
+
+def _scope_setting(task_cfg: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any], key: str) -> Any:
+    for source in (task_cfg, proj, cfg):
+        if isinstance(source, dict) and key in source:
+            return source.get(key)
+    return None
+
+
+def _scope_int_setting(value: Any) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _scope_path_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [value.strip()]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item).strip() for item in value]
+    else:
+        parts = [str(value).strip()]
+    return [part for part in parts if part]
+
+
+def _scope_path_matches(path: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            prefix = pattern.rstrip("/")
+            if path == prefix or path.startswith(pattern):
+                return True
+        elif fnmatch.fnmatch(path, pattern):
+            return True
+    return False
+
+
+def _diff_scope_changed_files(repo: pathlib.Path) -> tuple[list[str], list[str]]:
+    r = run_cmd(["git", "status", "--porcelain", "-z", "--untracked-files=all"], repo, 30)
+    if r.returncode != 0:
+        return [], []
+    changed: list[str] = []
+    untracked: list[str] = []
+    seen: set[str] = set()
+    tokens = (r.stdout or "").split("\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        path = entry[3:]
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            i += 1  # skip the original path token for rename/copy entries
+        if path and path not in seen:
+            seen.add(path)
+            changed.append(path)
+        if xy == "??" and path:
+            untracked.append(path)
+    return changed, untracked
+
+
+def _diff_scope_line_total(repo: pathlib.Path, untracked: list[str]) -> int:
+    adds = 0
+    dels = 0
+    r = run_cmd(["git", "diff", "--numstat", "-z", "HEAD"], repo, 30)
+    if r.returncode != 0:
+        r = run_cmd(["git", "diff", "--numstat", "-z"], repo, 30)
+    if r.returncode == 0 and r.stdout:
+        tokens = r.stdout.split("\0")
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            i += 1
+            if not tok:
+                continue
+            parts = tok.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            add_s, del_s, path = parts
+            if path == "":
+                i += 2  # rename/copy: old and new path tokens follow
+                continue
+            try:
+                adds += int(add_s)
+            except ValueError:
+                pass  # binary files report "-"
+            try:
+                dels += int(del_s)
+            except ValueError:
+                pass
+    for rel in untracked:
+        try:
+            data = (repo / rel).read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data:
+            continue
+        adds += len(data.splitlines())
+    return adds + dels
+
+
+def check_diff_scope_guardrails(
+    repo: pathlib.Path,
+    task_cfg: dict[str, Any] | None,
+    proj: dict[str, Any] | None,
+    cfg: dict[str, Any] | None,
+) -> list[str]:
+    """Return scope-guardrail violation messages for the current worktree diff.
+
+    Settings resolve task -> project -> global; unset/empty values disable a check.
+    Pure helper: only reads git/worktree state, never mutates the repo.
+    """
+    task_cfg = task_cfg if isinstance(task_cfg, dict) else {}
+    proj = proj if isinstance(proj, dict) else {}
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    max_files = _scope_int_setting(_scope_setting(task_cfg, proj, cfg, "max_files_changed"))
+    max_lines = _scope_int_setting(_scope_setting(task_cfg, proj, cfg, "max_lines_changed"))
+    allowed_paths = _scope_path_list(_scope_setting(task_cfg, proj, cfg, "allowed_paths"))
+    forbidden_paths = _scope_path_list(_scope_setting(task_cfg, proj, cfg, "forbidden_paths"))
+
+    if max_files <= 0 and max_lines <= 0 and not allowed_paths and not forbidden_paths:
+        return []
+
+    files, untracked = _diff_scope_changed_files(repo)
+    violations: list[str] = []
+
+    if max_files > 0 and len(files) > max_files:
+        preview = ", ".join(files[:10]) + ("..." if len(files) > 10 else "")
+        violations.append(
+            f"Diff scope guardrail: {len(files)} changed file(s) exceeds "
+            f"max_files_changed={max_files} ({preview})"
+        )
+
+    if max_lines > 0:
+        total_lines = _diff_scope_line_total(repo, untracked)
+        if total_lines > max_lines:
+            violations.append(
+                f"Diff scope guardrail: {total_lines} changed line(s) "
+                f"(additions+deletions) exceeds max_lines_changed={max_lines}"
+            )
+
+    if allowed_paths:
+        for path in files:
+            if not _scope_path_matches(path, allowed_paths):
+                violations.append(
+                    f"Diff scope guardrail: changed path '{path}' is outside allowed_paths"
+                )
+
+    if forbidden_paths:
+        for path in files:
+            if _scope_path_matches(path, forbidden_paths):
+                violations.append(
+                    f"Diff scope guardrail: changed path '{path}' matches forbidden_paths"
+                )
+
+    return violations
 
 
 def validate_task_branch(task_branch: str, default_branch: str) -> tuple[bool, str]:
@@ -521,6 +914,16 @@ def save_queue(qpath: pathlib.Path, items: list[Any]) -> None:
     save_json_atomic(qpath, items)
 
 
+def _queue_lock(qpath: pathlib.Path) -> threading.Lock:
+    key = str(pathlib.Path(qpath).resolve())
+    with _QUEUE_LOCKS_GUARD:
+        lock = _QUEUE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _QUEUE_LOCKS[key] = lock
+        return lock
+
+
 def _to_str_list(value: Any) -> list[str]:
     if value is None:
         return []
@@ -542,6 +945,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
             "instructions": title,
             "acceptance_criteria": [],
             "files_to_check": [],
+            "depends_on": [],
             "test_cmd": proj.get("test_cmd", ""),
             "branch": "",
             "base_branch": default_branch,
@@ -549,17 +953,27 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         }
     title = str(entry.get("title") or entry.get("task_id") or "task").strip()
     tid = slugify_task_id(str(entry.get("task_id") or title))
-    return {
+    depends_on: list[str] = []
+    for raw_dep in _to_str_list(entry.get("depends_on")):
+        dep = slugify_task_id(raw_dep)
+        if dep and dep not in depends_on:
+            depends_on.append(dep)
+    normalized = {
         "task_id": tid,
         "title": title,
         "instructions": str(entry.get("instructions") or title),
         "acceptance_criteria": _to_str_list(entry.get("acceptance_criteria")),
         "files_to_check": _to_str_list(entry.get("files_to_check")),
+        "depends_on": depends_on,
         "test_cmd": str(entry.get("test_cmd") or proj.get("test_cmd") or "").strip(),
         "branch": str(entry.get("branch") or "").strip(),
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
         "status": str(entry.get("status") or "pending"),
     }
+    for key in _SCOPE_GUARD_KEYS:
+        if key in entry:
+            normalized[key] = entry[key]
+    return normalized
 
 
 def pop_next_queued_task(
@@ -568,13 +982,109 @@ def pop_next_queued_task(
     if not qpath.exists():
         return None
     items = load_queue(qpath)
-    completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
-    blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
-    for idx, raw in enumerate(items):
-        nt = normalize_task(raw, proj)
-        if nt["status"] == "pending" and nt["task_id"] not in completed_ids and nt["task_id"] not in blocked_ids:
-            return idx, nt, items
+    with _STATE_MEM_LOCK:
+        completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
+        blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
+    normalized = [normalize_task(raw, proj) for raw in items]
+    done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
+    items_by_id: dict[str, dict[str, Any]] = {}
+    for nt in normalized:
+        items_by_id.setdefault(nt["task_id"], nt)
+    name = proj.get("name", "?")
+    for idx, nt in enumerate(normalized):
+        if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
+            continue
+        deps = nt.get("depends_on") or []
+        if deps:
+            unmet: list[str] = []
+            for dep in deps:
+                if dep in done_ids:
+                    continue
+                if dep == nt["task_id"]:
+                    unmet.append(f"{dep} (self-dependency)")
+                    continue
+                dep_item = items_by_id.get(dep)
+                dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
+                if dep in blocked_ids or dep_status == "blocked":
+                    unmet.append(f"{dep} (blocked)")
+                elif dep_item is None:
+                    unmet.append(f"{dep} (missing)")
+                else:
+                    unmet.append(f"{dep} ({dep_status or 'pending'})")
+            if unmet:
+                detail = ", ".join(unmet)
+                log_key = f"depends:{name}:{nt['task_id']}"
+                if _LAST_LOGGED_SKIP.get(log_key) != detail:
+                    _LAST_LOGGED_SKIP[log_key] = detail
+                    log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+                continue
+        return idx, nt, items
     return None
+
+
+def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int:
+    """Reset a blocked/in_progress queue task to pending and clear state blocked entry."""
+    name = proj["name"]
+    raw_target = str(task_id).strip()
+    target = slugify_task_id(raw_target)
+    qpath = resolve_queue_path(proj, cfg)
+    with state_lock(), queue_lock(qpath):
+        if not qpath.exists():
+            log(f"[{name}] ERROR: cannot requeue '{task_id}': queue file not found: {qpath}")
+            return 1
+        try:
+            items = load_queue(qpath)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            log(f"[{name}] ERROR: cannot read queue {qpath}: {exc}")
+            return 1
+        match_idx: int | None = None
+        matched: dict[str, Any] | None = None
+        for idx, raw in enumerate(items):
+            nt = normalize_task(raw, proj)
+            if nt["task_id"] == target:
+                match_idx, matched = idx, nt
+                break
+        if match_idx is None or matched is None:
+            log(f"[{name}] ERROR: task '{task_id}' not found in queue {qpath}")
+            return 1
+        old_status = matched["status"]
+        if old_status not in {"blocked", "in_progress", "pending"}:
+            log(f"[{name}] ERROR: task '{matched['task_id']}' has status '{old_status}' and cannot be requeued")
+            return 1
+        raw_item = items[match_idx]
+        item = dict(raw_item) if isinstance(raw_item, dict) else {}
+        item.update(matched)
+        previous_error = item.get("last_error")
+        if previous_error in (None, "", []):
+            previous_issues = item.get("issues")
+            if previous_issues not in (None, "", []):
+                previous_error = previous_issues
+        if previous_error not in (None, "", []):
+            item["previous_error"] = previous_error
+        item.pop("last_error", None)
+        item.pop("issues", None)
+        item["status"] = "pending"
+        item["updated_at"] = now_iso()
+        items[match_idx] = item
+        save_queue(qpath, items)
+
+        state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        projects_state = state.setdefault("projects", {})
+        pstate = projects_state.setdefault(name, {"completed": [], "blocked": []})
+        blocked = pstate.get("blocked")
+        if isinstance(blocked, list):
+            def _matches(entry: Any) -> bool:
+                if not isinstance(entry, dict):
+                    return False
+                entry_tid = entry.get("task_id")
+                if entry_tid is None:
+                    return False
+                entry_str = str(entry_tid)
+                return entry_str == raw_target or slugify_task_id(entry_str) == target
+            pstate["blocked"] = [b for b in blocked if not _matches(b)]
+        save_json_atomic(STATE_PATH, state)
+    log(f"[{name}] REQUEUED task '{target}' ({old_status} -> pending); removed from state blocked list")
+    return 0
 
 
 def update_queue_item_status(
@@ -584,20 +1094,21 @@ def update_queue_item_status(
     status: str,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    if not qpath.exists():
-        return
-    items = load_queue(qpath)
-    if idx < 0 or idx >= len(items):
-        return
-    existing = items[idx]
-    nt = dict(existing) if isinstance(existing, dict) else {}
-    nt.update(normalize_task(existing, proj))
-    nt["status"] = status
-    nt["updated_at"] = now_iso()
-    if extra:
-        nt.update(extra)
-    items[idx] = nt
-    save_queue(qpath, items)
+    with _queue_lock(qpath):
+        if not qpath.exists():
+            return
+        items = load_queue(qpath)
+        if idx < 0 or idx >= len(items):
+            return
+        existing = items[idx]
+        nt = dict(existing) if isinstance(existing, dict) else {}
+        nt.update(normalize_task(existing, proj))
+        nt["status"] = status
+        nt["updated_at"] = now_iso()
+        if extra:
+            nt.update(extra)
+        items[idx] = nt
+        save_queue(qpath, items)
 
 
 def is_queue_only(proj: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -607,21 +1118,24 @@ def is_queue_only(proj: dict[str, Any], cfg: dict[str, Any]) -> bool:
 def should_skip_idle_orchestrator(
     repo: pathlib.Path, pstate: dict[str, Any], cfg: dict[str, Any]
 ) -> tuple[bool, str]:
-    if pstate.get("last_status") != "idle_none":
+    with _STATE_MEM_LOCK:
+        last_status = pstate.get("last_status")
+        idle_head = pstate.get("idle_head")
+        idle_docs_sig = pstate.get("idle_docs_sig")
+        idle_since = pstate.get("idle_since")
+    if last_status != "idle_none":
         return False, ""
     head = git_head(repo)
     docs_sig = planning_docs_signature(repo)
-    idle_head = pstate.get("idle_head")
-    idle_docs_sig = pstate.get("idle_docs_sig")
     if not idle_head or head != idle_head:
         return False, ""
     if idle_docs_sig is not None and docs_sig != idle_docs_sig:
         return False, ""
 
     recheck_sec = max(0, _cfg_int(cfg, "idle_recheck_sec", 0))
-    if recheck_sec > 0 and pstate.get("idle_since"):
+    if recheck_sec > 0 and idle_since:
         try:
-            since = dt.datetime.fromisoformat(str(pstate["idle_since"]))
+            since = dt.datetime.fromisoformat(str(idle_since))
             elapsed = (dt.datetime.now(since.tzinfo) - since).total_seconds()
             if elapsed >= recheck_sec:
                 return False, ""
@@ -685,39 +1199,80 @@ def is_rate_limit_error(output: str) -> bool:
     )
 
 
-def pick_models(cfg: dict[str, Any], state: dict[str, Any]) -> list[str]:
-    primary = cfg["primary_model"]
-    models = [primary]
-    daily = state.setdefault("daily_usage", {})
-    if not isinstance(daily, dict):
-        daily = {}
-        state["daily_usage"] = daily
-    day_key = today_str()
-    day_entry = daily.get(day_key)
-    opencode_used = 0
-    if isinstance(day_entry, dict):
-        try:
-            opencode_used = int(day_entry.get("opencode_free_calls", 0) or 0)
-        except (TypeError, ValueError):
-            opencode_used = 0
-    cap = max(0, _cfg_int(cfg, "max_opencode_free_calls_per_day", 30))
-    cooldowns = state.get("model_cooldowns")
-    if not isinstance(cooldowns, dict):
-        cooldowns = {}
-    now_ts = time.time()
+AGENT_ROLES = {
+    "ao-coder": "coder",
+    "ao-reviewer": "reviewer",
+    "ao-orchestrator": "orchestrator",
+}
+ROLE_NAMES = ("coder", "reviewer", "orchestrator")
 
-    for fb in cfg.get("fallback_models", []) or []:
-        if fb in models:
-            continue
-        if is_opencode_free_model(fb) and opencode_used >= cap:
-            continue
-        try:
-            until = float(cooldowns.get(fb, 0) or 0)
-        except (TypeError, ValueError):
-            until = 0.0
-        if until > now_ts:
-            continue
-        models.append(fb)
+
+def agent_role(agent: str) -> str | None:
+    return AGENT_ROLES.get(agent)
+
+
+def _first_nonempty_str(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def pick_models(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    role: str | None = None,
+    proj: dict[str, Any] | None = None,
+) -> list[str]:
+    role = (role or "").strip().lower() or None
+    proj_cfg = proj if isinstance(proj, dict) else {}
+
+    primary = ""
+    fallbacks: list[str] = []
+    if role:
+        primary = _first_nonempty_str(
+            proj_cfg.get(f"{role}_model"),
+            cfg.get(f"{role}_model"),
+        )
+        fallbacks = _to_str_list(proj_cfg.get(f"{role}_fallback_models"))
+        if not fallbacks:
+            fallbacks = _to_str_list(cfg.get(f"{role}_fallback_models"))
+    primary = primary or cfg["primary_model"]
+    if not fallbacks:
+        fallbacks = _to_str_list(cfg.get("fallback_models"))
+
+    models = [primary]
+    with _STATE_MEM_LOCK:
+        daily = state.setdefault("daily_usage", {})
+        if not isinstance(daily, dict):
+            daily = {}
+            state["daily_usage"] = daily
+        day_key = today_str()
+        day_entry = daily.get(day_key)
+        opencode_used = 0
+        if isinstance(day_entry, dict):
+            try:
+                opencode_used = int(day_entry.get("opencode_free_calls", 0) or 0)
+            except (TypeError, ValueError):
+                opencode_used = 0
+        cap = max(0, _cfg_int(cfg, "max_opencode_free_calls_per_day", 30))
+        cooldowns = state.get("model_cooldowns")
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+        now_ts = time.time()
+
+        for fb in fallbacks:
+            if fb in models:
+                continue
+            if is_opencode_free_model(fb) and opencode_used >= cap:
+                continue
+            try:
+                until = float(cooldowns.get(fb, 0) or 0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until > now_ts:
+                continue
+            models.append(fb)
     return models
 
 
@@ -725,31 +1280,33 @@ def record_model_cooldown(state: dict[str, Any], model: str, seconds: int) -> No
     if seconds <= 0:
         return
     until = round(time.time() + seconds, 1)
-    with state_lock():
-        latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
-        cooldowns = latest.setdefault("model_cooldowns", {})
-        cooldowns[model] = max(float(cooldowns.get(model, 0) or 0), until)
-        # Prune expired entries
-        now_ts = time.time()
-        latest["model_cooldowns"] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
-        save_json_atomic(STATE_PATH, latest)
-        state["model_cooldowns"] = latest["model_cooldowns"]
+    with _STATE_MEM_LOCK:
+        with state_lock():
+            latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+            cooldowns = latest.setdefault("model_cooldowns", {})
+            cooldowns[model] = max(float(cooldowns.get(model, 0) or 0), until)
+            # Prune expired entries
+            now_ts = time.time()
+            latest["model_cooldowns"] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
+            save_json_atomic(STATE_PATH, latest)
+            state["model_cooldowns"] = latest["model_cooldowns"]
 
 
 def record_model_call(state: dict[str, Any], model: str) -> None:
     """Increment daily usage under state_lock() so concurrent discover.py cannot clobber runner state."""
     day_key = today_str()
-    with state_lock():
-        latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
-        daily = latest.setdefault("daily_usage", {})
-        day = daily.setdefault(day_key, {"total_calls": 0, "opencode_free_calls": 0, "by_model": {}})
-        day["total_calls"] = day.get("total_calls", 0) + 1
-        if is_opencode_free_model(model):
-            day["opencode_free_calls"] = day.get("opencode_free_calls", 0) + 1
-        by_m = day.setdefault("by_model", {})
-        by_m[model] = by_m.get(model, 0) + 1
-        save_json_atomic(STATE_PATH, latest)
-        state["daily_usage"] = latest["daily_usage"]
+    with _STATE_MEM_LOCK:
+        with state_lock():
+            latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+            daily = latest.setdefault("daily_usage", {})
+            day = daily.setdefault(day_key, {"total_calls": 0, "opencode_free_calls": 0, "by_model": {}})
+            day["total_calls"] = day.get("total_calls", 0) + 1
+            if is_opencode_free_model(model):
+                day["opencode_free_calls"] = day.get("opencode_free_calls", 0) + 1
+            by_m = day.setdefault("by_model", {})
+            by_m[model] = by_m.get(model, 0) + 1
+            save_json_atomic(STATE_PATH, latest)
+            state["daily_usage"] = latest["daily_usage"]
 
 
 def invoke_opencode(
@@ -759,10 +1316,14 @@ def invoke_opencode(
     cfg: dict[str, Any],
     state: dict[str, Any],
     label: str,
+    proj: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries."""
     timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
-    models = pick_models(cfg, state)
+    role = agent_role(agent)
+    models = pick_models(cfg, state, role=role, proj=proj)
+    primary_model = models[0]
+    role_label = role or "default"
 
     last_out = ""
     for model in models:
@@ -781,20 +1342,23 @@ def invoke_opencode(
             label,
             prompt,
         ])
-        log(f"[{repo.name}] invoking {agent} ({model}) for {label}")
+        log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
         try:
             proc = run_cmd(cmd, repo, timeout)
             output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
             last_out = output
 
             step_log = LOGS_DIR / f"{repo.name}-{label}.log"
-            step_log.write_text(f"MODEL: {model}\nRC: {proc.returncode}\n\n{output}", encoding="utf-8")
+            step_log.write_text(
+                f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
+                encoding="utf-8",
+            )
 
             if proc.returncode == 0 and output.strip():
                 return True, output, model
 
             lower = output.lower()
-            if model != cfg["primary_model"] and is_rate_limit_error(output):
+            if model != primary_model and is_rate_limit_error(output):
                 cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                 record_model_cooldown(state, model, cooldown_sec)
                 log(f"[{repo.name}] {agent} hit 429/rate-limit on fallback {model}; cooling down {cooldown_sec}s")
@@ -822,8 +1386,9 @@ def ask_orchestrator(
 ) -> tuple[bool, dict[str, Any] | None]:
     name = proj["name"]
     expected_branch = proj.get("branch", "staging")
-    completed_ids = [t.get("task_id") for t in pstate.get("completed", [])[-30:]]
-    blocked_ids = [t.get("task_id") for t in pstate.get("blocked", [])[-30:]]
+    with _STATE_MEM_LOCK:
+        completed_ids = [t.get("task_id") for t in pstate.get("completed", [])[-30:]]
+        blocked_ids = [t.get("task_id") for t in pstate.get("blocked", [])[-30:]]
     orch_prompt = (
         f"Project: {name}\n"
         f"Branch: {expected_branch}\n"
@@ -832,7 +1397,9 @@ def ask_orchestrator(
         f"Blocked task_ids (do NOT repeat): {json.dumps(blocked_ids)}\n\n"
         "Inspect the repo docs/roadmap/git log and output the single next small task JSON (or action=NONE)."
     )
-    ok, out, _ = invoke_opencode(repo, "ao-orchestrator", orch_prompt, cfg, state, "orchestrator")
+    ok, out, _ = invoke_opencode(
+        repo, "ao-orchestrator", orch_prompt, cfg, state, "orchestrator", proj=proj
+    )
     if not ok:
         return False, None
     return True, extract_json_object(out)
@@ -877,7 +1444,7 @@ def _handle_stop_signal(_signum: int, _frame: Any) -> None:
 
 
 def stop_requested() -> bool:
-    return _STOP_SIGNALED or STOP_SENTINEL.exists()
+    return _STOP_SIGNALED or _STOP_EVENT.is_set() or STOP_SENTINEL.exists()
 
 
 def queue_watch_paths(projects: list[dict[str, Any]], cfg: dict[str, Any]) -> list[pathlib.Path]:
@@ -962,11 +1529,9 @@ def wait_for_queue_or_stop(
     baseline = queue_snapshot(paths) if watch_queues else ()
 
     if watch_queues and hasattr(select, "kqueue"):
-        pipe_read_fd = -1
         fds: list[int] = []
         kq = None
         try:
-            pipe_read_fd, _ = _get_stop_pipe()
             watch_dirs = _watch_roots(paths + [STATE_PATH])
             evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
             kq = select.kqueue()
@@ -983,13 +1548,15 @@ def wait_for_queue_or_stop(
                 fd = os.open(str(d), evtonly)
                 fds.append(fd)
                 events.append(select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=flags, fflags=fflags))
-            events.append(select.kevent(pipe_read_fd, filter=select.KQ_FILTER_READ, flags=flags))
             kq.control(events, 0, 0)
             if stop_requested():
                 return True
             if queue_snapshot(paths) != baseline:
                 return False
 
+            # Do NOT register the shared stop pipe with kqueue: multiple worker
+            # threads waiting concurrently would race to read/drain it and could
+            # swallow another waiter's wakeup. Poll the stop state instead.
             while True:
                 if stop_requested():
                     return True
@@ -997,10 +1564,9 @@ def wait_for_queue_or_stop(
                 if remaining <= 0:
                     return False
                 try:
-                    kq.control(None, 8, min(remaining, 60.0))
+                    kq.control(None, 8, min(remaining, _STOP_POLL_SEC))
                 except InterruptedError:
                     continue
-                _drain_fd(pipe_read_fd)
                 if stop_requested():
                     return True
                 if queue_snapshot(paths) != baseline:
@@ -1129,43 +1695,46 @@ def recover_interrupted_state(
         name = proj["name"]
         repo = pathlib.Path(proj["path"])
         expected_branch = proj.get("branch", "staging")
-        pstate = state.setdefault("projects", {}).setdefault(
-            name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
-        )
-        completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
-        blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
+        with _STATE_MEM_LOCK:
+            pstate = state.setdefault("projects", {}).setdefault(
+                name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
+            )
+            completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
+            blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
 
         # 1. Recover any orphaned in_progress queue items
         qpath = resolve_queue_path(proj, cfg)
         if qpath.exists():
             try:
-                items = load_queue(qpath)
-                q_changed = False
-                for idx, raw in enumerate(items):
-                    nt = dict(raw) if isinstance(raw, dict) else {}
-                    nt.update(normalize_task(raw, proj))
-                    if nt["status"] == "in_progress":
-                        if nt["task_id"] in completed_ids:
-                            nt["status"] = "done"
-                            log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already completed; marked done.")
-                        elif nt["task_id"] in blocked_ids:
-                            nt["status"] = "blocked"
-                            log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already blocked; marked blocked.")
-                        else:
-                            nt["status"] = "pending"
-                            nt["last_error"] = "interrupted_before_completion"
-                            nt["recovered_at"] = now_iso()
-                            log(f"[{name}] RECOVERY: reset interrupted queue task '{nt['task_id']}' from in_progress -> pending.")
-                        nt["updated_at"] = now_iso()
-                        items[idx] = nt
-                        q_changed = True
-                if q_changed:
-                    save_queue(qpath, items)
+                with _queue_lock(qpath):
+                    items = load_queue(qpath)
+                    q_changed = False
+                    for idx, raw in enumerate(items):
+                        nt = dict(raw) if isinstance(raw, dict) else {}
+                        nt.update(normalize_task(raw, proj))
+                        if nt["status"] == "in_progress":
+                            if nt["task_id"] in completed_ids:
+                                nt["status"] = "done"
+                                log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already completed; marked done.")
+                            elif nt["task_id"] in blocked_ids:
+                                nt["status"] = "blocked"
+                                log(f"[{name}] RECOVERY: queue task '{nt['task_id']}' already blocked; marked blocked.")
+                            else:
+                                nt["status"] = "pending"
+                                nt["last_error"] = "interrupted_before_completion"
+                                nt["recovered_at"] = now_iso()
+                                log(f"[{name}] RECOVERY: reset interrupted queue task '{nt['task_id']}' from in_progress -> pending.")
+                            nt["updated_at"] = now_iso()
+                            items[idx] = nt
+                            q_changed = True
+                    if q_changed:
+                        save_queue(qpath, items)
             except Exception as exc:
                 log(f"[{name}] RECOVERY WARNING: failed to inspect queue {qpath}: {exc}")
 
         # 2. Recover orphaned active_task & safely stash its WIP if worktree is dirty
-        active = pstate.get("active_task")
+        with _STATE_MEM_LOCK:
+            active = pstate.get("active_task")
         if active:
             tid = slugify_task_id(str(active.get("task_id", "task")))
             active_branch = str(active.get("branch") or expected_branch)
@@ -1175,8 +1744,9 @@ def recover_interrupted_state(
                     restore_default_branch(repo, expected_branch, name)
             else:
                 log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (worktree clean or skipped).")
-            pstate["active_task"] = None
-            pstate["last_status"] = f"recovered:{tid}"
+            with _STATE_MEM_LOCK:
+                pstate["active_task"] = None
+                pstate["last_status"] = f"recovered:{tid}"
             changed = True
 
     if changed:
@@ -1195,21 +1765,51 @@ def run_project_cycle(
     name = proj["name"]
     repo = pathlib.Path(proj["path"])
     expected_branch = proj.get("branch", "staging")
-    pstate = state.setdefault("projects", {}).setdefault(
-        name, {"completed": [], "blocked": [], "last_run": None, "last_status": "idle"}
-    )
-    pstate.setdefault("completed", [])
-    pstate.setdefault("blocked", [])
-    prev_status = pstate.get("last_status")
+    pstate = _get_project_state(state, name)
+
+    cycle_start = time.monotonic()
+    history_task_id = ""
+    history_source = "roadmap"
+    history_branch = expected_branch
+    history_rounds = 0
+    history_models: list[str] = []
+
+    def remember_history_model(model: Any) -> None:
+        if isinstance(model, str) and model and model not in history_models:
+            history_models.append(model)
+
+    def record_history(
+        outcome: str,
+        *,
+        error: str = "",
+        commit_msg: str = "",
+        pushed: bool = False,
+    ) -> None:
+        entry = {
+            "timestamp": now_iso(),
+            "project": name,
+            "task_id": history_task_id,
+            "source": history_source,
+            "branch": history_branch,
+            "outcome": outcome,
+            "rounds": history_rounds,
+            "duration_sec": round(time.monotonic() - cycle_start, 3),
+            "models_used": list(history_models),
+            "error": error,
+            "commit_msg": commit_msg,
+            "pushed": pushed,
+        }
+        try:
+            append_run_history(entry)
+        except Exception as exc:
+            log(f"[{name}] WARNING: failed to append run history: {exc}")
 
     if not repo.exists():
         status = "missing_path"
-        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
-            pstate["last_status"] = status
-            pstate["last_run"] = now_iso()
-            _LAST_LOGGED_SKIP[name] = status
-            save_state(state)
-            log(f"[{name}] SKIP: path does not exist: {repo}")
+        if not dry_run:
+            if _record_skip_status(pstate, name, status):
+                save_state(state, project_name=name)
+                log(f"[{name}] SKIP: path does not exist: {repo}")
         elif dry_run:
             log(f"[{name}] SKIP: path does not exist: {repo}")
         return "skip"
@@ -1217,30 +1817,27 @@ def run_project_cycle(
     branch = git_branch(repo)
     if branch != expected_branch:
         status = f"wrong_branch:{branch}"
-        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
-            pstate["last_status"] = status
-            pstate["last_run"] = now_iso()
-            _LAST_LOGGED_SKIP[name] = status
-            save_state(state)
-            log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
+        if not dry_run:
+            if _record_skip_status(pstate, name, status):
+                save_state(state, project_name=name)
+                log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
         elif dry_run:
             log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
         return "skip"
 
     if not allow_dirty and git_is_dirty(repo):
         status = "dirty_worktree"
-        if not dry_run and (prev_status != status or _LAST_LOGGED_SKIP.get(name) != status):
-            pstate["last_status"] = status
-            pstate["last_run"] = now_iso()
-            _LAST_LOGGED_SKIP[name] = status
-            save_state(state)
-            log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
+        if not dry_run:
+            if _record_skip_status(pstate, name, status):
+                save_state(state, project_name=name)
+                log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
         elif dry_run:
             log(f"[{name}] SKIP: working tree is dirty (commit/stash WIP first or pass --allow-dirty)")
         return "skip"
 
     if not dry_run:
-        pstate["last_run"] = now_iso()
+        with _STATE_MEM_LOCK:
+            pstate["last_run"] = now_iso()
 
     qpath = resolve_queue_path(proj, cfg)
     queued = pop_next_queued_task(qpath, proj, pstate)
@@ -1269,16 +1866,21 @@ def run_project_cycle(
     if queued:
         queue_idx, plan, _ = queued
         source = "queue"
+        history_source = "queue"
         log(f"[{name}] POPPED FIFO task from {qpath.name}: {plan['task_id']}: {plan['title']}")
         update_queue_item_status(qpath, queue_idx, proj, "in_progress")
         # Clear any prior idle_none state since new queued work arrived
-        pstate.pop("idle_head", None)
-        pstate.pop("idle_docs_sig", None)
-        pstate.pop("idle_since", None)
+        with _STATE_MEM_LOCK:
+            pstate.pop("idle_head", None)
+            pstate.pop("idle_docs_sig", None)
+            pstate.pop("idle_since", None)
     elif queue_only:
-        if pstate.get("last_status") != "idle_queue_empty":
-            pstate["last_status"] = "idle_queue_empty"
-            save_state(state)
+        with _STATE_MEM_LOCK:
+            already_empty = pstate.get("last_status") == "idle_queue_empty"
+            if not already_empty:
+                pstate["last_status"] = "idle_queue_empty"
+        if not already_empty:
+            save_state(state, project_name=name)
             log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
         return "idle"
     else:
@@ -1290,59 +1892,74 @@ def run_project_cycle(
 
         ok, plan = ask_orchestrator(repo, proj, cfg, state, pstate)
         if not ok:
-            pstate["last_status"] = "orchestrator_failed"
-            save_state(state)
+            with _STATE_MEM_LOCK:
+                pstate["last_status"] = "orchestrator_failed"
+            save_state(state, project_name=name)
+            record_history("retry_later", error="orchestrator_failed")
             return "retry_later"
 
         if not plan:
             log(f"[{name}] orchestrator did not return valid JSON; saving raw output and retrying later")
-            pstate["last_status"] = "orchestrator_bad_json"
-            save_state(state)
+            with _STATE_MEM_LOCK:
+                pstate["last_status"] = "orchestrator_bad_json"
+            save_state(state, project_name=name)
+            record_history("retry_later", error="orchestrator_bad_json")
             return "retry_later"
 
         if plan.get("action") == "NONE":
             log(f"[{name}] no pending task: {plan.get('reason', '')}")
-            pstate["last_status"] = "idle_none"
-            pstate["idle_head"] = git_head(repo)
-            pstate["idle_docs_sig"] = planning_docs_signature(repo)
-            pstate["idle_since"] = now_iso()
-            save_state(state)
+            idle_head = git_head(repo)
+            idle_docs_sig = planning_docs_signature(repo)
+            idle_since = now_iso()
+            with _STATE_MEM_LOCK:
+                pstate["last_status"] = "idle_none"
+                pstate["idle_head"] = idle_head
+                pstate["idle_docs_sig"] = idle_docs_sig
+                pstate["idle_since"] = idle_since
+            save_state(state, project_name=name)
             return "idle"
 
-        pstate.pop("idle_head", None)
-        pstate.pop("idle_docs_sig", None)
-        pstate.pop("idle_since", None)
+        with _STATE_MEM_LOCK:
+            pstate.pop("idle_head", None)
+            pstate.pop("idle_docs_sig", None)
+            pstate.pop("idle_since", None)
 
     task_id = slugify_task_id(str(plan.get("task_id", "task")))
     title = str(plan.get("title", task_id))
     test_cmd = str(plan.get("test_cmd") or proj.get("test_cmd") or "").strip()
     target_branch = str(plan.get("branch") or expected_branch).strip()
     base_branch = str(plan.get("base_branch") or expected_branch).strip()
+    history_task_id = task_id
+    history_branch = target_branch
     switched_branch = False
 
     valid_br, br_err = validate_task_branch(target_branch, expected_branch)
     if not valid_br:
         log(f"[{name}] BLOCKED task {task_id}: {br_err}")
-        pstate["blocked"].append(
-            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
-        )
+        with _STATE_MEM_LOCK:
+            pstate["blocked"].append(
+                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
+            )
+            pstate["last_status"] = f"blocked:{task_id}"
         if queue_idx is not None:
             update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": br_err, "branch": target_branch})
-        pstate["last_status"] = f"blocked:{task_id}"
-        save_state(state)
+        save_state(state, project_name=name)
+        record_history("blocked", error=br_err)
         return "blocked"
 
     if target_branch != branch:
         ok_br, switched_branch, co_err = ensure_task_branch(repo, target_branch, base_branch)
         if not ok_br:
             log(f"[{name}] BLOCKED task {task_id}: failed to checkout branch '{target_branch}': {co_err}")
-            pstate["blocked"].append(
-                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
-            )
+            with _STATE_MEM_LOCK:
+                pstate["blocked"].append(
+                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
+                )
+                pstate["last_status"] = f"blocked:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": co_err, "branch": target_branch})
-            pstate["last_status"] = f"blocked:{task_id}"
-            save_state(state)
+            save_state(state, project_name=name)
+            record_history("blocked", error=co_err)
             return "blocked"
         log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
 
@@ -1352,23 +1969,28 @@ def run_project_cycle(
     files_to_check = _to_str_list(plan.get("files_to_check"))
 
     log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
-    pstate["active_task"] = {
-        "task_id": task_id,
-        "title": title,
-        "source": source,
-        "branch": target_branch,
-        "started_at": now_iso(),
-        "round": 0,
-    }
-    pstate["last_status"] = f"coding:{task_id}"
-    save_state(state)
+    with _STATE_MEM_LOCK:
+        pstate["active_task"] = {
+            "task_id": task_id,
+            "title": title,
+            "source": source,
+            "branch": target_branch,
+            "started_at": now_iso(),
+            "round": 0,
+        }
+        pstate["last_status"] = f"coding:{task_id}"
+    save_state(state, project_name=name)
 
     restored_from_stash = restore_task_stash(repo, task_id, name) if not allow_dirty else False
 
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
-        pstate["active_task"]["round"] = rnd
-        save_state(state)
+        history_rounds = rnd
+        with _STATE_MEM_LOCK:
+            active_task = pstate.get("active_task")
+            if isinstance(active_task, dict):
+                active_task["round"] = rnd
+        save_state(state, project_name=name)
 
         restored_section = ""
         if restored_from_stash and rnd == 1:
@@ -1398,17 +2020,22 @@ def run_project_cycle(
             + restored_section
             + rework_section
         )
-        ok, _, _ = invoke_opencode(repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}")
+        ok, _, coder_model = invoke_opencode(
+            repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}", proj=proj
+        )
+        remember_history_model(coder_model)
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
             if switched_branch:
                 restore_default_branch(repo, expected_branch, name)
-            pstate["active_task"] = None
-            pstate["last_status"] = f"coder_failed:{task_id}"
+            with _STATE_MEM_LOCK:
+                pstate["active_task"] = None
+                pstate["last_status"] = f"coder_failed:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "coder_failed"})
-            save_state(state)
+            save_state(state, project_name=name)
+            record_history("retry_later", error="coder_failed")
             return "retry_later"
 
         # Deterministic test gate
@@ -1430,9 +2057,19 @@ def run_project_cycle(
             log(f"[{name}] test gate FAILED on round {rnd}/{max_rounds}")
             continue
 
+        scope_violations = check_diff_scope_guardrails(repo, plan, proj, cfg)
+        if scope_violations:
+            for violation in scope_violations:
+                if violation not in review_issues:
+                    review_issues.append(violation)
+                log(f"[{name}] {violation} (round {rnd}/{max_rounds})")
+            log(f"[{name}] diff scope guardrail FAILED on round {rnd}/{max_rounds}")
+            continue
+
         # Reviewer step
-        pstate["last_status"] = f"reviewing:{task_id}:r{rnd}"
-        save_state(state)
+        with _STATE_MEM_LOCK:
+            pstate["last_status"] = f"reviewing:{task_id}:r{rnd}"
+        save_state(state, project_name=name)
         rev_prompt = (
             f"Review changes for task {task_id} on branch '{target_branch}': {title}\n"
             f"ACCEPTANCE CRITERIA:\n"
@@ -1440,17 +2077,22 @@ def run_project_cycle(
             + f"\n\nTEST GATE RESULT:\n{test_summary}\n\n"
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
-        ok, rev_out, _ = invoke_opencode(repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}")
+        ok, rev_out, reviewer_model = invoke_opencode(
+            repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}", proj=proj
+        )
+        remember_history_model(reviewer_model)
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
             if switched_branch:
                 restore_default_branch(repo, expected_branch, name)
-            pstate["active_task"] = None
-            pstate["last_status"] = f"reviewer_failed:{task_id}"
+            with _STATE_MEM_LOCK:
+                pstate["active_task"] = None
+                pstate["last_status"] = f"reviewer_failed:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "reviewer_failed"})
-            save_state(state)
+            save_state(state, project_name=name)
+            record_history("retry_later", error="reviewer_failed")
             return "retry_later"
 
         verdict = extract_json_object(rev_out)
@@ -1467,14 +2109,16 @@ def run_project_cycle(
 
             if no_push:
                 log(f"[{name}] --no-push active; leaving approved changes uncommitted on '{target_branch}'")
-                pstate["completed"].append(
-                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "pushed": False}
-                )
+                with _STATE_MEM_LOCK:
+                    pstate["completed"].append(
+                        {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "pushed": False}
+                    )
+                    pstate["active_task"] = None
+                    pstate["last_status"] = f"approved_no_push:{task_id}"
                 if queue_idx is not None:
                     update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "pushed": False})
-                pstate["active_task"] = None
-                pstate["last_status"] = f"approved_no_push:{task_id}"
-                save_state(state)
+                save_state(state, project_name=name)
+                record_history("done", commit_msg=commit_msg, pushed=False)
                 return "done"
 
             pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
@@ -1487,31 +2131,35 @@ def run_project_cycle(
                     continue
                 if not allow_dirty and git_is_dirty(repo):
                     stash_blocked_changes(repo, task_id)
-                pstate["last_status"] = f"git_push_failed:{task_id}"
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = f"git_push_failed:{task_id}"
+                    pstate["active_task"] = None
                 if queue_idx is not None:
                     update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "last_error": "git_push_failed"})
-                pstate["active_task"] = None
-                save_state(state)
+                save_state(state, project_name=name)
+                record_history("blocked", error=guard_out[:500])
                 if switched_branch:
                     restore_default_branch(repo, expected_branch, name)
                 return "blocked"
 
-            pstate["completed"].append(
-                {
-                    "task_id": task_id,
-                    "title": title,
-                    "source": source,
-                    "branch": target_branch,
-                    "commit_msg": commit_msg,
-                    "at": now_iso(),
-                    "pushed": True,
-                }
-            )
+            with _STATE_MEM_LOCK:
+                pstate["completed"].append(
+                    {
+                        "task_id": task_id,
+                        "title": title,
+                        "source": source,
+                        "branch": target_branch,
+                        "commit_msg": commit_msg,
+                        "at": now_iso(),
+                        "pushed": True,
+                    }
+                )
+                pstate["active_task"] = None
+                pstate["last_status"] = f"pushed:{task_id}"
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "commit_msg": commit_msg, "pushed": True})
-            pstate["active_task"] = None
-            pstate["last_status"] = f"pushed:{task_id}"
-            save_state(state)
+            save_state(state, project_name=name)
+            record_history("done", commit_msg=commit_msg, pushed=True)
             if switched_branch:
                 restore_default_branch(repo, expected_branch, name)
             return "done"
@@ -1524,16 +2172,314 @@ def run_project_cycle(
         stash_blocked_changes(repo, task_id)
     if switched_branch:
         restore_default_branch(repo, expected_branch, name)
-    pstate["blocked"].append(
-        {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": review_issues[-3:]}
-    )
+    with _STATE_MEM_LOCK:
+        pstate["blocked"].append(
+            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": review_issues[-3:]}
+        )
+        pstate["active_task"] = None
+        pstate["last_status"] = f"blocked:{task_id}"
     if queue_idx is not None:
         update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "issues": review_issues[-3:]})
-    pstate["active_task"] = None
-    pstate["last_status"] = f"blocked:{task_id}"
-    save_state(state)
+    save_state(state, project_name=name)
+    record_history("blocked", error="; ".join(review_issues[-3:])[:500])
     log(f"[{name}] BLOCKED task {task_id} after {max_rounds} rounds; moving on.")
     return "blocked"
+
+
+class RunCoordinator:
+    """Lock-protected shared state for concurrent per-repo worker threads."""
+
+    def __init__(
+        self,
+        project_names: list[str],
+        *,
+        max_tasks_per_run: int = 0,
+        max_concurrency: int = 1,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.project_names = list(project_names)
+        self.max_tasks_per_run = max(0, int(max_tasks_per_run or 0))
+        self.max_concurrency = max(1, int(max_concurrency or 1))
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._cond = threading.Condition(threading.Lock())
+        self._concurrency = threading.BoundedSemaphore(self.max_concurrency)
+        self._slots_used = 0
+        self._tasks_processed = 0
+        self._limit_reached = False
+        self._dispatch_stopped = False
+        self._statuses: dict[str, str] = {name: "starting" for name in self.project_names}
+
+    @property
+    def tasks_processed(self) -> int:
+        with self._cond:
+            return self._tasks_processed
+
+    @property
+    def limit_reached(self) -> bool:
+        with self._cond:
+            return self._limit_reached
+
+    def should_stop(self) -> bool:
+        return self.stop_event.is_set() or stop_requested() or self.limit_reached
+
+    def stop(self) -> None:
+        with self._cond:
+            self._dispatch_stopped = True
+            self.stop_event.set()
+            self._cond.notify_all()
+
+    def acquire_task_slot(self, timeout: float = 0.25) -> bool:
+        """Reserve permission to run one project cycle.
+
+        Reserving before dispatch guarantees max_tasks_per_run is never overshot
+        by workers starting concurrently; idle/skip cycles release their slot.
+        """
+        while True:
+            with self._cond:
+                if self.stop_event.is_set() or stop_requested() or self._dispatch_stopped:
+                    return False
+                if self.max_tasks_per_run and self._tasks_processed >= self.max_tasks_per_run:
+                    self._limit_reached = True
+                    self._dispatch_stopped = True
+                    self._cond.notify_all()
+                    return False
+                if not self.max_tasks_per_run or self._slots_used < self.max_tasks_per_run:
+                    self._slots_used += 1
+                    return True
+                self._cond.wait(timeout=timeout)
+
+    def finish_task_slot(self, processed: bool) -> None:
+        with self._cond:
+            if processed:
+                self._tasks_processed += 1
+                if self.max_tasks_per_run and self._tasks_processed >= self.max_tasks_per_run:
+                    self._limit_reached = True
+                    self._dispatch_stopped = True
+            else:
+                self._slots_used = max(0, self._slots_used - 1)
+            self._cond.notify_all()
+
+    def acquire_concurrency(self, timeout: float = 0.25) -> bool:
+        while True:
+            if self.stop_event.is_set() or stop_requested() or self.limit_reached:
+                return False
+            if self._concurrency.acquire(timeout=timeout):
+                return True
+
+    def release_concurrency(self) -> None:
+        try:
+            self._concurrency.release()
+        except ValueError:
+            pass
+
+    def set_status(self, name: str, status: str) -> None:
+        with self._cond:
+            self._statuses[name] = status
+            self._cond.notify_all()
+
+    def mark_busy(self, name: str) -> None:
+        self.set_status(name, "busy")
+
+    def mark_idle(self, name: str) -> None:
+        self.set_status(name, "idle")
+
+    def maybe_notify_idle(self, state: dict[str, Any]) -> bool:
+        """Fire the busy->idle desktop notification once all workers are idle."""
+        should_notify = False
+        with self._cond:
+            if not self.project_names:
+                return False
+            if any(self._statuses.get(n, "starting") != "idle" for n in self.project_names):
+                return False
+            with _STATE_MEM_LOCK:
+                if not state.get("idle_notified", False):
+                    state["idle_notified"] = True
+                    should_notify = True
+        if not should_notify:
+            return False
+        notify_macos("Orchestrator", "All enabled repos have no pending tasks.")
+        save_state(state)
+        log("Transitioned busy -> idle; sent desktop notification.")
+        return True
+
+
+def run_repo_worker(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    no_push: bool = False,
+    allow_dirty: bool = False,
+    force_orchestrator: bool = False,
+    once: bool = False,
+    max_tasks_per_run: int = 0,
+    coordinator: RunCoordinator | None = None,
+    guard_paths: list[pathlib.Path] | None = None,
+    watch_queues: bool = True,
+    idle_log_interval_sec: int | None = None,
+) -> list[str]:
+    """Run one repo worker loop, isolating unexpected failures to this project."""
+    name = proj["name"]
+    try:
+        return _run_repo_worker_loop(
+            proj,
+            cfg,
+            state,
+            dry_run=dry_run,
+            no_push=no_push,
+            allow_dirty=allow_dirty,
+            force_orchestrator=force_orchestrator,
+            once=once,
+            max_tasks_per_run=max_tasks_per_run,
+            coordinator=coordinator,
+            guard_paths=guard_paths,
+            watch_queues=watch_queues,
+            idle_log_interval_sec=idle_log_interval_sec,
+        )
+    except Exception as exc:
+        log(f"[{name}] WORKER ERROR: {type(exc).__name__}: {exc}")
+        return []
+
+
+def _run_repo_worker_loop(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    no_push: bool = False,
+    allow_dirty: bool = False,
+    force_orchestrator: bool = False,
+    once: bool = False,
+    max_tasks_per_run: int = 0,
+    coordinator: RunCoordinator | None = None,
+    guard_paths: list[pathlib.Path] | None = None,
+    watch_queues: bool = True,
+    idle_log_interval_sec: int | None = None,
+) -> list[str]:
+    """Strictly FIFO single-repo worker loop for parallel execution.
+
+    Only this thread runs cycles for `proj`, so no two tasks ever run
+    concurrently inside the same repo. Returns the cycle outcomes it produced.
+    """
+    name = proj["name"]
+    if coordinator is None:
+        coordinator = RunCoordinator(
+            [name], max_tasks_per_run=max_tasks_per_run, max_concurrency=1
+        )
+    if guard_paths is None:
+        guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"])]
+    per_proj_watch = queue_watch_paths([proj], cfg)
+    pause_sec = max(0, _cfg_int(cfg, "pause_between_tasks_sec", 15))
+    wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+    if idle_log_interval_sec is None:
+        idle_log_interval = max(60, _cfg_int(cfg, "idle_log_interval_sec", 3600))
+    else:
+        idle_log_interval = max(60, idle_log_interval_sec)
+
+    outcomes: list[str] = []
+    last_guard_reason = ""
+    last_idle_log_at = 0.0
+    cycles = 0
+
+    while True:
+        if coordinator.should_stop():
+            break
+        if stop_requested():
+            break
+        if once and cycles >= 1:
+            break
+
+        if not dry_run:
+            sync_shared_state_from_disk(state)
+            now_m = time.monotonic()
+            guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
+            if not guard_ok:
+                if guard_reason_key(guard_reason) != guard_reason_key(last_guard_reason) or (
+                    now_m - last_idle_log_at
+                ) >= idle_log_interval:
+                    log(f"Pre-flight guard active ({guard_reason}); pausing worker for {name}.")
+                    last_guard_reason = guard_reason
+                    last_idle_log_at = now_m
+                coordinator.set_status(name, "guarded")
+                if once:
+                    break
+                if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                    break
+                continue
+            last_guard_reason = ""
+
+        if not coordinator.acquire_task_slot():
+            break
+        processed = False
+        outcome = "error"
+        try:
+            coordinator.mark_busy(name)
+            if not coordinator.acquire_concurrency():
+                break
+            try:
+                outcome = run_project_cycle(
+                    proj,
+                    cfg,
+                    state,
+                    dry_run=dry_run,
+                    no_push=no_push,
+                    allow_dirty=allow_dirty,
+                    force_orchestrator=force_orchestrator,
+                )
+            except Exception as exc:
+                log(f"[{name}] UNHANDLED ERROR: {type(exc).__name__}: {exc}")
+            finally:
+                coordinator.release_concurrency()
+            processed = outcome in {"done", "blocked"}
+        except Exception as exc:
+            log(f"[{name}] UNHANDLED WORKER ERROR: {type(exc).__name__}: {exc}")
+        finally:
+            coordinator.finish_task_slot(processed=processed)
+        outcomes.append(outcome)
+        cycles += 1
+        # Match sequential behavior: force_orchestrator applies to the first pass only.
+        force_orchestrator = False
+
+        if processed:
+            last_idle_log_at = 0.0
+            with _STATE_MEM_LOCK:
+                was_notified = bool(state.get("idle_notified"))
+                if was_notified:
+                    state["idle_notified"] = False
+            if was_notified:
+                save_state(state)
+
+        if outcome in {"idle", "skip"}:
+            coordinator.mark_idle(name)
+            if not once:
+                coordinator.maybe_notify_idle(state)
+        else:
+            coordinator.set_status(name, "paused")
+
+        if once:
+            break
+        if coordinator.limit_reached or coordinator.should_stop():
+            break
+        if stop_requested():
+            log(f"[{name}] Graceful stop requested; worker exiting cleanly.")
+            break
+
+        if outcome in {"idle", "skip"}:
+            now_m = time.monotonic()
+            if (now_m - last_idle_log_at) >= idle_log_interval:
+                log(f"[{name}] No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                last_idle_log_at = now_m
+            if wait_for_queue_or_stop(wait_sec, per_proj_watch, watch_queues=watch_queues):
+                log(f"[{name}] Graceful stop requested during idle sleep; worker exiting cleanly.")
+                break
+        else:
+            if pause_sec > 0 and wait_for_queue_or_stop(pause_sec, [], watch_queues=False):
+                log(f"[{name}] Graceful stop requested during task pause; worker exiting cleanly.")
+                break
+
+    return outcomes
 
 
 def main() -> int:
@@ -1556,11 +2502,42 @@ def main() -> int:
         help="Maximum number of completed/blocked tasks to process in this run (0 = unlimited)",
     )
     parser.add_argument(
+        "--max-parallel-repos",
+        type=int,
+        default=None,
+        help="Max enabled repos processed concurrently (0 = all enabled projects; default config max_parallel_repos=1)",
+    )
+    parser.add_argument(
         "--prune-logs",
         action="store_true",
         help="Delete expired per-step logs and patch files from logs/ and exit",
     )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print task run history summary from state/history.jsonl and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --stats, print the summary as JSON",
+    )
+    parser.add_argument(
+        "--requeue",
+        metavar="TASK_ID",
+        help="Reset a blocked/in_progress task to pending for --project NAME and exit (no proxy/LLM needed)",
+    )
     args = parser.parse_args()
+
+    if args.json and not args.stats:
+        parser.error("--json requires --stats")
+    if args.stats:
+        summary = summarize_history()
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        else:
+            print(format_history_summary(summary))
+        return 0
 
     cfg = load_json(pathlib.Path(args.config), {})
     retention_days = max(0, _cfg_int(cfg, "log_retention_days", 14))
@@ -1571,6 +2548,16 @@ def main() -> int:
         removed = prune_old_logs(LOGS_DIR, retention_days)
         log(f"Pruned {removed} expired log/patch file(s) older than {retention_days} day(s) from {LOGS_DIR}.")
         return 0
+
+    if args.requeue:
+        if not args.project:
+            log("ERROR: --requeue requires --project NAME")
+            return 2
+        matches = [p for p in cfg.get("projects", []) if p.get("name") == args.project]
+        if not matches:
+            log(f"ERROR: project '{args.project}' not found in {args.config}")
+            return 2
+        return requeue_task(matches[0], cfg, args.requeue)
 
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
@@ -1618,6 +2605,13 @@ def main() -> int:
     if not projects:
         log("No enabled projects in projects.json.")
         return 0
+    effective_parallel = resolve_max_parallel_repos(cfg, args.max_parallel_repos, len(projects))
+    mode = "parallel" if effective_parallel > 1 else "sequential"
+    project_names = ", ".join(str(proj.get("name", "?")) for proj in projects)
+    log(
+        f"Startup: mode={mode} max_parallel_repos={effective_parallel} "
+        f"enabled_projects=[{project_names}]"
+    )
     watch_paths = queue_watch_paths(projects, cfg)
     guard_paths = [BASE_DIR] + [pathlib.Path(proj["path"]) for proj in projects]
 
@@ -1628,6 +2622,78 @@ def main() -> int:
         last_prune_at = time.monotonic()
         if removed:
             log(f"Startup log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
+
+    if not args.dry_run and effective_parallel > 1:
+        while True:
+            if stop_requested():
+                log("Graceful stop requested; exiting cleanly before starting workers.")
+                return 0
+            sync_shared_state_from_disk(state)
+            guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
+            if guard_ok:
+                break
+            log(f"Pre-flight guard active ({guard_reason}); pausing pass.")
+            if args.once:
+                log("Pre-flight guard active with --once; exiting without running tasks.")
+                return 1
+            if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
+                log("Graceful stop requested during guard sleep; exiting cleanly.")
+                return 0
+
+        coordinator = RunCoordinator(
+            [proj["name"] for proj in projects],
+            max_tasks_per_run=max_tasks_per_run,
+            max_concurrency=effective_parallel,
+        )
+        worker_kwargs = dict(
+            dry_run=False,
+            no_push=args.no_push,
+            allow_dirty=args.allow_dirty,
+            force_orchestrator=args.force_orchestrator,
+            max_tasks_per_run=max_tasks_per_run,
+            coordinator=coordinator,
+            guard_paths=guard_paths,
+            watch_queues=watch_queues,
+            idle_log_interval_sec=idle_log_interval_sec,
+        )
+        if args.once:
+            def _run_once(proj: dict[str, Any]) -> list[str]:
+                try:
+                    return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
+                except BaseException as exc:
+                    log(f"[{proj['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    return []
+
+            with ThreadPoolExecutor(max_workers=effective_parallel) as pool:
+                futures = [pool.submit(_run_once, proj) for proj in projects]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except BaseException as exc:
+                        log(f"Parallel --once worker error: {type(exc).__name__}: {exc}")
+            if coordinator.limit_reached:
+                log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
+                return EXIT_MAX_TASKS
+            return 0
+
+        worker_threads: list[threading.Thread] = []
+        for proj in projects:
+            def _run_worker(p: dict[str, Any] = proj) -> None:
+                try:
+                    run_repo_worker(p, cfg, state, once=False, **worker_kwargs)
+                except BaseException as exc:
+                    log(f"[{p['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+
+            th = threading.Thread(target=_run_worker, name=f"repo-worker-{proj['name']}")
+            worker_threads.append(th)
+        for th in worker_threads:
+            th.start()
+        for th in worker_threads:
+            th.join()
+        if coordinator.limit_reached:
+            log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
+            return EXIT_MAX_TASKS
+        return 0
 
     tasks_processed = 0
     last_idle_log_at = 0.0
@@ -1693,8 +2759,11 @@ def main() -> int:
                     any_progress = True
                     tasks_processed += 1
                     last_idle_log_at = 0.0
-                    if state.get("idle_notified"):
-                        state["idle_notified"] = False
+                    with _STATE_MEM_LOCK:
+                        was_notified = bool(state.get("idle_notified"))
+                        if was_notified:
+                            state["idle_notified"] = False
+                    if was_notified:
                         save_state(state)
             except Exception as exc:
                 outcomes.append("error")
@@ -1735,9 +2804,14 @@ def main() -> int:
         if not any_progress:
             # Fire macOS notification once on busy -> idle transition when no tasks remain
             all_idle_or_skipped = all(o in {"idle", "skip"} for o in outcomes)
-            if all_idle_or_skipped and not state.get("idle_notified", False):
+            should_notify = False
+            if all_idle_or_skipped:
+                with _STATE_MEM_LOCK:
+                    if not state.get("idle_notified", False):
+                        state["idle_notified"] = True
+                        should_notify = True
+            if should_notify:
                 notify_macos("Orchestrator", "All enabled repos have no pending tasks.")
-                state["idle_notified"] = True
                 save_state(state)
                 log("Transitioned busy -> idle; sent desktop notification.")
 

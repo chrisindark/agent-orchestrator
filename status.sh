@@ -45,7 +45,46 @@ try:
 except Exception as exc:
     print(f"(failed to parse state.json: {exc})")
     sys.exit(0)
-print("\n".join(json.dumps(data, indent=2).splitlines()[:60]))
+
+projects = data.get("projects") if isinstance(data, dict) else None
+if isinstance(projects, dict) and projects:
+    print(f"{'PROJECT':<20} {'LAST_STATUS':<32} {'ACTIVE_TASK':<24} {'COMPLETED':>9} {'BLOCKED':>7}")
+    for name in sorted(projects):
+        pstate = projects.get(name) if isinstance(projects.get(name), dict) else {}
+        last_status = str(pstate.get("last_status") or "-")
+        active = pstate.get("active_task")
+        if isinstance(active, dict):
+            active_name = str(active.get("task_id") or active.get("title") or "-")
+        elif active:
+            active_name = str(active)
+        else:
+            active_name = "-"
+        completed = pstate.get("completed")
+        blocked = pstate.get("blocked")
+        completed_count = len(completed) if isinstance(completed, list) else 0
+        blocked_count = len(blocked) if isinstance(blocked, list) else 0
+        print(
+            f"{str(name)[:20]:<20} {last_status[:32]:<32} {active_name[:24]:<24} "
+            f"{completed_count:>9} {blocked_count:>7}"
+        )
+else:
+    print("(no project state)")
+
+daily = data.get("daily_usage") if isinstance(data, dict) else None
+if isinstance(daily, dict) and daily:
+    print("DAILY USAGE:")
+    for day in sorted(daily):
+        entry = daily.get(day) if isinstance(daily.get(day), dict) else {}
+        total = entry.get("total_calls", 0)
+        free = entry.get("opencode_free_calls", 0)
+        by_model = entry.get("by_model") if isinstance(entry.get("by_model"), dict) else {}
+        models = ", ".join(f"{model}={count}" for model, count in sorted(by_model.items()))
+        line = f"  {day}: total_calls={total} opencode_free_calls={free}"
+        if models:
+            line += f" by_model=[{models}]"
+        print(line)
+else:
+    print("DAILY USAGE: (none)")
 PY
 else
   echo "(no state yet)"

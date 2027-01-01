@@ -82,14 +82,35 @@ def fmt_hygiene_report(audit: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def fmt_task(task: dict[str, Any], idx: int) -> str:
+def has_unmet_deps(task: dict[str, Any], done_ids: set[str]) -> bool:
+    return any(dep not in done_ids for dep in task.get("depends_on") or [])
+
+
+def fmt_task(
+    task: dict[str, Any],
+    idx: int,
+    done_ids: set[str] | None = None,
+    is_next: bool | None = None,
+) -> str:
     tid = task["task_id"]
     status = task.get("status", "pending")
     title = task.get("title", tid)
     branch = task.get("branch")
     br_tag = f" [branch:{branch}]" if branch else ""
-    marker = "→ NEXT" if idx == 0 and status == "pending" else f"  #{idx + 1} "
-    return f"    {marker} [{status}]{br_tag} {tid}: {title}"
+    waiting_tag = ""
+    waiting: list[str] = []
+    if status == "pending":
+        done = done_ids or set()
+        waiting = [dep for dep in task.get("depends_on") or [] if dep not in done]
+        if waiting:
+            waiting_tag = f" (waiting on: {', '.join(waiting)})"
+    next_eligible = idx == 0 if is_next is None else is_next
+    marker = (
+        "→ NEXT"
+        if next_eligible and status == "pending" and not waiting
+        else f"  #{idx + 1} "
+    )
+    return f"    {marker} [{status}]{br_tag} {tid}: {title}{waiting_tag}"
 
 
 def main() -> int:
@@ -160,19 +181,19 @@ def main() -> int:
 
         qpath = runner.resolve_queue_path(proj, cfg)
         queue = runner.load_queue(qpath)
+        normalized_queue = [runner.normalize_task(t, proj) for t in queue]
+        done_ids = completed_ids | {
+            nt["task_id"] for nt in normalized_queue if nt.get("status") == "done"
+        }
         pending_entries = [
-            runner.normalize_task(t, proj)
-            for t in queue
-            if (t.get("status", "pending") if isinstance(t, dict) else "pending") == "pending"
+            nt for nt in normalized_queue if nt.get("status", "pending") == "pending"
         ]
         pending = [
             nt for nt in pending_entries
             if nt["task_id"] not in completed_ids and nt["task_id"] not in blocked_ids
         ]
         other_items = [
-            runner.normalize_task(t, proj)
-            for t in queue
-            if (t.get("status", "pending") if isinstance(t, dict) else "pending") != "pending"
+            nt for nt in normalized_queue if nt.get("status", "pending") != "pending"
         ]
 
         print(f"=== {name} ({'enabled' if enabled else 'disabled'}) ===")
@@ -197,18 +218,36 @@ def main() -> int:
         )
 
         if pending:
+            next_pos = next(
+                (
+                    i
+                    for i, nt in enumerate(pending)
+                    if not has_unmet_deps(nt, done_ids)
+                ),
+                None,
+            )
             print("  pending queue (FIFO order):")
             for i, nt in enumerate(pending):
-                print(fmt_task(nt, i))
-            next_tid = pending[0]["task_id"]
-            if not enabled:
-                print(f"  next:      DISABLED (would pop '{next_tid}' when enabled)")
-            elif branch != expected_branch:
-                print(f"  next:      SKIP (wrong branch '{branch}')")
-            elif dirty:
-                print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                print(fmt_task(nt, i, done_ids, is_next=(i == next_pos)))
+            if next_pos is None:
+                if not enabled:
+                    print("  next:      DISABLED (all pending tasks are waiting on dependencies)")
+                elif branch != expected_branch:
+                    print(f"  next:      SKIP (wrong branch '{branch}')")
+                elif dirty:
+                    print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                else:
+                    print("  next:      WAITING (all pending tasks are waiting on dependencies)")
             else:
-                print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
+                next_tid = pending[next_pos]["task_id"]
+                if not enabled:
+                    print(f"  next:      DISABLED (would pop '{next_tid}' when enabled)")
+                elif branch != expected_branch:
+                    print(f"  next:      SKIP (wrong branch '{branch}')")
+                elif dirty:
+                    print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                else:
+                    print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
         else:
             queue_only = runner.is_queue_only(proj, cfg)
             idle_skip, idle_reason = runner.should_skip_idle_orchestrator(repo, pstate, cfg)
