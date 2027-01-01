@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import pathlib
 import re
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1252,14 +1254,16 @@ class TestRunnerProjectCycle(unittest.TestCase):
             runner.LOGS_DIR,
             runner.STATE_PATH,
             runner.STATE_LOCK_PATH,
+            runner.HISTORY_PATH,
         )
         runner.LOGS_DIR = self.tmp / "logs"
         runner.STATE_PATH = state_path
         runner.STATE_LOCK_PATH = state_path.with_name("state.lock")
+        runner.HISTORY_PATH = state_path.with_name("history.jsonl")
         runner._LAST_LOGGED_SKIP.clear()
 
     def tearDown(self) -> None:
-        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = self.orig
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH, runner.HISTORY_PATH = self.orig
         runner._LAST_LOGGED_SKIP.clear()
 
     def _write_queue(self, items: list[dict[str, object]]) -> None:
@@ -1632,6 +1636,56 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
+
+    def test_cycle_records_history_for_done_blocked_retry_later(self) -> None:
+        self._write_queue([{"task_id": "history-done", "title": "History Done"}])
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model-a"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: history"}), "model-b"),
+            ]
+        )
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "done")
+
+        self._write_queue([{"task_id": "history-blocked", "title": "History Blocked", "branch": "main"}])
+        with mock.patch.object(runner, "invoke_opencode") as invoke_blocked:
+            outcome2 = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome2, "blocked")
+        invoke_blocked.assert_not_called()
+
+        self._write_queue([{"task_id": "history-retry", "title": "History Retry"}])
+        with mock.patch.object(runner, "invoke_opencode", return_value=(False, "", "model-c")):
+            outcome3 = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome3, "retry_later")
+
+        lines = runner.HISTORY_PATH.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 3)
+        entries = [json.loads(line) for line in lines]
+        self.assertEqual([e["outcome"] for e in entries], ["done", "blocked", "retry_later"])
+        done_entry = entries[0]
+        self.assertEqual(done_entry["project"], "demo")
+        self.assertEqual(done_entry["task_id"], "history-done")
+        self.assertEqual(done_entry["source"], "queue")
+        self.assertEqual(done_entry["branch"], "staging")
+        self.assertEqual(done_entry["rounds"], 1)
+        self.assertEqual(done_entry["models_used"], ["model-a", "model-b"])
+        self.assertEqual(done_entry["commit_msg"], "feat: history")
+        self.assertFalse(done_entry["pushed"])
+        self.assertEqual(done_entry["error"], "")
+        self.assertIn("timestamp", done_entry)
+        self.assertGreaterEqual(done_entry["duration_sec"], 0)
+        self.assertEqual(entries[1]["error"], "refusing protected branch 'main' as a per-task target")
+        self.assertEqual(entries[2]["error"], "coder_failed")
+        self.assertEqual(entries[2]["models_used"], ["model-c"])
 
     def test_scope_guardrail_violation_blocks_round_before_reviewer(self) -> None:
         self._write_queue(
@@ -2346,6 +2400,164 @@ class TestParallelRepoWorkers(unittest.TestCase):
         self.assertGreaterEqual(notify_time, max(idle_times.values()))
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(saved["idle_notified"])
+
+
+class TestHistoryStats(unittest.TestCase):
+    def test_append_run_history_writes_single_compact_json_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "nested" / "history.jsonl"
+            entry = {
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "project": "demo",
+                "task_id": "t1",
+                "outcome": "done",
+                "rounds": 1,
+            }
+            runner.append_run_history(entry, path=path)
+            runner.append_run_history({**entry, "task_id": "t2"}, path=path)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[0]), entry)
+            self.assertNotIn(" " * 2, lines[0])
+            self.assertTrue(path.with_name("history.jsonl.lock").exists())
+
+    def test_append_run_history_concurrent_writes_do_not_interleave(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "history.jsonl"
+            errors: list[BaseException] = []
+
+            def worker(idx: int) -> None:
+                try:
+                    for j in range(10):
+                        runner.append_run_history(
+                            {"project": "demo", "task_id": f"t{idx}-{j}", "outcome": "done", "rounds": 1},
+                            path=path,
+                        )
+                except BaseException as exc:  # pragma: no cover - failure signal
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 40)
+            parsed = [json.loads(line) for line in lines]
+            self.assertEqual({p["task_id"] for p in parsed}, {f"t{i}-{j}" for i in range(4) for j in range(10)})
+
+    def test_summarize_history_skips_malformed_and_computes_exact_math(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "history.jsonl"
+            rows = [
+                {"project": "alpha", "task_id": "a1", "outcome": "done", "rounds": 1, "duration_sec": 10},
+                {"project": "alpha", "task_id": "a2", "outcome": "done", "rounds": 2, "duration_sec": 20},
+                {"project": "alpha", "task_id": "a3", "outcome": "blocked", "rounds": 3, "duration_sec": 30},
+                {"project": "alpha", "task_id": "a4", "outcome": "retry_later", "rounds": 1, "duration_sec": 5},
+                {"project": "beta", "task_id": "b1", "outcome": "done", "rounds": 1, "duration_sec": 4},
+            ]
+            raw_lines = [json.dumps(r) for r in rows]
+            raw_lines.insert(1, "")
+            raw_lines.insert(2, "{not valid json")
+            raw_lines.append("[]")
+            raw_lines.append(json.dumps({"project": "alpha", "outcome": "weird", "rounds": 9}))
+            raw_lines.append("   ")
+            path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+            summary = runner.summarize_history(path=path)
+            overall = summary["overall"]
+            self.assertEqual(overall["done"], 3)
+            self.assertEqual(overall["blocked"], 1)
+            self.assertEqual(overall["retry_later"], 1)
+            self.assertAlmostEqual(overall["avg_rounds"], (1 + 2 + 3 + 1 + 1) / 5)
+            self.assertAlmostEqual(overall["avg_duration_sec"], (10 + 20 + 30 + 5 + 4) / 5)
+            self.assertAlmostEqual(overall["first_pass_approval_rate"], 2 / 3)
+
+            alpha = summary["projects"]["alpha"]
+            self.assertEqual((alpha["done"], alpha["blocked"], alpha["retry_later"]), (2, 1, 1))
+            self.assertAlmostEqual(alpha["avg_rounds"], (1 + 2 + 3 + 1) / 4)
+            self.assertAlmostEqual(alpha["avg_duration_sec"], (10 + 20 + 30 + 5) / 4)
+            self.assertAlmostEqual(alpha["first_pass_approval_rate"], 0.5)
+
+            beta = summary["projects"]["beta"]
+            self.assertEqual((beta["done"], beta["blocked"], beta["retry_later"]), (1, 0, 0))
+            self.assertAlmostEqual(beta["avg_rounds"], 1.0)
+            self.assertAlmostEqual(beta["avg_duration_sec"], 4.0)
+            self.assertAlmostEqual(beta["first_pass_approval_rate"], 1.0)
+
+    def test_summarize_history_missing_file_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = runner.summarize_history(path=pathlib.Path(tmp) / "missing.jsonl")
+        self.assertEqual(summary["projects"], {})
+        self.assertEqual(summary["overall"]["done"], 0)
+        self.assertEqual(summary["overall"]["first_pass_approval_rate"], 0.0)
+
+    def test_stats_flag_prints_summary_without_lock_or_proxy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            hist = t / "history.jsonl"
+            with hist.open("w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "project": "demo",
+                            "task_id": "done-one",
+                            "outcome": "done",
+                            "rounds": 1,
+                            "duration_sec": 2.0,
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write("{broken\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "project": "demo",
+                            "task_id": "blocked-one",
+                            "outcome": "blocked",
+                            "rounds": 3,
+                            "duration_sec": 4.0,
+                        }
+                    )
+                    + "\n"
+                )
+            orig_history = runner.HISTORY_PATH
+            runner.HISTORY_PATH = hist
+            try:
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["runner.py", "--stats"]),
+                    mock.patch.object(runner, "wait_for_proxy", side_effect=AssertionError("proxy must not be checked")),
+                    mock.patch.object(runner, "check_proxy_health", side_effect=AssertionError("proxy must not be checked")),
+                    redirect_stdout(buf),
+                ):
+                    rc = runner.main()
+                self.assertEqual(rc, 0)
+                output = buf.getvalue()
+                self.assertIn("Overall", output)
+                self.assertIn("demo", output)
+                self.assertIn("done=1", output)
+                self.assertIn("blocked=1", output)
+                self.assertIn("first_pass_approval_rate=1.00", output)
+                self.assertFalse((t / "state" / "runner.lock").exists())
+
+                buf_json = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["runner.py", "--stats", "--json"]),
+                    redirect_stdout(buf_json),
+                ):
+                    rc_json = runner.main()
+                self.assertEqual(rc_json, 0)
+                parsed = json.loads(buf_json.getvalue())
+                self.assertEqual(parsed["overall"]["done"], 1)
+                self.assertEqual(parsed["overall"]["blocked"], 1)
+                self.assertEqual(parsed["projects"]["demo"]["avg_rounds"], 2.0)
+                self.assertEqual(parsed["projects"]["demo"]["avg_duration_sec"], 3.0)
+                self.assertEqual(parsed["projects"]["demo"]["first_pass_approval_rate"], 1.0)
+            finally:
+                runner.HISTORY_PATH = orig_history
 
 
 if __name__ == "__main__":

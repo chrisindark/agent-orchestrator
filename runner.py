@@ -43,6 +43,7 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "projects.json"
 STATE_PATH = BASE_DIR / "state" / "state.json"
 STATE_LOCK_PATH = BASE_DIR / "state" / "state.lock"
+HISTORY_PATH = BASE_DIR / "state" / "history.jsonl"
 STOP_SENTINEL = BASE_DIR / "state" / "stop.requested"
 LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
@@ -233,6 +234,122 @@ def state_lock() -> Iterator[None]:
             yield
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_OUTCOMES = ("done", "blocked", "retry_later")
+
+
+def append_run_history(entry: dict[str, Any], path: pathlib.Path | None = None) -> None:
+    """Append one compact JSON line to the run history file under an exclusive lock."""
+    target = path if path is not None else HISTORY_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + ".lock")
+    line = json.dumps(entry, separators=(",", ":"))
+    with _HISTORY_LOCK:
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                with target.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+                    fh.flush()
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _history_number(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _finalize_history_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    bucket: dict[str, Any] = {
+        "done": 0,
+        "blocked": 0,
+        "retry_later": 0,
+        "avg_rounds": 0.0,
+        "avg_duration_sec": 0.0,
+        "first_pass_approval_rate": 0.0,
+    }
+    if not rows:
+        return bucket
+    rounds_total = 0.0
+    duration_total = 0.0
+    for entry in rows:
+        outcome = entry.get("outcome")
+        if outcome in _HISTORY_OUTCOMES:
+            bucket[outcome] += 1
+        rounds_total += _history_number(entry.get("rounds"))
+        duration_total += _history_number(entry.get("duration_sec"))
+    count = len(rows)
+    bucket["avg_rounds"] = rounds_total / count
+    bucket["avg_duration_sec"] = duration_total / count
+    done_count = bucket["done"]
+    if done_count:
+        first_pass = sum(
+            1
+            for entry in rows
+            if entry.get("outcome") == "done" and _history_number(entry.get("rounds")) == 1
+        )
+        bucket["first_pass_approval_rate"] = first_pass / done_count
+    return bucket
+
+
+def summarize_history(path: pathlib.Path | None = None) -> dict[str, Any]:
+    """Summarize state/history.jsonl, skipping blank/malformed lines."""
+    target = path if path is not None else HISTORY_PATH
+    records: list[dict[str, Any]] = []
+    projects: dict[str, list[dict[str, Any]]] = {}
+    try:
+        fh = target.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        fh = None
+    if fh is not None:
+        with fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("outcome") not in _HISTORY_OUTCOMES:
+                    continue
+                records.append(entry)
+                project = str(entry.get("project") or "unknown")
+                projects.setdefault(project, []).append(entry)
+    return {
+        "overall": _finalize_history_bucket(records),
+        "projects": {
+            name: _finalize_history_bucket(rows) for name, rows in sorted(projects.items())
+        },
+    }
+
+
+def format_history_summary(summary: dict[str, Any]) -> str:
+    def _line(label: str, data: dict[str, Any]) -> str:
+        return (
+            f"{label}: done={data.get('done', 0)} blocked={data.get('blocked', 0)} "
+            f"retry_later={data.get('retry_later', 0)} "
+            f"avg_rounds={float(data.get('avg_rounds', 0.0) or 0.0):.2f} "
+            f"avg_duration_sec={float(data.get('avg_duration_sec', 0.0) or 0.0):.2f} "
+            f"first_pass_approval_rate={float(data.get('first_pass_approval_rate', 0.0) or 0.0):.2f}"
+        )
+
+    lines = ["Run history summary", _line("Overall", summary.get("overall", {}))]
+    projects = summary.get("projects", {})
+    if not projects:
+        lines.append("No recorded task runs.")
+    for name, data in projects.items():
+        lines.append(_line(f"  {name}", data))
+    return "\n".join(lines)
 
 
 @contextlib.contextmanager
@@ -1650,6 +1767,43 @@ def run_project_cycle(
     expected_branch = proj.get("branch", "staging")
     pstate = _get_project_state(state, name)
 
+    cycle_start = time.monotonic()
+    history_task_id = ""
+    history_source = "roadmap"
+    history_branch = expected_branch
+    history_rounds = 0
+    history_models: list[str] = []
+
+    def remember_history_model(model: Any) -> None:
+        if isinstance(model, str) and model and model not in history_models:
+            history_models.append(model)
+
+    def record_history(
+        outcome: str,
+        *,
+        error: str = "",
+        commit_msg: str = "",
+        pushed: bool = False,
+    ) -> None:
+        entry = {
+            "timestamp": now_iso(),
+            "project": name,
+            "task_id": history_task_id,
+            "source": history_source,
+            "branch": history_branch,
+            "outcome": outcome,
+            "rounds": history_rounds,
+            "duration_sec": round(time.monotonic() - cycle_start, 3),
+            "models_used": list(history_models),
+            "error": error,
+            "commit_msg": commit_msg,
+            "pushed": pushed,
+        }
+        try:
+            append_run_history(entry)
+        except Exception as exc:
+            log(f"[{name}] WARNING: failed to append run history: {exc}")
+
     if not repo.exists():
         status = "missing_path"
         if not dry_run:
@@ -1712,6 +1866,7 @@ def run_project_cycle(
     if queued:
         queue_idx, plan, _ = queued
         source = "queue"
+        history_source = "queue"
         log(f"[{name}] POPPED FIFO task from {qpath.name}: {plan['task_id']}: {plan['title']}")
         update_queue_item_status(qpath, queue_idx, proj, "in_progress")
         # Clear any prior idle_none state since new queued work arrived
@@ -1740,6 +1895,7 @@ def run_project_cycle(
             with _STATE_MEM_LOCK:
                 pstate["last_status"] = "orchestrator_failed"
             save_state(state, project_name=name)
+            record_history("retry_later", error="orchestrator_failed")
             return "retry_later"
 
         if not plan:
@@ -1747,6 +1903,7 @@ def run_project_cycle(
             with _STATE_MEM_LOCK:
                 pstate["last_status"] = "orchestrator_bad_json"
             save_state(state, project_name=name)
+            record_history("retry_later", error="orchestrator_bad_json")
             return "retry_later"
 
         if plan.get("action") == "NONE":
@@ -1772,6 +1929,8 @@ def run_project_cycle(
     test_cmd = str(plan.get("test_cmd") or proj.get("test_cmd") or "").strip()
     target_branch = str(plan.get("branch") or expected_branch).strip()
     base_branch = str(plan.get("base_branch") or expected_branch).strip()
+    history_task_id = task_id
+    history_branch = target_branch
     switched_branch = False
 
     valid_br, br_err = validate_task_branch(target_branch, expected_branch)
@@ -1785,6 +1944,7 @@ def run_project_cycle(
         if queue_idx is not None:
             update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": br_err, "branch": target_branch})
         save_state(state, project_name=name)
+        record_history("blocked", error=br_err)
         return "blocked"
 
     if target_branch != branch:
@@ -1799,6 +1959,7 @@ def run_project_cycle(
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": co_err, "branch": target_branch})
             save_state(state, project_name=name)
+            record_history("blocked", error=co_err)
             return "blocked"
         log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
 
@@ -1824,6 +1985,7 @@ def run_project_cycle(
 
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
+        history_rounds = rnd
         with _STATE_MEM_LOCK:
             active_task = pstate.get("active_task")
             if isinstance(active_task, dict):
@@ -1858,9 +2020,10 @@ def run_project_cycle(
             + restored_section
             + rework_section
         )
-        ok, _, _ = invoke_opencode(
+        ok, _, coder_model = invoke_opencode(
             repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}", proj=proj
         )
+        remember_history_model(coder_model)
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
@@ -1872,6 +2035,7 @@ def run_project_cycle(
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "coder_failed"})
             save_state(state, project_name=name)
+            record_history("retry_later", error="coder_failed")
             return "retry_later"
 
         # Deterministic test gate
@@ -1913,9 +2077,10 @@ def run_project_cycle(
             + f"\n\nTEST GATE RESULT:\n{test_summary}\n\n"
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
-        ok, rev_out, _ = invoke_opencode(
+        ok, rev_out, reviewer_model = invoke_opencode(
             repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}", proj=proj
         )
+        remember_history_model(reviewer_model)
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
@@ -1927,6 +2092,7 @@ def run_project_cycle(
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "reviewer_failed"})
             save_state(state, project_name=name)
+            record_history("retry_later", error="reviewer_failed")
             return "retry_later"
 
         verdict = extract_json_object(rev_out)
@@ -1952,6 +2118,7 @@ def run_project_cycle(
                 if queue_idx is not None:
                     update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "pushed": False})
                 save_state(state, project_name=name)
+                record_history("done", commit_msg=commit_msg, pushed=False)
                 return "done"
 
             pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
@@ -1970,6 +2137,7 @@ def run_project_cycle(
                 if queue_idx is not None:
                     update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "last_error": "git_push_failed"})
                 save_state(state, project_name=name)
+                record_history("blocked", error=guard_out[:500])
                 if switched_branch:
                     restore_default_branch(repo, expected_branch, name)
                 return "blocked"
@@ -1991,6 +2159,7 @@ def run_project_cycle(
             if queue_idx is not None:
                 update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "commit_msg": commit_msg, "pushed": True})
             save_state(state, project_name=name)
+            record_history("done", commit_msg=commit_msg, pushed=True)
             if switched_branch:
                 restore_default_branch(repo, expected_branch, name)
             return "done"
@@ -2012,6 +2181,7 @@ def run_project_cycle(
     if queue_idx is not None:
         update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "issues": review_issues[-3:]})
     save_state(state, project_name=name)
+    record_history("blocked", error="; ".join(review_issues[-3:])[:500])
     log(f"[{name}] BLOCKED task {task_id} after {max_rounds} rounds; moving on.")
     return "blocked"
 
@@ -2343,11 +2513,31 @@ def main() -> int:
         help="Delete expired per-step logs and patch files from logs/ and exit",
     )
     parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print task run history summary from state/history.jsonl and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --stats, print the summary as JSON",
+    )
+    parser.add_argument(
         "--requeue",
         metavar="TASK_ID",
         help="Reset a blocked/in_progress task to pending for --project NAME and exit (no proxy/LLM needed)",
     )
     args = parser.parse_args()
+
+    if args.json and not args.stats:
+        parser.error("--json requires --stats")
+    if args.stats:
+        summary = summarize_history()
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        else:
+            print(format_history_summary(summary))
+        return 0
 
     cfg = load_json(pathlib.Path(args.config), {})
     retention_days = max(0, _cfg_int(cfg, "log_retention_days", 14))

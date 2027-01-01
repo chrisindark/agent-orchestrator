@@ -79,9 +79,13 @@ python3 runner.py --project echo-gate --once                # Execute one task a
 python3 runner.py --allow-dirty                             # Allow dirty worktrees (not recommended)
 python3 runner.py --max-tasks 5                             # Stop cleanly after 5 tasks (done/blocked); exits status 10
 python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
+python3 runner.py --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
+python3 runner.py --stats --json                            # Same summary as machine-readable JSON
 python3 runner.py --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
 python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
+
+`state/history.jsonl` is append-only per-task analytics: each `done`, `blocked`, or `retry_later` outcome adds one JSON line (`timestamp`, `project`, `task_id`, `source`, `branch`, `outcome`, `rounds`, `duration_sec`, `models_used`, `error`, `commit_msg`, `pushed`). The file is gitignored and survives proxy/runner restarts; `--stats` computes overall and per-project outcome counts, average rounds/duration, and first-pass approval rate (done tasks with `rounds == 1` / total done), skipping blank or corrupt lines.
 
 Queue items may include `"depends_on": ["other-task-id"]`. `runner.py` only pops a pending task once every listed dependency is `done` (in `state.json` `completed` or as a `"status": "done"` queue item); unmet, blocked, missing, or self-referential dependencies are skipped with a waiting log line, and `preview.py` prints `(waiting on: ...)` next to gated tasks. Queues that omit `depends_on` are unaffected.
 
