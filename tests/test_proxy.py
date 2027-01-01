@@ -17,13 +17,12 @@ os.environ.setdefault("TOKENROUTER_API_KEY", "test-key")
 os.environ.setdefault("OPENROUTER_API_KEY", "test-openrouter-key")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 # Isolate multi-account pool extras from the developer's real .env; individual
-# tests override these via mock.patch.dict.
-for _pool_var in (
-    "TOKENROUTER_API_KEY_2", "TOKENROUTER_API_KEY_3", "TOKENROUTER_API_KEYS",
-    "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3", "OPENROUTER_API_KEYS",
-    "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEYS",
-):
-    os.environ.setdefault(_pool_var, "")
+# tests override these via mock.patch.dict. _configured_keys() scans numbered
+# keys up to _20, so isolate every slot the pool can discover.
+for _pool_prefix in ("TOKENROUTER", "OPENROUTER", "GROQ"):
+    os.environ.setdefault(f"{_pool_prefix}_API_KEYS", "")
+    for _idx in range(2, 21):
+        os.environ.setdefault(f"{_pool_prefix}_API_KEY_{_idx}", "")
 
 try:
     import httpx  # noqa: E402
@@ -562,6 +561,59 @@ class _FakeStreamResponse:
         self.closed = True
 
 
+class _GatedStreamResponse(_FakeStreamResponse):
+    """Fake upstream stream that pauses after its first chunk until released."""
+
+    def __init__(
+        self,
+        status_code: int,
+        chunks: list[bytes],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code, chunks, headers)
+        self.gate = asyncio.Event()
+
+    async def aiter_bytes(self):
+        for index, chunk in enumerate(self._chunks):
+            if index == 1:
+                await self.gate.wait()
+            yield chunk
+
+
+class _FailingStreamResponse(_FakeStreamResponse):
+    def __init__(
+        self,
+        status_code: int,
+        chunks: list[bytes],
+        error: Exception,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code, chunks, headers)
+        self._error = error
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+        raise self._error
+
+
+class _StreamRequest:
+    method = "POST"
+    headers = {"content-type": "application/json", "accept": "text/event-stream"}
+
+    def __init__(self, stream: bool = True) -> None:
+        self._body = json.dumps(
+            {
+                "model": "deepseek/demo-free",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode()
+
+    async def body(self) -> bytes:
+        return self._body
+
+
 @unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
 class TestApiKeyPool(unittest.TestCase):
     def setUp(self) -> None:
@@ -796,6 +848,358 @@ class TestApiKeyPool(unittest.TestCase):
         self.assertEqual(tr["key_count"], 2)
         self.assertEqual([k["key"] for k in tr["keys"]], ["tes…-key", "sec…-two"])
         self.assertTrue(all("secret" not in k["key"] and "test-key" != k["key"] for k in tr["keys"]))
+
+
+@unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
+class TestProxyStreamingKeyLease(unittest.TestCase):
+    def setUp(self) -> None:
+        self._stats_snapshot = dict(proxy.stats)
+        self.addCleanup(self._restore_stats)
+        self._provider_stats_snapshot = {
+            name: {
+                "total_requests": p["total_requests"],
+                "total_success": p["total_success"],
+                "total_429": p["total_429"],
+                "model_cooldowns": dict(p.get("model_cooldowns") or {}),
+            }
+            for name, p in proxy.provider_stats.items()
+        }
+        self.addCleanup(self._restore_provider_stats)
+        self._orig_tokenrouter_key = proxy.PROVIDERS["tokenrouter"]["api_key"]
+        proxy.PROVIDERS["tokenrouter"]["api_key"] = "lease-test-key"
+        self.addCleanup(
+            proxy.PROVIDERS["tokenrouter"].__setitem__,
+            "api_key",
+            self._orig_tokenrouter_key,
+        )
+        pool_env = {f"TOKENROUTER_API_KEY_{i}": "" for i in range(2, 21)}
+        pool_env["TOKENROUTER_API_KEYS"] = ""
+        self._patches = [
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch.dict(os.environ, pool_env, clear=False),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        proxy.KEY_POOLS.clear()
+        proxy._KEY_CURSORS.clear()
+        self.addCleanup(proxy.KEY_POOLS.pop, "tokenrouter", None)
+        proxy.stats["in_flight"] = 0
+        proxy.stats["queued"] = 0
+
+    def _restore_stats(self) -> None:
+        proxy.stats.clear()
+        proxy.stats.update(self._stats_snapshot)
+
+    def _restore_provider_stats(self) -> None:
+        for name, snapshot in self._provider_stats_snapshot.items():
+            proxy.provider_stats[name] = {
+                "total_requests": snapshot["total_requests"],
+                "total_success": snapshot["total_success"],
+                "total_429": snapshot["total_429"],
+                "model_cooldowns": dict(snapshot["model_cooldowns"]),
+            }
+
+    def test_streaming_holds_key_lease_until_body_finishes(self) -> None:
+        async def scenario() -> None:
+            first = _GatedStreamResponse(
+                200,
+                [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+            second = _FakeStreamResponse(
+                200,
+                [b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+            sent: list[object] = []
+
+            async def fake_send(req, stream=False):
+                resp = first if not sent else second
+                sent.append(resp)
+                return resp
+
+            with (
+                mock.patch.object(
+                    proxy.client, "build_request", return_value=object()
+                ) as build_request,
+                mock.patch.object(proxy.client, "send", new=fake_send),
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                body_iter = resp.body_iterator
+                self.assertIn(b"choices", await body_iter.__anext__())
+
+                # While the first stream is paused mid-body the single key's
+                # lease is still held and /health reports it in-flight.
+                self.assertEqual(proxy.stats["in_flight"], 1)
+                health = json.loads((await proxy.health()).body)
+                self.assertEqual(health["in_flight"], 1)
+                keys_health = health["providers"]["tokenrouter"]["keys"]
+                self.assertEqual(len(keys_health), 1)
+                self.assertTrue(keys_health[0]["in_flight"])
+
+                # A second request for the same single key must wait rather
+                # than reaching upstream while the first stream is active.
+                second_task = asyncio.create_task(
+                    proxy._forward_to_provider(
+                        "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                    )
+                )
+                try:
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    self.assertFalse(second_task.done())
+                    self.assertEqual(len(sent), 1)
+                    self.assertEqual(build_request.call_count, 1)
+                    self.assertEqual(proxy.stats["queued"], 1)
+                    queued_health = json.loads((await proxy.health()).body)
+                    self.assertEqual(queued_health["in_flight"], 1)
+                    self.assertEqual(queued_health["queued"], 1)
+
+                    # Completing the first body releases the lease exactly
+                    # once and lets the queued second request start.
+                    first.gate.set()
+                    rest = [chunk async for chunk in body_iter]
+                    self.assertEqual(rest, [b"data: [DONE]\n\n"])
+                    self.assertEqual(proxy.stats["in_flight"], 0)
+                    self.assertFalse(
+                        proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                    )
+                    released_health = json.loads((await proxy.health()).body)
+                    self.assertEqual(released_health["in_flight"], 0)
+                    self.assertFalse(
+                        released_health["providers"]["tokenrouter"]["keys"][0]["in_flight"]
+                    )
+
+                    resp2 = await second_task
+                finally:
+                    if not second_task.done():
+                        second_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await second_task
+
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(build_request.call_count, 2)
+                self.assertEqual(proxy.stats["in_flight"], 1)
+                drained = [chunk async for chunk in resp2.body_iterator]
+                self.assertEqual(drained, [b"data: [DONE]\n\n"])
+                self.assertEqual(proxy.stats["in_flight"], 0)
+                self.assertFalse(
+                    proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                )
+                final_health = json.loads((await proxy.health()).body)
+                self.assertEqual(final_health["in_flight"], 0)
+                self.assertFalse(
+                    final_health["providers"]["tokenrouter"]["keys"][0]["in_flight"]
+                )
+
+        asyncio.run(scenario())
+
+    def test_streaming_releases_key_lease_on_upstream_error(self) -> None:
+        async def scenario() -> None:
+            fake = _FailingStreamResponse(
+                200,
+                [b'data: {"choices":[]}\n\n'],
+                httpx.ReadError("upstream stream broke"),
+                {"content-type": "text/event-stream"},
+            )
+
+            async def fake_send(req, stream=False):
+                return fake
+
+            with (
+                mock.patch.object(proxy.client, "build_request", return_value=object()),
+                mock.patch.object(proxy.client, "send", new=fake_send),
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                body_iter = resp.body_iterator
+                self.assertIn(b"choices", await body_iter.__anext__())
+                self.assertEqual(proxy.stats["in_flight"], 1)
+                with self.assertRaises(httpx.ReadError):
+                    await body_iter.__anext__()
+
+            self.assertTrue(fake.closed)
+            self.assertEqual(proxy.stats["in_flight"], 0)
+            self.assertFalse(
+                proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+            )
+            health = json.loads((await proxy.health()).body)
+            self.assertEqual(health["in_flight"], 0)
+            self.assertFalse(health["providers"]["tokenrouter"]["keys"][0]["in_flight"])
+
+        asyncio.run(scenario())
+
+    def test_streaming_releases_key_lease_on_cancellation(self) -> None:
+        async def scenario() -> None:
+            fake = _GatedStreamResponse(
+                200,
+                [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+
+            async def fake_send(req, stream=False):
+                return fake
+
+            with (
+                mock.patch.object(proxy.client, "build_request", return_value=object()),
+                mock.patch.object(proxy.client, "send", new=fake_send),
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                body_iter = resp.body_iterator
+                self.assertIn(b"choices", await body_iter.__anext__())
+                self.assertEqual(proxy.stats["in_flight"], 1)
+
+                async def consume() -> None:
+                    async for _ in body_iter:
+                        pass
+
+                consumer = asyncio.create_task(consume())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(consumer.done())
+                self.assertEqual(proxy.stats["in_flight"], 1)
+
+                consumer.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await consumer
+
+            self.assertTrue(fake.closed)
+            self.assertEqual(proxy.stats["in_flight"], 0)
+            self.assertFalse(
+                proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+            )
+            health = json.loads((await proxy.health()).body)
+            self.assertEqual(health["in_flight"], 0)
+            self.assertFalse(health["providers"]["tokenrouter"]["keys"][0]["in_flight"])
+
+        asyncio.run(scenario())
+
+
+    def test_streaming_aborted_before_first_body_chunk_releases_lease(self) -> None:
+        async def scenario() -> None:
+            first = _GatedStreamResponse(
+                200,
+                [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+            second = _FakeStreamResponse(
+                200,
+                [b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+            sent: list[object] = []
+
+            async def fake_send(req, stream=False):
+                resp = first if not sent else second
+                sent.append(resp)
+                return resp
+
+            async def receive():
+                await asyncio.sleep(3600)
+                return {"type": "http.disconnect"}
+
+            async def aborting_send(message):
+                raise OSError("client disconnected before first chunk")
+
+            with (
+                mock.patch.object(proxy.client, "build_request", return_value=object()),
+                mock.patch.object(proxy.client, "send", new=fake_send),
+                mock.patch.object(
+                    proxy, "record_usage", wraps=proxy.record_usage
+                ) as record,
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                self.assertEqual(proxy.stats["in_flight"], 1)
+                self.assertTrue(
+                    proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                )
+
+                # ASGI client goes away before the first body chunk is pulled
+                # (send fails while delivering http.response.start).
+                with self.assertRaises(Exception):
+                    await resp(
+                        {"type": "http", "asgi": {"spec_version": "2.4"}},
+                        receive,
+                        aborting_send,
+                    )
+
+                # Cleanup ran exactly once even though the body generator was
+                # never entered.
+                self.assertTrue(first.closed)
+                self.assertEqual(proxy.stats["in_flight"], 0)
+                self.assertEqual(record.call_count, 1)
+                self.assertFalse(
+                    proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                )
+                health = json.loads((await proxy.health()).body)
+                self.assertEqual(health["in_flight"], 0)
+                self.assertFalse(
+                    health["providers"]["tokenrouter"]["keys"][0]["in_flight"]
+                )
+
+                # Repeated close is idempotent (no double release / underflow).
+                await resp.aclose()
+                self.assertEqual(proxy.stats["in_flight"], 0)
+                self.assertEqual(record.call_count, 1)
+
+                # A subsequent request for the same single key proceeds.
+                resp2 = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                drained = [chunk async for chunk in resp2.body_iterator]
+                self.assertEqual(drained, [b"data: [DONE]\n\n"])
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(proxy.stats["in_flight"], 0)
+                self.assertFalse(
+                    proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                )
+
+        asyncio.run(scenario())
+
+    def test_streaming_closed_unstarted_body_iterator_releases_lease(self) -> None:
+        async def scenario() -> None:
+            fake = _GatedStreamResponse(
+                200,
+                [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"],
+                {"content-type": "text/event-stream"},
+            )
+
+            async def fake_send(req, stream=False):
+                return fake
+
+            with (
+                mock.patch.object(proxy.client, "build_request", return_value=object()),
+                mock.patch.object(proxy.client, "send", new=fake_send),
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=True)
+                )
+                self.assertEqual(proxy.stats["in_flight"], 1)
+                self.assertTrue(
+                    proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+                )
+
+                # Close the body iterator without ever pulling a chunk.
+                await resp.body_iterator.aclose()
+
+            self.assertTrue(fake.closed)
+            self.assertEqual(proxy.stats["in_flight"], 0)
+            self.assertFalse(
+                proxy.KEY_POOLS["tokenrouter"]["lease-test-key"]["lock"].locked()
+            )
+            health = json.loads((await proxy.health()).body)
+            self.assertEqual(health["in_flight"], 0)
+            self.assertFalse(health["providers"]["tokenrouter"]["keys"][0]["in_flight"])
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

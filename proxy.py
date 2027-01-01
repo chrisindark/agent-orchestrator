@@ -17,6 +17,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import os
@@ -329,6 +330,113 @@ stats: dict[str, Any] = {
 }
 
 
+class KeyLease:
+    """Owning handle for an acquired per-account key lock.
+
+    Pairs the serialization lock with the proxy-wide ``in_flight`` counter.
+    Streaming responses own this lease for the full response lifecycle so the
+    key stays reserved (and counted in-flight) until the stream finishes,
+    errors, is aborted before its first chunk, or the client disconnects.
+    ``release`` is idempotent for exactly-once cleanup.
+    """
+
+    def __init__(self, ks: dict[str, Any]) -> None:
+        self.ks = ks
+        self.released = False
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        stats["in_flight"] -= 1
+        self.ks["lock"].release()
+
+
+class _FinalizeOnCloseStream:
+    """Async iterator wrapper that runs a finalizer on exhaustion/close.
+
+    Wraps the body generator so closing an unstarted iterator (or one retired
+    before its first chunk) still triggers finalization, unlike a generator's
+    own ``finally`` which only runs once its body has been entered.
+    """
+
+    def __init__(self, inner: Any, finalize: Any) -> None:
+        self._inner = inner
+        self._finalize = finalize
+
+    def __aiter__(self) -> "_FinalizeOnCloseStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            return await self._inner.__anext__()
+        except StopAsyncIteration:
+            await self._finalize()
+            raise
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._finalize()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            aclose = getattr(self._inner, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        finally:
+            await self._finalize()
+
+
+class LeasedStreamingResponse(StreamingResponse):
+    """StreamingResponse that owns a key lease for the full body lifecycle.
+
+    Guarantees the lease, upstream connection close, and usage accounting are
+    finalized exactly once whether the stream completes, fails upstream, is
+    cancelled mid-body, aborts before headers/first chunk, or is closed while
+    unstarted. That makes the response wrapper, not the body generator, the
+    single owner of cleanup.
+    """
+
+    def __init__(
+        self,
+        content: Any,
+        *,
+        lease: KeyLease,
+        on_finalize: Any,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        self._lease = lease
+        self._on_finalize = on_finalize
+        self._finalized = False
+        self._stream = _FinalizeOnCloseStream(content, self.finalize)
+        super().__init__(
+            self._stream,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+
+    async def finalize(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        try:
+            await self._on_finalize()
+        finally:
+            self._lease.release()
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.aclose()
+
+
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -608,191 +716,201 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         task_ctx = f"task={task_id} " if task_id else ""
         stats["queued"] += 1
         dequeued = False
+        lease_handed_off = False
         try:
-            async with ks["lock"]:
+            await ks["lock"].acquire()
+            lease = KeyLease(ks)
+            try:
                 stats["queued"] -= 1
                 dequeued = True
                 stats["in_flight"] += 1
                 ks["requests"] += 1
                 headers["Authorization"] = f"Bearer {ks['key']}"
-                try:
-                    elapsed = time.monotonic() - ks["last_request_at"]
-                    if elapsed < MIN_INTERVAL_SEC:
-                        await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
-                    ks["last_request_at"] = time.monotonic()
-                    print(
-                        f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
-                        f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
-                        flush=True,
+                elapsed = time.monotonic() - ks["last_request_at"]
+                if elapsed < MIN_INTERVAL_SEC:
+                    await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
+                ks["last_request_at"] = time.monotonic()
+                print(
+                    f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
+                    f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
+                    flush=True,
+                )
+
+                if is_stream:
+                    req = client.build_request(
+                        request.method, url, headers=headers, content=body
                     )
+                    resp = await client.send(req, stream=True)
+                    stats["last_status"] = resp.status_code
 
-                    if is_stream:
-                        req = client.build_request(
-                            request.method, url, headers=headers, content=body
-                        )
-                        resp = await client.send(req, stream=True)
-                        stats["last_status"] = resp.status_code
-
-                        if resp.status_code not in RETRYABLE_STATUS:
-                            if 200 <= resp.status_code < 300:
-                                stats["total_success"] += 1
-                                pstats["total_success"] += 1
-                                ks["success"] += 1
-                                stats["consecutive_retries"] = 0
-                                stats["last_error"] = None
-                            else:
-                                err_body = await resp.aread()
-                                stats["last_error"] = err_body[:300].decode("utf-8", errors="replace")
-                                resp_headers = clean_headers(resp.headers)
-                                media = resp.headers.get("content-type", "application/json")
-                                status_code = resp.status_code
-                                await resp.aclose()
-                                return Response(content=err_body, status_code=status_code, headers=resp_headers, media_type=media)
-
+                    if resp.status_code not in RETRYABLE_STATUS:
+                        if 200 <= resp.status_code < 300:
+                            stats["total_success"] += 1
+                            pstats["total_success"] += 1
+                            ks["success"] += 1
+                            stats["consecutive_retries"] = 0
+                            stats["last_error"] = None
+                        else:
+                            err_body = await resp.aread()
+                            stats["last_error"] = err_body[:300].decode("utf-8", errors="replace")
                             resp_headers = clean_headers(resp.headers)
-                            media = resp.headers.get("content-type", "text/event-stream")
+                            media = resp.headers.get("content-type", "application/json")
                             status_code = resp.status_code
+                            await resp.aclose()
+                            return Response(content=err_body, status_code=status_code, headers=resp_headers, media_type=media)
 
-                            async def gen():
-                                pending = b""
-                                last_usage: dict[str, int] | None = None
-                                last_usage_keys: list[str] | None = None
-                                try:
-                                    async for chunk in resp.aiter_bytes():
-                                        if chunk:
-                                            pending += chunk
-                                            while b"\n" in pending:
-                                                line, pending = pending.split(b"\n", 1)
-                                                line = line.strip()
-                                                if line.startswith(b"data:") and b'"usage"' in line:
-                                                    raw = line[5:].strip()
-                                                    if raw and raw != b"[DONE]":
-                                                        try:
-                                                            parsed, keys = extract_usage(json.loads(raw))
-                                                            if parsed:
-                                                                last_usage, last_usage_keys = parsed, keys
-                                                        except Exception:
-                                                            pass
-                                        yield chunk
-                                    if pending.strip().startswith(b"data:") and b'"usage"' in pending:
-                                        raw = pending.strip()[5:].strip()
-                                        if raw and raw != b"[DONE]":
-                                            try:
-                                                parsed, keys = extract_usage(json.loads(raw))
-                                                if parsed:
-                                                    last_usage, last_usage_keys = parsed, keys
-                                            except Exception:
-                                                pass
-                                finally:
-                                    await resp.aclose()
-                                    record_usage(
-                                        model,
-                                        f"{provider}/{path}" if provider != "tokenrouter" else path,
-                                        status_code,
-                                        True,
-                                        time.monotonic() - req_started,
-                                        last_usage,
-                                        last_usage_keys,
-                                        key_tag=key_tag,
-                                        task_id=task_id,
-                                    )
-
-                            return StreamingResponse(
-                                gen(),
-                                status_code=status_code,
-                                headers=resp_headers,
-                                media_type=media,
-                            )
-
-                        err_bytes = await resp.aread()
-                        err_preview = err_bytes[:300].decode("utf-8", errors="replace")
-                        retry_after = resp.headers.get("retry-after")
+                        resp_headers = clean_headers(resp.headers)
+                        media = resp.headers.get("content-type", "text/event-stream")
                         status_code = resp.status_code
-                        await resp.aclose()
-                        if status_code == 429:
-                            pstats["total_429"] += 1
-                            attempt_had_429 = True
-                            ks["rate_limited"] += 1
-                            if pcfg["fail_fast_429"]:
-                                exhausted = fail_fast_429_response(
-                                    provider,
-                                    pcfg,
-                                    pstats,
-                                    model,
-                                    ks,
-                                    retry_after,
-                                    err_preview,
-                                    task_ctx,
-                                    key_tag,
-                                )
-                                if exhausted is not None:
-                                    return exhausted
-                        wait = compute_wait(attempt, retry_after)
-                        status_note = f"HTTP {status_code}: {err_preview}"
-                    else:
-                        resp = await client.request(
-                            request.method, url, headers=headers, content=body
-                        )
-                        stats["last_status"] = resp.status_code
+                        stream_state: dict[str, Any] = {"usage": None, "usage_keys": None}
 
-                        if resp.status_code not in RETRYABLE_STATUS:
-                            if 200 <= resp.status_code < 300:
-                                stats["total_success"] += 1
-                                pstats["total_success"] += 1
-                                ks["success"] += 1
-                                stats["consecutive_retries"] = 0
-                                stats["last_error"] = None
-                                parsed_usage: dict[str, int] | None = None
-                                parsed_keys: list[str] | None = None
-                                if "json" in resp.headers.get("content-type", "").lower():
+                        async def gen():
+                            pending = b""
+                            async for chunk in resp.aiter_bytes():
+                                if chunk:
+                                    pending += chunk
+                                    while b"\n" in pending:
+                                        line, pending = pending.split(b"\n", 1)
+                                        line = line.strip()
+                                        if line.startswith(b"data:") and b'"usage"' in line:
+                                            raw = line[5:].strip()
+                                            if raw and raw != b"[DONE]":
+                                                try:
+                                                    parsed, keys = extract_usage(json.loads(raw))
+                                                    if parsed:
+                                                        stream_state["usage"] = parsed
+                                                        stream_state["usage_keys"] = keys
+                                                except Exception:
+                                                    pass
+                                yield chunk
+                            if pending.strip().startswith(b"data:") and b'"usage"' in pending:
+                                raw = pending.strip()[5:].strip()
+                                if raw and raw != b"[DONE]":
                                     try:
-                                        parsed_usage, parsed_keys = extract_usage(resp.json())
+                                        parsed, keys = extract_usage(json.loads(raw))
+                                        if parsed:
+                                            stream_state["usage"] = parsed
+                                            stream_state["usage_keys"] = keys
                                     except Exception:
-                                        parsed_usage, parsed_keys = None, None
+                                        pass
+
+                        async def finalize_stream() -> None:
+                            try:
+                                await resp.aclose()
+                            finally:
                                 record_usage(
                                     model,
                                     f"{provider}/{path}" if provider != "tokenrouter" else path,
-                                    resp.status_code,
-                                    False,
+                                    status_code,
+                                    True,
                                     time.monotonic() - req_started,
-                                    parsed_usage,
-                                    parsed_keys,
+                                    stream_state["usage"],
+                                    stream_state["usage_keys"],
                                     key_tag=key_tag,
                                     task_id=task_id,
                                 )
-                            else:
-                                stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
-                            return Response(
-                                content=resp.content,
-                                status_code=resp.status_code,
-                                headers=clean_headers(resp.headers),
-                                media_type=resp.headers.get("content-type"),
-                            )
 
-                        err_preview = resp.content[:300].decode("utf-8", errors="replace")
-                        retry_after = resp.headers.get("retry-after")
-                        if resp.status_code == 429:
-                            pstats["total_429"] += 1
-                            attempt_had_429 = True
-                            ks["rate_limited"] += 1
-                            if pcfg["fail_fast_429"]:
-                                exhausted = fail_fast_429_response(
-                                    provider,
-                                    pcfg,
-                                    pstats,
-                                    model,
-                                    ks,
-                                    retry_after,
-                                    err_preview,
-                                    task_ctx,
-                                    key_tag,
-                                )
-                                if exhausted is not None:
-                                    return exhausted
-                        wait = compute_wait(attempt, retry_after)
-                        status_note = f"HTTP {resp.status_code}: {err_preview}"
-                finally:
-                    stats["in_flight"] -= 1
+                        response = LeasedStreamingResponse(
+                            gen(),
+                            lease=lease,
+                            on_finalize=finalize_stream,
+                            status_code=status_code,
+                            headers=resp_headers,
+                            media_type=media,
+                        )
+                        lease_handed_off = True
+                        return response
+
+                    err_bytes = await resp.aread()
+                    err_preview = err_bytes[:300].decode("utf-8", errors="replace")
+                    retry_after = resp.headers.get("retry-after")
+                    status_code = resp.status_code
+                    await resp.aclose()
+                    if status_code == 429:
+                        pstats["total_429"] += 1
+                        attempt_had_429 = True
+                        ks["rate_limited"] += 1
+                        if pcfg["fail_fast_429"]:
+                            exhausted = fail_fast_429_response(
+                                provider,
+                                pcfg,
+                                pstats,
+                                model,
+                                ks,
+                                retry_after,
+                                err_preview,
+                                task_ctx,
+                                key_tag,
+                            )
+                            if exhausted is not None:
+                                return exhausted
+                    wait = compute_wait(attempt, retry_after)
+                    status_note = f"HTTP {status_code}: {err_preview}"
+                else:
+                    resp = await client.request(
+                        request.method, url, headers=headers, content=body
+                    )
+                    stats["last_status"] = resp.status_code
+
+                    if resp.status_code not in RETRYABLE_STATUS:
+                        if 200 <= resp.status_code < 300:
+                            stats["total_success"] += 1
+                            pstats["total_success"] += 1
+                            ks["success"] += 1
+                            stats["consecutive_retries"] = 0
+                            stats["last_error"] = None
+                            parsed_usage: dict[str, int] | None = None
+                            parsed_keys: list[str] | None = None
+                            if "json" in resp.headers.get("content-type", "").lower():
+                                try:
+                                    parsed_usage, parsed_keys = extract_usage(resp.json())
+                                except Exception:
+                                    parsed_usage, parsed_keys = None, None
+                            record_usage(
+                                model,
+                                f"{provider}/{path}" if provider != "tokenrouter" else path,
+                                resp.status_code,
+                                False,
+                                time.monotonic() - req_started,
+                                parsed_usage,
+                                parsed_keys,
+                                key_tag=key_tag,
+                                task_id=task_id,
+                            )
+                        else:
+                            stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
+                        return Response(
+                            content=resp.content,
+                            status_code=resp.status_code,
+                            headers=clean_headers(resp.headers),
+                            media_type=resp.headers.get("content-type"),
+                        )
+
+                    err_preview = resp.content[:300].decode("utf-8", errors="replace")
+                    retry_after = resp.headers.get("retry-after")
+                    if resp.status_code == 429:
+                        pstats["total_429"] += 1
+                        attempt_had_429 = True
+                        ks["rate_limited"] += 1
+                        if pcfg["fail_fast_429"]:
+                            exhausted = fail_fast_429_response(
+                                provider,
+                                pcfg,
+                                pstats,
+                                model,
+                                ks,
+                                retry_after,
+                                err_preview,
+                                task_ctx,
+                                key_tag,
+                            )
+                            if exhausted is not None:
+                                return exhausted
+                    wait = compute_wait(attempt, retry_after)
+                    status_note = f"HTTP {resp.status_code}: {err_preview}"
+            finally:
+                if not lease_handed_off:
+                    lease.release()
         except httpx.HTTPError as exc:
             wait = compute_wait(attempt, None)
             status_note = f"{type(exc).__name__}: {exc}"
