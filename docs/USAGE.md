@@ -38,7 +38,7 @@ cp projects.example.json projects.json
 
 # 5. Create a queue file for an enabled project
 cp queues/_template.json queues/my-project.json
-# Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch")
+# Edit queues/my-project.json with your pending tasks (optional per-task "branch"/"base_branch"/"depends_on")
 
 # 6. Sanity-check without calling any LLM
 python3 preview.py
@@ -81,14 +81,42 @@ python3 runner.py --max-tasks 5                             # Stop cleanly after
 python3 runner.py --prune-logs                              # Delete expired step logs/patches and exit
 python3 runner.py --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
 python3 runner.py --stats --json                            # Same summary as machine-readable JSON
+python3 runner.py --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
 python3 runner.py --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
 
 `state/history.jsonl` is append-only per-task analytics: each `done`, `blocked`, or `retry_later` outcome adds one JSON line (`timestamp`, `project`, `task_id`, `source`, `branch`, `outcome`, `rounds`, `duration_sec`, `models_used`, `error`, `commit_msg`, `pushed`). The file is gitignored and survives proxy/runner restarts; `--stats` computes overall and per-project outcome counts, average rounds/duration, and first-pass approval rate (done tasks with `rounds == 1` / total done), skipping blank or corrupt lines.
 
+Queue items may include `"depends_on": ["other-task-id"]`. `runner.py` only pops a pending task once every listed dependency is `done` (in `state.json` `completed` or as a `"status": "done"` queue item); unmet, blocked, missing, or self-referential dependencies are skipped with a waiting log line, and `preview.py` prints `(waiting on: ...)` next to gated tasks. Queues that omit `depends_on` are unaffected.
+
+`--requeue TASK_ID` (always with `--project NAME`) resets a `blocked` or `in_progress` queue item back to `pending`, preserves its prior error as `previous_error`, removes the task ID from the project's state `blocked` list, and exits 0 without starting the proxy or calling any LLM. It exits non-zero if the project or task ID is not found.
+
 ### Maintenance & Disk Cleanup
 
-`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting. To prune OpenCode's own local cache/worktrees manually:
+`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting.
+
+#### `cleanup.sh` — Manual maintenance (dry-run by default)
+
+`cleanup.sh` is a manual maintenance script at the repo root. It changes **nothing** unless `--apply` is passed:
+
+```bash
+./cleanup.sh                                  # dry-run everything (default, --days 14)
+./cleanup.sh --apply                          # prune logs, archive old done queue items, clean OpenCode data
+./cleanup.sh --days 30                        # change the age threshold
+./cleanup.sh --apply --skip-opencode --skip-audit
+./cleanup.sh --help
+```
+
+Sections:
+
+1. **Orchestrator logs:** dry-run lists expired per-step `*.log`/`*.patch` files in `logs/` older than `--days` while preserving `runner.log*`, `proxy.log*`, and `watchdog.log*`. With `--apply` it runs `python3 runner.py --prune-logs` (which uses `log_retention_days` from config).
+2. **Queue archiving:** moves `status == "done"` items whose `updated_at` is older than `--days` from `queues/<project>.json` into `queues/archive/<project>.json` atomically (unique temp file + `os.replace`, deduplicated by `task_id`). `pending`, `in_progress`, and `blocked` items are never moved, `_template.json` is skipped, and `state/state.json` is never modified.
+3. **OpenCode data:** inspects `~/.local/share/opencode/{log,shell,snapshot,worktree}` (or `--opencode-dir PATH`) for entries older than `--days`. If any `opencode` process is running (`pgrep -f opencode`), destructive cleanup is skipped with a clear warning. `opencode.db` is **never** deleted or modified; the script prints its size and reminds you to stop the OpenCode service before manually vacuuming it.
+4. **Repo hygiene report (always report-only):** for enabled repos in `projects.json`, lists leftover `ao-interrupted-*`/`ao-blocked-*` git stash entries and non-default local branches (skipping `main`, `master`, `staging`, `production`, `prod`, and the repo's configured branch). It never drops stashes or deletes branches.
+
+Flags: `--apply`, `--dry-run` (default), `--days N` (default `14`), `--skip-logs`, `--skip-archive`, `--skip-opencode`, `--skip-audit`, `--opencode-dir PATH`, `--queues-dir PATH`, `--help`.
+
+For manual OpenCode cleanup of its own local cache/worktrees when no opencode run is active:
 
 ```bash
 du -sh ~/.local/share/opencode/*
@@ -132,7 +160,7 @@ Usually called automatically by `runner.py`, but runnable directly:
 - **`SKIP: working tree is dirty`:** Commit or stash manual edits in the target repo before running `runner.py`.
 - **`SKIP: on branch 'X', expected 'staging'`:** Switch the repo to `staging` (or update `"branch"` in `projects.json`).
 - **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.; `.env.example`/`.env.sample`/`.env.template` are exempt) or secret regex matches, or resolve rebase conflicts manually in the target repo.
-- **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons.
+- **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons. After fixing or deciding to retry, run `python3 runner.py --project <name> --requeue <task_id>`.
 - **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
 - **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.
 - **Re-running a previously completed/blocked `task_id`:** Remove its entry from `completed`/`blocked` in `state/state.json` or give the queue item a new `task_id`.
