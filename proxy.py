@@ -73,9 +73,29 @@ if not any(p["api_key"] for p in PROVIDERS.values()):
     )
 
 provider_stats: dict[str, dict[str, Any]] = {
-    name: {"total_requests": 0, "total_success": 0, "total_429": 0, "cooldown_until": 0.0}
+    name: {"total_requests": 0, "total_success": 0, "total_429": 0, "model_cooldowns": {}}
     for name in PROVIDERS
 }
+
+
+def _model_cooldown_remaining(pstats: dict[str, Any], model: str | None) -> float:
+    until = (pstats.get("model_cooldowns") or {}).get(model or "", 0.0)
+    try:
+        return max(0.0, float(until) - time.monotonic())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _provider_cooldown_remaining(pstats: dict[str, Any]) -> float:
+    """Longest active per-model cooldown (back-compat summary for /health)."""
+    now = time.monotonic()
+    remaining = 0.0
+    for until in (pstats.get("model_cooldowns") or {}).values():
+        try:
+            remaining = max(remaining, float(until) - now)
+        except (TypeError, ValueError):
+            continue
+    return max(0.0, remaining)
 
 app = FastAPI(title="TokenRouter Queue Proxy")
 lock = asyncio.Lock()
@@ -244,18 +264,24 @@ def clean_headers(headers: httpx.Headers) -> dict[str, str]:
 @app.get("/health")
 async def health():
     now_mono = time.monotonic()
-    providers_health = {
-        name: {
-            "configured": bool(p["api_key"]),
-            "upstream": p["upstream"],
-            "fail_fast_429": p["fail_fast_429"],
-            "cooldown_remaining_sec": round(max(0.0, provider_stats[name]["cooldown_until"] - now_mono), 1),
-            "total_requests": provider_stats[name]["total_requests"],
-            "total_success": provider_stats[name]["total_success"],
-            "total_429": provider_stats[name]["total_429"],
+    providers_health = {}
+    for name, pcfg in PROVIDERS.items():
+        pstats = provider_stats[name]
+        model_cooldowns = {
+            model: round(float(until) - now_mono, 1)
+            for model, until in (pstats.get("model_cooldowns") or {}).items()
+            if float(until) > now_mono
         }
-        for name, p in PROVIDERS.items()
-    }
+        providers_health[name] = {
+            "configured": bool(pcfg["api_key"]),
+            "upstream": pcfg["upstream"],
+            "fail_fast_429": pcfg["fail_fast_429"],
+            "cooldown_remaining_sec": round(_provider_cooldown_remaining(pstats), 1),
+            "model_cooldowns": model_cooldowns,
+            "total_requests": pstats["total_requests"],
+            "total_success": pstats["total_success"],
+            "total_429": pstats["total_429"],
+        }
     return JSONResponse(
         {
             "ok": True,
@@ -296,19 +322,6 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         )
 
     pstats = provider_stats[provider]
-    now_mono = time.monotonic()
-    if pcfg["fail_fast_429"] and pstats["cooldown_until"] > now_mono:
-        rem = int(round(pstats["cooldown_until"] - now_mono))
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(max(1, rem))},
-            content={
-                "error": {
-                    "message": f"Provider '{provider}' is in hard-429 cooldown ({rem}s remaining).",
-                    "type": "proxy_provider_cooldown",
-                }
-            },
-        )
 
     body = await request.body()
     is_stream, model, tool_names = parse_request_meta(body)
@@ -330,6 +343,23 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 }
             },
         )
+
+    # Per-model fail-fast cooldown: a 429 on one model must not block sibling
+    # models on the same provider (e.g. other OpenRouter free models).
+    if pcfg["fail_fast_429"] and model:
+        rem = _model_cooldown_remaining(pstats, model)
+        if rem > 0:
+            rem_s = int(round(rem))
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(max(1, rem_s))},
+                content={
+                    "error": {
+                        "message": f"Provider '{provider}' model '{model}' is in hard-429 cooldown ({rem_s}s remaining).",
+                        "type": "proxy_provider_cooldown",
+                    }
+                },
+            )
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -442,7 +472,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             pstats["total_429"] += 1
                             if pcfg["fail_fast_429"]:
                                 cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats["cooldown_until"] = time.monotonic() + cooldown
+                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
                                 stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
                                 print(
                                     f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
@@ -453,7 +483,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                     headers={"Retry-After": str(int(round(cooldown)))},
                                     content={
                                         "error": {
-                                            "message": f"Provider '{provider}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
+                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
                                             "type": "proxy_provider_cooldown",
                                         }
                                     },
@@ -503,7 +533,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             pstats["total_429"] += 1
                             if pcfg["fail_fast_429"]:
                                 cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats["cooldown_until"] = time.monotonic() + cooldown
+                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
                                 stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
                                 print(
                                     f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
@@ -514,7 +544,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                     headers={"Retry-After": str(int(round(cooldown)))},
                                     content={
                                         "error": {
-                                            "message": f"Provider '{provider}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
+                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
                                             "type": "proxy_provider_cooldown",
                                         }
                                     },

@@ -97,6 +97,8 @@ def fmt_task(
     title = task.get("title", tid)
     branch = task.get("branch")
     br_tag = f" [branch:{branch}]" if branch else ""
+    tier = task.get("tier")
+    tier_tag = f" [tier:{tier}]" if tier else ""
     waiting_tag = ""
     waiting: list[str] = []
     if status == "pending":
@@ -110,7 +112,7 @@ def fmt_task(
         if next_eligible and status == "pending" and not waiting
         else f"  #{idx + 1} "
     )
-    return f"    {marker} [{status}]{br_tag} {tid}: {title}{waiting_tag}"
+    return f"    {marker} [{status}]{br_tag}{tier_tag} {tid}: {title}{waiting_tag}"
 
 
 def main() -> int:

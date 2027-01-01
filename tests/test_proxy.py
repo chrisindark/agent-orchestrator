@@ -157,7 +157,7 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
                 "total_requests": 0,
                 "total_success": 0,
                 "total_429": 0,
-                "cooldown_until": 0.0,
+                "model_cooldowns": {},
             }
         # Never sleep for spacing in tests and keep cooldown timestamps sane.
         self._patches = [
@@ -265,7 +265,10 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
             self.assertEqual(proxy.provider_stats["openrouter"]["total_429"], 1)
             self.assertGreater(
-                proxy.provider_stats["openrouter"]["cooldown_until"], time.monotonic()
+                proxy.provider_stats["openrouter"]["model_cooldowns"][
+                    "meta-llama/llama-3.3-70b-instruct:free"
+                ],
+                time.monotonic(),
             )
             self.assertEqual(wrapped.call_count, 1)
 
@@ -278,6 +281,39 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(resp2.json()["error"]["type"], "proxy_provider_cooldown")
             self.assertIn("hard-429 cooldown", resp2.json()["error"]["message"])
             self.assertEqual(wrapped.call_count, 1)
+
+    def test_openrouter_cooldown_is_per_model_not_per_provider(self) -> None:
+        upstream_429 = httpx.Response(
+            429,
+            headers={"retry-after": "30"},
+            json={"error": {"message": "rate limited"}},
+        )
+        with mock.patch.object(
+            proxy.client,
+            "request",
+            new=mock.AsyncMock(side_effect=[upstream_429, self._ok_response()]),
+        ) as wrapped:
+            resp = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+            self.assertEqual(resp.status_code, 429)
+
+            # A sibling model on the same provider still reaches upstream.
+            resp2 = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            )
+            self.assertEqual(resp2.status_code, 200)
+            self.assertEqual(wrapped.call_count, 2)
+
+            # The cooled-down model stays blocked locally.
+            resp3 = self._post(
+                "/providers/openrouter/v1/chat/completions",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            )
+            self.assertEqual(resp3.status_code, 429)
+            self.assertEqual(wrapped.call_count, 2)
 
     def test_groq_fail_fast_429_uses_default_cooldown(self) -> None:
         with (
@@ -298,7 +334,8 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(resp.headers.get("Retry-After"), "123")
             self.assertEqual(resp.json()["error"]["type"], "proxy_provider_cooldown")
             self.assertGreaterEqual(
-                proxy.provider_stats["groq"]["cooldown_until"], before + 120.0
+                proxy.provider_stats["groq"]["model_cooldowns"]["llama3-8b-8192"],
+                before + 120.0,
             )
             self.assertEqual(wrapped.call_count, 1)
 
@@ -328,7 +365,7 @@ class TestProxyRoutingAndCooldowns(unittest.TestCase):
             self.assertEqual(resp.status_code, 503)
             self.assertEqual(resp.json()["error"]["type"], "proxy_max_attempts")
             self.assertEqual(proxy.provider_stats["tokenrouter"]["total_429"], 1)
-            self.assertEqual(proxy.provider_stats["tokenrouter"]["cooldown_until"], 0.0)
+            self.assertEqual(proxy.provider_stats["tokenrouter"]["model_cooldowns"], {})
             self.assertEqual(wrapped.call_count, 1)
 
     def test_unknown_and_unconfigured_provider(self) -> None:

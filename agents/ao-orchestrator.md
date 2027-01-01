@@ -36,12 +36,15 @@ Inspect (be token-efficient — aim for <= 6 tool calls, avoid dumping whole fil
 
 Pick ONE small, concrete, independently verifiable engineering task (bug fix, missing unit test, incomplete roadmap item, typecheck/lint fix, or small feature slice) that fits inside a single focused commit on the target branch.
 
+Classify the task with `"tier"`: use `"architecture"` for architectural, refactoring, or core-logic changes (these are routed only to the strongest models and pause instead of falling back to smaller ones), and `"small"` for boilerplate, tests, formatting, and simple bug fixes (safe to spill over to smaller fallback models).
+
 Output **ONLY** a single raw valid JSON object (no markdown fences, no commentary before or after, escape all newlines inside strings as `\n`):
 {
   "action": "TASK",
   "task_id": "short-kebab-id",
   "title": "concise imperative title",
   "rationale": "why this is the best next task",
+  "tier": "architecture|small",
   "files_to_check": ["path/a", "path/b"],
   "instructions": "exact, unambiguous implementation instructions for the Coder",
   "acceptance_criteria": ["criterion 1", "criterion 2"],
