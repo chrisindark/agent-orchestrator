@@ -11,7 +11,7 @@ Usage: ./status.sh [--help]
 
 Takes no arguments. Prints, in order:
   1. Proxy health (GET /health on 127.0.0.1:$PROXY_PORT, default 47821).
-  2. Process state for proxy/watchdog PID files (RUNNING/STOPPED).
+  2. Process state for watchdog/proxy/runner (PID files and/or actual processes).
   3. Per-project state from state/state.json (last status, active task,
      completed/blocked counts) and daily model-call usage.
   4. Repo hygiene audit (preview.py --hygiene: leftover ao stashes/branches).
@@ -50,13 +50,31 @@ else
 fi
 
 echo "=== PROCESSES ==="
-for name in proxy watchdog; do
-  if [[ -f "$DIR/$name.pid" ]] && kill -0 "$(cat "$DIR/$name.pid")" 2>/dev/null; then
-    echo "$name: RUNNING (PID $(cat "$DIR/$name.pid"))"
-  else
-    echo "$name: STOPPED"
-  fi
-done
+if [[ -f "$DIR/watchdog.pid" ]] && kill -0 "$(cat "$DIR/watchdog.pid" 2>/dev/null)" 2>/dev/null; then
+  echo "watchdog: RUNNING (PID $(cat "$DIR/watchdog.pid"))"
+else
+  echo "watchdog: STOPPED"
+fi
+
+PROXY_PIDS="$(pgrep -f "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)" 2>/dev/null | sort -u || true)"
+if [[ -n "$PROXY_PIDS" ]]; then
+  echo "proxy: RUNNING (PID $(echo "$PROXY_PIDS" | head -1))"
+else
+  echo "proxy: STOPPED"
+fi
+
+RUNNER_PIDS="$(
+  {
+    pgrep -f "${DIR}/runner\.py" 2>/dev/null || true
+    pgrep -f '^\./runner\.sh$' 2>/dev/null || true
+    pgrep -f "^${DIR}/runner\.sh$" 2>/dev/null || true
+  } | sort -u
+)"
+if [[ -n "$RUNNER_PIDS" ]]; then
+  echo "runner: RUNNING (PID $(echo "$RUNNER_PIDS" | head -1))"
+else
+  echo "runner: STOPPED"
+fi
 
 echo "=== PROJECT STATE ==="
 if [[ -f "$DIR/state/state.json" ]]; then

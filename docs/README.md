@@ -8,6 +8,7 @@ This directory is the detailed reference for Agent Orchestrator (TokenRouter Orc
 | [CONFIGURATION.md](CONFIGURATION.md) | Complete reference for `.env` / environment variables, `projects.json`, `queues/<project>.json`, and `GET /health`. |
 | [USAGE.md](USAGE.md) | Prerequisites, first-time setup, CLI reference (`start.sh`/`stop.sh`/`status.sh`, `preview.sh`, `plan.sh`, `runner.sh`, `logs.sh`, `cleanup.sh` — every script supports `-h`/`--help`), solo-dev workflow, and troubleshooting. |
 | [limitations.md](limitations.md) | Intentional boundaries, operational caveats, and known gaps. |
+| [../ROADMAP.md](../ROADMAP.md) | Planned development work and safeguards already in place. |
 | [adr/README.md](adr/README.md) | Architectural Decision Records explaining the proxy, queue-only default, manual discovery, and safety guardrails. |
 
 ## Fast Orientation
