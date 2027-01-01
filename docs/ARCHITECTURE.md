@@ -1,13 +1,13 @@
 # Architecture
 
-Agent Orchestrator is a local, single-host automation loop that executes queued coding tasks sequentially across one or more git repositories on each repo's `staging` branch. It pairs a persistent Python runner with a serialized local OpenAI-compatible retry proxy so free-tier rate limits (`HTTP 429`) wait patiently instead of aborting work.
+Agent Orchestrator is a local, single-host automation loop that executes queued coding tasks across one or more git repositories on each repo's `staging` branch. By default (`max_parallel_repos: 1`) it processes one repo/task at a time; setting `max_parallel_repos > 1` (or `0` for all enabled) runs one FIFO worker per repo so multiple repos progress in parallel while tasks inside each repo stay strictly serial. It pairs a persistent Python runner with a serialized local OpenAI-compatible retry proxy so free-tier rate limits (`HTTP 429`) wait patiently instead of aborting work.
 
 ## System Components
 
 | Component | Role |
 | :--- | :--- |
 | `proxy.py` | Local FastAPI OpenAI-compatible proxy (`http://127.0.0.1:47821/v1`). Serializes upstream calls via `asyncio.Lock`, enforces minimum spacing and `-free` model guard, retries transient failures with backoff/jitter, tracks token usage (streaming SSE & JSON), and serves `GET /health`. |
-| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock`, tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`/signals, enforces pre-flight guards, watches all resolved queue locations for idle wake-up, rotates/prunes logs, and sends a one-shot desktop notification (`osascript` / `notify-send`) on busy → idle. |
+| `runner.py` | Persistent FIFO task loop (`Queue → Coder → Test Gate → Reviewer → Git Push`). Holds `state/runner.lock` (one runner process; optional per-repo workers are threads in that process), tracks state in `state/state.json`, performs crash recovery, handles graceful shutdown via `state/stop.requested`/signals, enforces pre-flight guards, watches all resolved queue locations for idle wake-up, rotates/prunes logs, and sends a one-shot desktop notification (`osascript` / `notify-send`) on busy → idle. When `max_parallel_repos > 1` (or `0`), runs one strictly FIFO worker thread per enabled repo coordinated by `RunCoordinator`. |
 | `discover.py` | Standalone, manual task discovery script. Runs `ao-orchestrator` read-only against target repos, deduplicates proposals against queues/history, prints candidate tasks, and optionally appends them as `pending` via `--enqueue`. Never edits repos or pushes git. |
 | `preview.py` | Zero-LLM queue inspector showing pending FIFO items, git status, and next action per project. Optionally supports `--discover` for a single read-only preview on empty queues. |
 | `git_push_staging.sh` | Deterministic commit and push guard. Enforces branch check, remote existence, blocked secret/local-agent file list, staged diff secret regex scan, `git pull --rebase`, and no force-push. |
@@ -46,6 +46,15 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
+## Per-Repo Parallel Workers
+
+- **Resolution:** `resolve_max_parallel_repos(cfg, cli_override, enabled_count)` reads `--max-parallel-repos` first, then `projects.json`'s `max_parallel_repos` (default `1`). Negative values fall back to `1`; `0` resolves to all enabled projects; values above the enabled count are clamped to the enabled count. `max_parallel_repos=1` keeps the original sequential loop.
+- **One FIFO worker per repo:** With an effective value `> 1`, `runner.py` starts one persistent worker thread per enabled project and caps concurrently active repo cycles with a `RunCoordinator` semaphore (`max_concurrency = effective_parallel`). Each worker runs only its own project's `run_project_cycle`, so tasks within a repo execute strictly one at a time in FIFO order (no same-repo worktree or branch conflicts). Tasks in different repos overlap on `test_cmd`, edits, and git operations.
+- **LLM serialization:** Parallel workers still share the single `proxy.py`, whose global `asyncio.Lock` serializes upstream LLM HTTP requests. Repo parallelism overlaps local work and waits, not simultaneous model calls.
+- **Graceful stop:** Workers check the shared stop state (`state/stop.requested`/signals) between cycles, task pauses, and idle sleeps (idle waits poll stop state instead of sharing the single kqueue stop pipe across threads). An in-flight task finishes cleanly before its worker exits.
+- **Bounded runs:** `RunCoordinator.acquire_task_slot()` reserves a task slot before dispatching a cycle so concurrent workers cannot overshoot `max_tasks_per_run`; only `done`/`blocked` outcomes consume a slot, while `idle`/`skip` cycles release it. Reaching the limit sets `limit_reached`, stops dispatch, and exits with status `10` (`EXIT_MAX_TASKS`). The `--once` parallel path runs one pass per repo under a `ThreadPoolExecutor` and returns `10` if the limit was reached.
+- **Busy → idle notification:** Each worker reports `busy`, `idle`, `guarded`, or `paused` to the coordinator. The desktop notification fires once only after every enabled repo is `idle` (and only if `idle_notified` is false); any processed `done`/`blocked` task re-arms `idle_notified` for the next busy → idle transition.
+
 ## Task Selection Modes
 
 1. **Exact FIFO queue first (all modes):** `runner.py` checks `tasks_file` (if set in `projects.json`), else `queues/<project>.json` (or `queues_dir`), else `<repo>/tasks.json`. It pops the first entry with `status: "pending"` whose slugified `task_id` is not in `completed` or `blocked`.
@@ -57,7 +66,7 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 - **Pre-flight guards (`check_preflight_guards`):** Checked before each pass and between projects (with shared state refreshed from disk under `state.lock` first). Guards pause when free disk drops below `min_free_disk_pct` on the orchestrator directory or any enabled project repo (unreadable paths skipped), when `pause_on_battery` is enabled and the host is on battery (macOS `pmset`; Linux sysfs `power_supply` including USB/Wireless online supplies), or when `max_calls_per_day` is reached. Guard pauses re-check every 60s and wake immediately on stop signal/sentinel. With `--once`, an active guard exits with status `1` and runs no tasks. An in-flight task may finish slightly above `max_calls_per_day`.
 - **Queue watching (`wait_for_queue_or_stop`):** Idle waits watch the global `queues_dir`, each project's `tasks_file`, `<queues_dir>/<project>.json`, `<repo>/tasks.json`, and `state/`. On macOS/BSD, `kqueue` watches parent directories plus a self-pipe for SIGTERM/SIGINT wake-up; on Linux/other platforms, `Event.wait` polls every 1s. Idle log lines and repeated guard/disk log lines are rate-limited by `idle_log_interval_sec` (guard reasons normalized by kind).
 - **Log rotation & retention:** `log()` appends under an exclusive `logs/runner.log.lock` (`fcntl.flock`) and rotates `runner.log` at 5 MB × 3 backups, so `runner.py`, `discover.py`, and `--prune-logs` can share the file safely. Per-step logs and `.patch` files older than `log_retention_days` are pruned at startup and every 24h while the main loop is active; core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved. `AO_NO_STDOUT_LOG=1` suppresses stdout echo (used by `start.sh` so lines are not duplicated into `watchdog.log`).
-- **Bounded runs:** `max_tasks_per_run`/`--max-tasks` exits cleanly with status `10` after N `done`/`blocked` outcomes; `start.sh` recognizes `10` and stops the watchdog instead of restarting.
+- **Bounded runs:** `max_tasks_per_run`/`--max-tasks` exits cleanly with status `10` (`EXIT_MAX_TASKS`) after N `done`/`blocked` outcomes (reserved per cycle so parallel workers cannot overshoot); `start.sh` recognizes `10` and stops the watchdog instead of restarting. In parallel mode, `--once` runs one pass per enabled repo and returns `10` when the limit is reached.
 
 ## Local Proxy Internals (`proxy.py`)
 
@@ -68,14 +77,14 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
   - `/v1/{path}` routes to `tokenrouter` (patient retry loop, `fail_fast_429=False`).
   - `/providers/{provider}/v1/{path}` supports `tokenrouter`, `openrouter`, and `groq`.
   - `openrouter` and `groq` run with `fail_fast_429=True`: on HTTP `429`, `proxy.py` records `cooldown_until = now + Retry-After (or PROVIDER_COOLDOWN_SEC)` and returns `429` (`type: "proxy_provider_cooldown"`) immediately so callers fall back without blocking. Subsequent calls during cooldown short-circuit with `429`.
-- **Fallback chain, cooldowns & budget:** In `runner.py`, `pick_models()` tries `primary_model` first, skips `opencode/*` fallbacks once `max_opencode_free_calls_per_day` is reached, and skips any fallback currently in `state["model_cooldowns"]` (populated for `fallback_cooldown_sec` when a fallback fails with a rate-limit/429 error).
+- **Fallback chain, cooldowns & budget:** In `runner.py`, `pick_models()` resolves the active role's primary model (`<role>_model` or `primary_model`, with per-project overrides) and fallback list, tries the primary first, skips `opencode/*` fallbacks once `max_opencode_free_calls_per_day` is reached, and skips any fallback currently in `state["model_cooldowns"]` (populated for `fallback_cooldown_sec` when a fallback fails with a rate-limit/429 error).
 
 ## State, Locking & Crash Recovery
 
 - **Runtime files (gitignored):**
   - `state/state.json` — per-project `completed`/`blocked` history, `active_task`, `last_status`, `idle_*` cache fields, `daily_usage`, `model_cooldowns`, and `idle_notified`. Written atomically via `.tmp` + `rename`; `save_state()` merges concurrent disk `daily_usage`/`model_cooldowns` and prunes expired cooldowns.
   - `state/state.lock` — exclusive `fcntl.flock` serializing read-modify-write updates to `state/state.json` so concurrent `discover.py` and `runner.py` runs cannot overwrite each other's updates.
-  - `state/runner.lock` — exclusive non-blocking `fcntl.flock` preventing two `runner.py` instances from colliding.
+  - `state/runner.lock` — exclusive non-blocking `fcntl.flock` preventing two `runner.py` processes from colliding (per-repo workers are threads inside the single locked runner process).
   - `state/stop.requested` — sentinel created by `stop.sh` for graceful exit between tasks/projects.
   - `logs/` — `proxy.log`, `runner.log` (+ `.1`–`.3` rotated backups and `runner.log.lock`), `watchdog.log`, per-step OpenCode logs (`<repo>-<label>.log`), and diff backups (`<repo>-blocked-<task_id>.patch`, `<repo>-interrupted-<task_id>-<timestamp>.patch`).
   - `proxy.pid` / `watchdog.pid` — PID files managed by `start.sh` / `stop.sh`.

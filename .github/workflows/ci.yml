@@ -33,7 +33,7 @@ jobs:
         run: python -m py_compile runner.py preview.py discover.py proxy.py tests/*.py
 
       - name: Shell syntax check
-        run: bash -n start.sh stop.sh git_push_staging.sh status.sh
+        run: bash -n start.sh stop.sh git_push_staging.sh status.sh cleanup.sh
 
       - name: Unit tests + coverage gate
         run: |
