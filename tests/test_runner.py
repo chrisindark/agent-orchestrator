@@ -618,6 +618,75 @@ class TestRunnerHelpers(unittest.TestCase):
             finally:
                 runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
 
+    def test_sync_shared_state_reconciles_external_requeue_blocked_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_state, orig_lock = runner.STATE_PATH, runner.STATE_LOCK_PATH
+            runner.STATE_PATH = t / "state.json"
+            runner.STATE_LOCK_PATH = t / "state.lock"
+            try:
+                queue_path = t / "queue.json"
+                runner.save_json_atomic(
+                    queue_path,
+                    [{"task_id": "task-one", "title": "Task One", "status": "pending"}],
+                )
+                # Disk state reflects a concurrent `--requeue` run in another process.
+                runner.save_json_atomic(
+                    runner.STATE_PATH,
+                    {
+                        "projects": {
+                            "demo": {
+                                "completed": [{"task_id": "done-external"}],
+                                "blocked": [],
+                            },
+                            "other": {
+                                "completed": [],
+                                "blocked": [{"task_id": "other-blocked"}],
+                            },
+                        },
+                        "daily_usage": {},
+                        "idle_notified": False,
+                    },
+                )
+                state: dict = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [{"task_id": "task-one"}],
+                            "last_status": "idle_queue_empty",
+                            "active_task": None,
+                        },
+                        "other": {
+                            "completed": [],
+                            "blocked": [],
+                        },
+                    },
+                    "daily_usage": {},
+                    "idle_notified": False,
+                }
+                runner.sync_shared_state_from_disk(state, project_name="demo")
+                demo = state["projects"]["demo"]
+                self.assertEqual(demo["blocked"], [])
+                self.assertEqual(demo["completed"], [{"task_id": "done-external"}])
+                self.assertEqual(demo["last_status"], "idle_queue_empty")
+                self.assertIsNone(demo["active_task"])
+                # Other projects are untouched when syncing a single worker project.
+                self.assertEqual(state["projects"]["other"]["blocked"], [])
+
+                proj = {"name": "demo", "branch": "staging"}
+                popped = runner.pop_next_queued_task(queue_path, proj, demo)
+                self.assertIsNotNone(popped)
+                assert popped is not None
+                self.assertEqual(popped[1]["task_id"], "task-one")
+
+                runner.sync_shared_state_from_disk(state)
+                self.assertEqual(
+                    state["projects"]["other"]["blocked"],
+                    [{"task_id": "other-blocked"}],
+                )
+            finally:
+                runner.STATE_PATH, runner.STATE_LOCK_PATH = orig_state, orig_lock
+
     def test_record_model_call_concurrent_updates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = pathlib.Path(tmp)

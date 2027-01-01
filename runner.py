@@ -414,8 +414,35 @@ def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
         state["model_cooldowns"] = cleaned_cd
 
 
-def sync_shared_state_from_disk(state: dict[str, Any]) -> None:
-    """Refresh shared counters/cooldowns written by other processes (e.g., discover.py)."""
+def _merge_project_progress(
+    state: dict[str, Any], latest: Any, project_name: str | None = None
+) -> None:
+    """Refresh disk-owned completed/blocked lists for externally edited projects.
+
+    Requeue and other CLI tools update state on disk while a runner process may
+    still hold an older in-memory snapshot. Only the progress lists are refreshed
+    here so in-memory fields (active_task, status, idle cache) stay intact.
+    """
+    if not isinstance(latest, dict):
+        return
+    disk_projects = latest.get("projects")
+    mem_projects = state.get("projects")
+    if not isinstance(disk_projects, dict) or not isinstance(mem_projects, dict):
+        return
+    targets = [project_name] if project_name is not None else list(disk_projects.keys())
+    for name in targets:
+        disk_pstate = disk_projects.get(name)
+        mem_pstate = mem_projects.get(name)
+        if name is None or not isinstance(disk_pstate, dict) or not isinstance(mem_pstate, dict):
+            continue
+        for key in ("completed", "blocked"):
+            disk_list = disk_pstate.get(key)
+            if isinstance(disk_list, list):
+                mem_pstate[key] = list(disk_list)
+
+
+def sync_shared_state_from_disk(state: dict[str, Any], project_name: str | None = None) -> None:
+    """Refresh shared counters/cooldowns plus external project progress from disk."""
     if not STATE_PATH.exists():
         return
     try:
@@ -424,6 +451,7 @@ def sync_shared_state_from_disk(state: dict[str, Any]) -> None:
         return
     with _STATE_MEM_LOCK:
         _merge_shared_state(state, latest)
+        _merge_project_progress(state, latest, project_name)
 
 
 def _merge_projects_for_save(
@@ -2725,7 +2753,7 @@ def _run_repo_worker_loop(
             break
 
         if not dry_run:
-            sync_shared_state_from_disk(state)
+            sync_shared_state_from_disk(state, project_name=name)
             now_m = time.monotonic()
             guard_ok, guard_reason = check_preflight_guards(cfg, state, guard_paths)
             if not guard_ok:
