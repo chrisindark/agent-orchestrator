@@ -12,6 +12,7 @@ Configuration is split across three files:
 | Variable | Component | Code Default | `.env.example` | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `TOKENROUTER_API_KEY` | `proxy.py` | *(optional if another key set)* | *(empty)* | Bearer token for TokenRouter. At least one provider key (`TOKENROUTER_API_KEY`, `OPENROUTER_API_KEY`, or `GROQ_API_KEY`) must be set at startup. |
+| `<PREFIX>_API_KEY_2` / `_3` … (`TOKENROUTER_`, `OPENROUTER_`, `GROQ_`) | `proxy.py` | *(unset)* | *(not set)* | Extra account keys forming a **key pool** with the primary (`<PREFIX>_API_KEY`). Each key gets its own lock, `MIN_INTERVAL_SEC` spacing, and account-level 429 cooldown; the proxy round-robins requests and rotates to a healthy key after a 429. For fail-fast providers (OpenRouter/Groq) the proxy tries every currently-healthy pool key **within the same incoming request** before returning 429 to the runner. N keys allow up to N concurrent upstream calls (matching `max_parallel_repos`). Equivalent comma-separated form: `<PREFIX>_API_KEYS=key1,key2`; numbered keys need not be contiguous. |
 | `PROXY_PORT` | `start.sh` / `status.sh` | `47821` | `47821` | Localhost port for `uvicorn proxy:app` and health checks. Read from the shell environment first, then `.env`, then defaults to `47821`. |
 | `TOKENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://api.tokenrouter.com/v1` | `https://api.tokenrouter.com/v1` | Upstream OpenAI-compatible base URL for TokenRouter (trailing slash stripped). |
 | `OPENROUTER_API_KEY` | `proxy.py` | *(empty)* | *(empty)* | Optional OpenRouter API key exposed via `/providers/openrouter/v1/...`. |
@@ -155,4 +156,4 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
 - Counters: `total_requests`, `total_success`, `total_retries`, `consecutive_retries`, `total_retry_sleep_sec`, `in_flight`, `queued`.
 - Last call info: `last_status`, `last_error`, `last_model`, `last_retry_wait_sec`.
 - Token usage: `usage_requests`, `tokens_input`, `tokens_cache_read`, `tokens_output`, `tokens_reasoning`, `tokens_total`, `last_tokens`.
-- Provider status: `provider_cooldown_sec` and `providers.{tokenrouter,openrouter,groq}` (`configured`, `upstream`, `fail_fast_429`, `cooldown_remaining_sec` (longest active), `model_cooldowns` (per-model remaining seconds, active only), `total_requests`, `total_success`, `total_429`).
+- Provider status: `provider_cooldown_sec` and `providers.{tokenrouter,openrouter,groq}` (`configured`, `key_count`, masked `keys[]` with per-key `in_flight`/`cooldown_remaining_sec`/counters, `upstream`, `fail_fast_429`, `cooldown_remaining_sec` (longest active), `model_cooldowns` (per-model remaining seconds, active only), `total_requests`, `total_success`, `total_429`).

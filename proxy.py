@@ -1,9 +1,12 @@
 """Local queueing & retry proxy for TokenRouter OpenAI-compatible API.
 
 Features:
-- Loads TOKENROUTER_API_KEY from env or orchestrator/.env (no hardcoded secrets)
-- Global asyncio lock serializes requests across Orchestrator / Coder / Reviewer
-- Minimum inter-request spacing (MIN_INTERVAL_SEC) reduces 429 bursts
+- Loads provider keys from env or orchestrator/.env (no hardcoded secrets)
+- Multi-account key pool: TOKENROUTER_API_KEY(_2/_3 or _API_KEYS) gives each
+  account its own asyncio.Lock, spacing, and 429 cooldown, so N accounts allow
+  up to N concurrent upstream calls (one per rate-limit bucket); a single key
+  preserves the original fully serialized behavior
+- Minimum inter-request spacing (MIN_INTERVAL_SEC) per key reduces 429 bursts
 - Infinite (or capped) exponential backoff + jitter honoring Retry-After
 - Fails fast on non-retryable client/auth errors (400, 401, 403, 404, 422)
 - Optional ENFORCE_FREE_ONLY=1 guard refuses non-"-free" model IDs
@@ -19,6 +22,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import time
 from typing import Any
 
@@ -36,6 +40,34 @@ OPENROUTER_UPSTREAM_BASE = os.getenv("OPENROUTER_UPSTREAM_BASE", "https://openro
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 GROQ_UPSTREAM_BASE = os.getenv("GROQ_UPSTREAM_BASE", "https://api.groq.com/openai/v1").rstrip("/")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+
+# Env prefix used for optional multi-account key pools. The primary key stays
+# in <PREFIX>_API_KEY (and PROVIDERS[...]["api_key"]); extra accounts can be
+# supplied as <PREFIX>_API_KEY_2, _3, ... or a comma-separated <PREFIX>_API_KEYS.
+PROVIDER_ENV_PREFIX = {
+    "tokenrouter": "TOKENROUTER",
+    "openrouter": "OPENROUTER",
+    "groq": "GROQ",
+}
+
+
+def _configured_keys(provider: str, pcfg: dict[str, Any]) -> list[str]:
+    """Ordered, de-duplicated API keys for a provider (primary + pool extras)."""
+    keys: list[str] = []
+    primary = str(pcfg.get("api_key") or "").strip()
+    if primary:
+        keys.append(primary)
+    prefix = PROVIDER_ENV_PREFIX.get(provider, provider.upper())
+    for raw in os.getenv(f"{prefix}_API_KEYS", "").split(","):
+        key = raw.strip()
+        if key and key not in keys:
+            keys.append(key)
+    # Scan a small range so a gap (e.g. _2 unset but _3 set) does not hide keys.
+    for idx in range(2, 21):
+        extra = os.getenv(f"{prefix}_API_KEY_{idx}", "").strip()
+        if extra and extra not in keys:
+            keys.append(extra)
+    return keys
 PROVIDER_COOLDOWN_SEC = float(os.getenv("PROVIDER_COOLDOWN_SEC", "300.0"))
 MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "2.0"))
 MAX_WAIT_SEC = float(os.getenv("MAX_WAIT_SEC", "35.0"))
@@ -67,7 +99,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     },
 }
 
-if not any(p["api_key"] for p in PROVIDERS.values()):
+if not any(_configured_keys(name, p) for name, p in PROVIDERS.items()):
     raise RuntimeError(
         "No provider API key is set. Add TOKENROUTER_API_KEY (or OPENROUTER_API_KEY / GROQ_API_KEY) to .env"
     )
@@ -76,6 +108,169 @@ provider_stats: dict[str, dict[str, Any]] = {
     name: {"total_requests": 0, "total_success": 0, "total_429": 0, "model_cooldowns": {}}
     for name in PROVIDERS
 }
+
+# Per-account key pool state: one asyncio.Lock + spacing/cooldown/counters per
+# key. A single-key pool behaves exactly like the old global lock; a multi-key
+# pool lets one request run per account concurrently (doubling free-tier buckets
+# when multiple repo workers are active).
+KEY_POOLS: dict[str, dict[str, dict[str, Any]]] = {}
+_KEY_CURSORS: dict[str, int] = {}
+
+
+def _mask_key(key: str) -> str:
+    key = key.strip()
+    if len(key) < 7:
+        return "***"
+    return f"{key[:3]}…{key[-4:]}"
+
+
+def key_tag_for(provider: str, pcfg: dict[str, Any], key: str) -> str:
+    """Stable per-account label for logs, e.g. key#1/2(tok…ab12)."""
+    keys = _configured_keys(provider, pcfg)
+    try:
+        idx = keys.index(key) + 1
+    except ValueError:
+        idx = 0
+    return f"key#{idx}/{len(keys)}({_mask_key(key)})"
+
+
+# Coder prompts start "TASK ID: <slug>"; reviewer prompts start
+# "Review changes for task <slug>". The id is slugified ASCII, so a raw-byte
+# regex works on the JSON request body without fully decoding messages.
+_TASK_ID_RE = re.compile(rb"(?:TASK ID:|Review changes for task)\s*([A-Za-z0-9][A-Za-z0-9_-]{0,47})")
+
+
+def extract_task_id(body: bytes) -> str | None:
+    if not body:
+        return None
+    match = _TASK_ID_RE.search(body)
+    return match.group(1).decode("ascii", errors="ignore") if match else None
+
+
+async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Pick the next usable account key for an attempt.
+
+    Round-robin prefers an unlocked, non-cooling key; if every key is cooling
+    we wait for the earliest cooldown. The returned state's lock serializes
+    requests for that one account; different keys run concurrently.
+    """
+    keys = _configured_keys(provider, pcfg)
+    if not keys:
+        return None
+    pool = KEY_POOLS.setdefault(provider, {})
+    states: list[dict[str, Any]] = []
+    for key in keys:
+        st = pool.get(key)
+        if st is None:
+            st = {
+                "key": key,
+                "lock": asyncio.Lock(),
+                "last_request_at": 0.0,
+                "cooldown_until": 0.0,
+                "requests": 0,
+                "success": 0,
+                "rate_limited": 0,
+            }
+            pool[key] = st
+        states.append(st)
+
+    if len(states) == 1:
+        return states[0]
+
+    n = len(states)
+    now = time.monotonic()
+    for _ in range(n):
+        idx = _KEY_CURSORS.get(provider, 0) % n
+        _KEY_CURSORS[provider] = (idx + 1) % n
+        st = states[idx]
+        if st["cooldown_until"] <= now and not st["lock"].locked():
+            return st
+
+    earliest = min(st["cooldown_until"] for st in states)
+    if earliest > now:
+        await asyncio.sleep(min(max(0.1, earliest - now), MAX_WAIT_SEC))
+
+    now = time.monotonic()
+    for st in states:
+        if st["cooldown_until"] <= now and not st["lock"].locked():
+            return st
+    return states[_KEY_CURSORS.get(provider, 0) % n]
+
+
+def healthy_alternate_key(
+    provider: str,
+    current: dict[str, Any] | None,
+    pcfg: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Another *currently configured* pool key that is not cooling down."""
+    if current is None:
+        return None
+    allowed = set(_configured_keys(provider, pcfg)) if pcfg is not None else None
+    now = time.monotonic()
+    for key, st in KEY_POOLS.get(provider, {}).items():
+        if st is current:
+            continue
+        if allowed is not None and key not in allowed:
+            continue  # stale state for a key removed from configuration
+        if st["cooldown_until"] <= now:
+            return st
+    return None
+
+
+def fail_fast_429_response(
+    provider: str,
+    pcfg: dict[str, Any],
+    pstats: dict[str, Any],
+    model: str | None,
+    ks: dict[str, Any] | None,
+    retry_after: str | None,
+    err_preview: str,
+    task_ctx: str,
+    key_tag: str,
+) -> JSONResponse | None:
+    """Handle a hard 429 for a fail-fast provider (OpenRouter/Groq).
+
+    Records account-level cooldown on the rejected key. When another pool key
+    is healthy, returns ``None`` so the shared retry loop rotates accounts;
+    when every configured account is exhausted (or there is only one key),
+    records the model cooldown and returns the immediate 429 response that
+    tells the runner to fall back to another model/provider.
+    """
+    cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
+    until = time.monotonic() + cooldown
+    if ks is not None:
+        try:
+            ks["cooldown_until"] = max(float(ks.get("cooldown_until") or 0.0), until)
+        except (TypeError, ValueError):
+            ks["cooldown_until"] = until
+
+    if healthy_alternate_key(provider, ks, pcfg) is not None:
+        stats["last_error"] = (
+            f"{provider} HTTP 429 on {_mask_key(ks['key']) if ks else '?'} "
+            "(alternate account key available; rotating)"
+        )[:300]
+        return None
+
+    pstats.setdefault("model_cooldowns", {})[model or ""] = until
+    stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
+    print(
+        f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+        f"{task_ctx}{key_tag} HTTP 429 on all account keys; cooling down {cooldown:.0f}s",
+        flush=True,
+    )
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(int(round(cooldown)))},
+        content={
+            "error": {
+                "message": (
+                    f"Provider '{provider}' model '{model}' hit HTTP 429 on every configured "
+                    f"account key; entering {cooldown:.0f}s cooldown. {err_preview}"
+                ),
+                "type": "proxy_provider_cooldown",
+            }
+        },
+    )
 
 
 def _model_cooldown_remaining(pstats: dict[str, Any], model: str | None) -> float:
@@ -98,7 +293,7 @@ def _provider_cooldown_remaining(pstats: dict[str, Any]) -> float:
     return max(0.0, remaining)
 
 app = FastAPI(title="TokenRouter Queue Proxy")
-lock = asyncio.Lock()
+# Retained for test/back-compat; per-account spacing lives in KEY_POOLS[key].
 last_request_at = 0.0
 started_at = time.monotonic()
 client = httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_SEC, connect=30.0))
@@ -208,6 +403,8 @@ def record_usage(
     elapsed_sec: float,
     usage: dict[str, int] | None,
     raw_keys: list[str] | None = None,
+    key_tag: str = "",
+    task_id: str | None = None,
 ) -> None:
     global _logged_usage_keys
     if usage:
@@ -227,9 +424,11 @@ def record_usage(
         )
     else:
         usage_note = "usage=none"
+    ctx = f"task={task_id} " if task_id else ""
+    key_ctx = f"{key_tag} " if key_tag else ""
     print(
         f"[proxy] {now_iso()} OK {model or '-'} /{path} status={status_code} "
-        f"stream={is_stream} dur={elapsed_sec:.1f}s {usage_note}",
+        f"stream={is_stream} dur={elapsed_sec:.1f}s {ctx}{key_ctx}{usage_note}",
         flush=True,
     )
 
@@ -272,8 +471,26 @@ async def health():
             for model, until in (pstats.get("model_cooldowns") or {}).items()
             if float(until) > now_mono
         }
+        key_states = KEY_POOLS.get(name, {})
+        keys_health = []
+        for key in _configured_keys(name, pcfg):
+            st = key_states.get(key)
+            keys_health.append(
+                {
+                    "key": _mask_key(key),
+                    "in_flight": bool(st and st["lock"].locked()),
+                    "cooldown_remaining_sec": round(
+                        max(0.0, (st["cooldown_until"] if st else 0.0) - now_mono), 1
+                    ),
+                    "total_requests": st["requests"] if st else 0,
+                    "total_success": st["success"] if st else 0,
+                    "total_429": st["rate_limited"] if st else 0,
+                }
+            )
         providers_health[name] = {
-            "configured": bool(pcfg["api_key"]),
+            "configured": bool(_configured_keys(name, pcfg)),
+            "key_count": len(keys_health),
+            "keys": keys_health,
             "upstream": pcfg["upstream"],
             "fail_fast_429": pcfg["fail_fast_429"],
             "cooldown_remaining_sec": round(_provider_cooldown_remaining(pstats), 1),
@@ -302,15 +519,13 @@ async def health():
 
 
 async def _forward_to_provider(provider: str, path: str, request: Request):
-    global last_request_at
     pcfg = PROVIDERS.get(provider)
     if not pcfg:
         return JSONResponse(
             status_code=404,
             content={"error": {"message": f"Unknown provider '{provider}'", "type": "unknown_provider"}},
         )
-    api_key = pcfg["api_key"]
-    if not api_key:
+    if not _configured_keys(provider, pcfg):
         return JSONResponse(
             status_code=503,
             content={
@@ -325,6 +540,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
 
     body = await request.body()
     is_stream, model, tool_names = parse_request_meta(body)
+    task_id = extract_task_id(body)
     if tool_names and tool_names not in _seen_tool_sets:
         _seen_tool_sets.add(tool_names)
         print(
@@ -362,7 +578,6 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
             )
 
     headers = {
-        "Authorization": f"Bearer {api_key}",
         "Content-Type": request.headers.get("content-type", "application/json"),
         "Accept": request.headers.get("accept", "*/*"),
     }
@@ -373,20 +588,43 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
     stats["last_model"] = f"{provider}:{model}" if (provider != "tokenrouter" and model) else (model or stats["last_model"])
     req_started = time.monotonic()
     attempt = 0
+    ks: dict[str, Any] | None = None
+    attempt_had_429 = False
 
     while True:
+        attempt_had_429 = False
+        ks = await acquire_key_state(provider, pcfg)
+        if ks is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": f"Provider '{provider}' has no usable API key.",
+                        "type": "provider_unconfigured",
+                    }
+                },
+            )
+        key_tag = key_tag_for(provider, pcfg, ks["key"])
+        task_ctx = f"task={task_id} " if task_id else ""
         stats["queued"] += 1
         dequeued = False
         try:
-            async with lock:
+            async with ks["lock"]:
                 stats["queued"] -= 1
                 dequeued = True
                 stats["in_flight"] += 1
+                ks["requests"] += 1
+                headers["Authorization"] = f"Bearer {ks['key']}"
                 try:
-                    elapsed = time.monotonic() - last_request_at
+                    elapsed = time.monotonic() - ks["last_request_at"]
                     if elapsed < MIN_INTERVAL_SEC:
                         await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
-                    last_request_at = time.monotonic()
+                    ks["last_request_at"] = time.monotonic()
+                    print(
+                        f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
+                        f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
+                        flush=True,
+                    )
 
                     if is_stream:
                         req = client.build_request(
@@ -399,6 +637,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             if 200 <= resp.status_code < 300:
                                 stats["total_success"] += 1
                                 pstats["total_success"] += 1
+                                ks["success"] += 1
                                 stats["consecutive_retries"] = 0
                                 stats["last_error"] = None
                             else:
@@ -454,6 +693,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                         time.monotonic() - req_started,
                                         last_usage,
                                         last_usage_keys,
+                                        key_tag=key_tag,
+                                        task_id=task_id,
                                     )
 
                             return StreamingResponse(
@@ -470,24 +711,22 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                         await resp.aclose()
                         if status_code == 429:
                             pstats["total_429"] += 1
+                            attempt_had_429 = True
+                            ks["rate_limited"] += 1
                             if pcfg["fail_fast_429"]:
-                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
-                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
-                                print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
-                                    flush=True,
+                                exhausted = fail_fast_429_response(
+                                    provider,
+                                    pcfg,
+                                    pstats,
+                                    model,
+                                    ks,
+                                    retry_after,
+                                    err_preview,
+                                    task_ctx,
+                                    key_tag,
                                 )
-                                return JSONResponse(
-                                    status_code=429,
-                                    headers={"Retry-After": str(int(round(cooldown)))},
-                                    content={
-                                        "error": {
-                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
-                                            "type": "proxy_provider_cooldown",
-                                        }
-                                    },
-                                )
+                                if exhausted is not None:
+                                    return exhausted
                         wait = compute_wait(attempt, retry_after)
                         status_note = f"HTTP {status_code}: {err_preview}"
                     else:
@@ -500,6 +739,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             if 200 <= resp.status_code < 300:
                                 stats["total_success"] += 1
                                 pstats["total_success"] += 1
+                                ks["success"] += 1
                                 stats["consecutive_retries"] = 0
                                 stats["last_error"] = None
                                 parsed_usage: dict[str, int] | None = None
@@ -517,6 +757,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                     time.monotonic() - req_started,
                                     parsed_usage,
                                     parsed_keys,
+                                    key_tag=key_tag,
+                                    task_id=task_id,
                                 )
                             else:
                                 stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
@@ -531,24 +773,22 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                         retry_after = resp.headers.get("retry-after")
                         if resp.status_code == 429:
                             pstats["total_429"] += 1
+                            attempt_had_429 = True
+                            ks["rate_limited"] += 1
                             if pcfg["fail_fast_429"]:
-                                cooldown = parse_retry_after(retry_after, PROVIDER_COOLDOWN_SEC)
-                                pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
-                                stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
-                                print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
-                                    flush=True,
+                                exhausted = fail_fast_429_response(
+                                    provider,
+                                    pcfg,
+                                    pstats,
+                                    model,
+                                    ks,
+                                    retry_after,
+                                    err_preview,
+                                    task_ctx,
+                                    key_tag,
                                 )
-                                return JSONResponse(
-                                    status_code=429,
-                                    headers={"Retry-After": str(int(round(cooldown)))},
-                                    content={
-                                        "error": {
-                                            "message": f"Provider '{provider}' model '{model}' hit HTTP 429; entering {cooldown:.0f}s cooldown. {err_preview}",
-                                            "type": "proxy_provider_cooldown",
-                                        }
-                                    },
-                                )
+                                if exhausted is not None:
+                                    return exhausted
                         wait = compute_wait(attempt, retry_after)
                         status_note = f"HTTP {resp.status_code}: {err_preview}"
                 finally:
@@ -578,11 +818,30 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 },
             )
 
+        # Account-level key cooldown (patient TokenRouter path): avoid this
+        # key on the next attempt. If another pool key is healthy, rotate to it
+        # almost immediately instead of sleeping the full same-account backoff.
+        if attempt_had_429 and ks is not None and not pcfg["fail_fast_429"]:
+            ks["cooldown_until"] = time.monotonic() + wait
+        alternate = healthy_alternate_key(provider, ks, pcfg) if attempt_had_429 else None
+        if alternate is not None:
+            sleep_for = min(wait, 0.5)
+            print(
+                f"[proxy] {now_iso()} KEY-FAILOVER {provider} {task_ctx}"
+                f"{key_tag_for(provider, pcfg, ks['key']) if ks else '?'} -> "
+                f"{key_tag_for(provider, pcfg, alternate['key'])} after 429; "
+                "retrying on alternate account",
+                flush=True,
+            )
+        else:
+            sleep_for = wait
+
         print(
-            f"[proxy] {now_iso()} RETRY {provider} {model or '-'} {status_note[:180]} on /{path}; retry #{attempt} in {wait:.1f}s",
+            f"[proxy] {now_iso()} RETRY {provider} {model or '-'} {task_ctx}{key_tag} "
+            f"{status_note[:180]} on /{path}; retry #{attempt} in {sleep_for:.1f}s",
             flush=True,
         )
-        await asyncio.sleep(wait)
+        await asyncio.sleep(sleep_for)
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
