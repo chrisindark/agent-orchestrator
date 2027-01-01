@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import time
 from typing import Any
 
@@ -124,6 +125,29 @@ def _mask_key(key: str) -> str:
     if len(key) < 7:
         return "***"
     return f"{key[:3]}…{key[-4:]}"
+
+
+def key_tag_for(provider: str, pcfg: dict[str, Any], key: str) -> str:
+    """Stable per-account label for logs, e.g. key#1/2(tok…ab12)."""
+    keys = _configured_keys(provider, pcfg)
+    try:
+        idx = keys.index(key) + 1
+    except ValueError:
+        idx = 0
+    return f"key#{idx}/{len(keys)}({_mask_key(key)})"
+
+
+# Coder prompts start "TASK ID: <slug>"; reviewer prompts start
+# "Review changes for task <slug>". The id is slugified ASCII, so a raw-byte
+# regex works on the JSON request body without fully decoding messages.
+_TASK_ID_RE = re.compile(rb"(?:TASK ID:|Review changes for task)\s*([A-Za-z0-9][A-Za-z0-9_-]{0,47})")
+
+
+def extract_task_id(body: bytes) -> str | None:
+    if not body:
+        return None
+    match = _TASK_ID_RE.search(body)
+    return match.group(1).decode("ascii", errors="ignore") if match else None
 
 
 async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -319,6 +343,8 @@ def record_usage(
     elapsed_sec: float,
     usage: dict[str, int] | None,
     raw_keys: list[str] | None = None,
+    key_tag: str = "",
+    task_id: str | None = None,
 ) -> None:
     global _logged_usage_keys
     if usage:
@@ -338,9 +364,11 @@ def record_usage(
         )
     else:
         usage_note = "usage=none"
+    ctx = f"task={task_id} " if task_id else ""
+    key_ctx = f"{key_tag} " if key_tag else ""
     print(
         f"[proxy] {now_iso()} OK {model or '-'} /{path} status={status_code} "
-        f"stream={is_stream} dur={elapsed_sec:.1f}s {usage_note}",
+        f"stream={is_stream} dur={elapsed_sec:.1f}s {ctx}{key_ctx}{usage_note}",
         flush=True,
     )
 
@@ -452,6 +480,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
 
     body = await request.body()
     is_stream, model, tool_names = parse_request_meta(body)
+    task_id = extract_task_id(body)
     if tool_names and tool_names not in _seen_tool_sets:
         _seen_tool_sets.add(tool_names)
         print(
@@ -515,6 +544,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                     }
                 },
             )
+        key_tag = key_tag_for(provider, pcfg, ks["key"])
+        task_ctx = f"task={task_id} " if task_id else ""
         stats["queued"] += 1
         dequeued = False
         try:
@@ -529,6 +560,11 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                     if elapsed < MIN_INTERVAL_SEC:
                         await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
                     ks["last_request_at"] = time.monotonic()
+                    print(
+                        f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
+                        f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
+                        flush=True,
+                    )
 
                     if is_stream:
                         req = client.build_request(
@@ -597,6 +633,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                         time.monotonic() - req_started,
                                         last_usage,
                                         last_usage_keys,
+                                        key_tag=key_tag,
+                                        task_id=task_id,
                                     )
 
                             return StreamingResponse(
@@ -620,7 +658,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                 pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
                                 stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
                                 print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
+                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+                                    f"{task_ctx}{key_tag} HTTP 429; cooling down {cooldown:.0f}s",
                                     flush=True,
                                 )
                                 return JSONResponse(
@@ -663,6 +702,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                     time.monotonic() - req_started,
                                     parsed_usage,
                                     parsed_keys,
+                                    key_tag=key_tag,
+                                    task_id=task_id,
                                 )
                             else:
                                 stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
@@ -684,7 +725,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                                 pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
                                 stats["last_error"] = f"{provider} HTTP 429: {err_preview}"[:300]
                                 print(
-                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} HTTP 429; cooling down {cooldown:.0f}s",
+                                    f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+                                    f"{task_ctx}{key_tag} HTTP 429; cooling down {cooldown:.0f}s",
                                     flush=True,
                                 )
                                 return JSONResponse(
@@ -735,15 +777,18 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         if alternate is not None:
             sleep_for = min(wait, 0.5)
             print(
-                f"[proxy] {now_iso()} KEY-FAILOVER {provider} {_mask_key(ks['key']) if ks else '?'} -> "
-                f"{_mask_key(alternate['key'])} after 429; retrying on alternate account",
+                f"[proxy] {now_iso()} KEY-FAILOVER {provider} {task_ctx}"
+                f"{key_tag_for(provider, pcfg, ks['key']) if ks else '?'} -> "
+                f"{key_tag_for(provider, pcfg, alternate['key'])} after 429; "
+                "retrying on alternate account",
                 flush=True,
             )
         else:
             sleep_for = wait
 
         print(
-            f"[proxy] {now_iso()} RETRY {provider} {model or '-'} {status_note[:180]} on /{path}; retry #{attempt} in {sleep_for:.1f}s",
+            f"[proxy] {now_iso()} RETRY {provider} {model or '-'} {task_ctx}{key_tag} "
+            f"{status_note[:180]} on /{path}; retry #{attempt} in {sleep_for:.1f}s",
             flush=True,
         )
         await asyncio.sleep(sleep_for)

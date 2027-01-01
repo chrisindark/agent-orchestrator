@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -623,6 +625,66 @@ class TestApiKeyPool(unittest.TestCase):
         pool = proxy.KEY_POOLS["tokenrouter"]
         self.assertEqual(pool["test-key"]["rate_limited"], 1)
         self.assertEqual(pool["test-key-two"]["success"], 1)
+
+    def test_extract_task_id_from_coder_and_reviewer_prompts(self) -> None:
+        coder_body = json.dumps(
+            {"messages": [{"role": "user", "content": "TASK ID: hotel-pms-m0-2\nTITLE: x"}]}
+        ).encode()
+        reviewer_body = json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Review changes for task cost-on-write-usage-logging on branch 'staging': ...",
+                    }
+                ]
+            }
+        ).encode()
+        self.assertEqual(proxy.extract_task_id(coder_body), "hotel-pms-m0-2")
+        self.assertEqual(proxy.extract_task_id(reviewer_body), "cost-on-write-usage-logging")
+        self.assertIsNone(proxy.extract_task_id(b'{"messages":[]}'))
+        self.assertIsNone(proxy.extract_task_id(b""))
+
+    def test_key_tag_numbers_pool_position(self) -> None:
+        with mock.patch.dict(os.environ, {"TOKENROUTER_API_KEY_2": "second-key"}, clear=False):
+            tag1 = proxy.key_tag_for("tokenrouter", proxy.PROVIDERS["tokenrouter"], "test-key")
+            tag2 = proxy.key_tag_for("tokenrouter", proxy.PROVIDERS["tokenrouter"], "second-key")
+        self.assertTrue(tag1.startswith("key#1/2("), tag1)
+        self.assertTrue(tag2.startswith("key#2/2("), tag2)
+
+    def test_request_log_includes_task_and_key_tag(self) -> None:
+        upstream_ok = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-log",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                "choices": [{"message": {"content": "ok"}}],
+            },
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TOKENROUTER_API_KEY_2": "", "TOKENROUTER_API_KEYS": ""},
+                clear=False,
+            ),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch.object(proxy.client, "request", new=mock.AsyncMock(return_value=upstream_ok)),
+            contextlib.redirect_stdout(buf),
+        ):
+            client = TestClient(proxy.app)
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "deepseek/deepseek-v4.1-flash-1214-free",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "TASK ID: demo-task-1\nDo it"}],
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = buf.getvalue()
+        self.assertIn("task=demo-task-1", out)
+        self.assertIn("key#1/1", out)
 
     def test_health_reports_key_count_and_masked_keys(self) -> None:
         with mock.patch.dict(os.environ, {"TOKENROUTER_API_KEY_2": "secret-key-two"}, clear=False):
