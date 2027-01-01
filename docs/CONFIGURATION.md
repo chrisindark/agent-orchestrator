@@ -29,6 +29,7 @@ Configuration is split across three files:
 | `REQUEST_TIMEOUT_SEC` | `proxy.py` | `300.0` | `300.0` | `httpx` request timeout in seconds (connect timeout is fixed at `30.0s`). |
 | `OPENCODE_BIN` | `runner.py` | auto (`PATH`, else `~/.opencode/bin/opencode`) | *(not set)* | Override path to the OpenCode CLI executable. |
 | `AO_NO_STDOUT_LOG` | `runner.py` / `start.sh` | *(unset)* | *(not set)* | When `1`, suppresses echoing `runner.log` lines to stdout (used by `start.sh` to avoid duplicating every line in `logs/watchdog.log`; errors/tracebacks still land there via stderr). |
+| `AO_SKIP_GITLEAKS` | `git_push_staging.sh` | *(unset)* | *(not set)* | When `1`, skips the optional `gitleaks protect --staged --no-banner --redact` scan even if `gitleaks` is installed. The filename blocklist and built-in regex secret scan still run. |
 
 ---
 
@@ -38,11 +39,21 @@ Configuration is split across three files:
 
 | Key | Type | Default in code | Purpose |
 | :--- | :--- | :--- | :--- |
-| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). |
-| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if `primary_model` fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. |
+| `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). Used for any role without a role-specific model. |
+| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if the active primary model fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. Used for any role without a role-specific fallback list. |
+| `coder_model` | `string` | *(optional)* | Optional model override for `ao-coder`. Empty/unset falls back to `primary_model`. |
+| `reviewer_model` | `string` | *(optional)* | Optional model override for `ao-reviewer`. Empty/unset falls back to `primary_model`. |
+| `orchestrator_model` | `string` | *(optional)* | Optional model override for `ao-orchestrator` (including `discover.py` via `ask_orchestrator`). Empty/unset falls back to `primary_model`. |
+| `coder_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-coder`. Empty/unset falls back to `fallback_models`. |
+| `reviewer_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-reviewer`. Empty/unset falls back to `fallback_models`. |
+| `orchestrator_fallback_models` | `string[]` | *(optional)* | Optional fallback list for `ao-orchestrator`. Empty/unset falls back to `fallback_models`. |
 | `fallback_cooldown_sec` | `int` | `300` | Seconds to skip a fallback model in `pick_models()` after a hard `429`/rate-limit failure. |
 | `max_opencode_free_calls_per_day` | `int` | `30` | Daily limit on `opencode/*` fallback invocations tracked in `state/state.json`. |
 | `max_review_rounds` | `int` | `3` | Max `ao-coder` → `test_cmd` → `ao-reviewer` rounds per task before stashing and marking `blocked`. |
+| `max_files_changed` | `int` | `0` | Optional diff-scope guardrail: maximum changed/untracked files allowed after the test gate passes, checked before `ao-reviewer`. `0` disables the check. |
+| `max_lines_changed` | `int` | `0` | Optional diff-scope guardrail: maximum total changed lines (additions + deletions, including untracked file lines) allowed. `0` disables the check. |
+| `allowed_paths` | `string[]` | `[]` | Optional diff-scope allowlist: changed/untracked paths must match at least one `fnmatch` glob or directory prefix ending with `/` (e.g., `src/`, `tests/`, `*.md`). Empty disables the check. |
+| `forbidden_paths` | `string[]` | `[]` | Optional diff-scope denylist: changed/untracked paths matching any `fnmatch` glob or directory prefix ending with `/` are rejected. Empty disables the check. |
 | `pause_between_tasks_sec` | `int` | `15` | Sleep duration (seconds, clamped `>= 1`) between active project cycles in continuous mode. Skipped for `idle`/`skip` outcomes. |
 | `pause_when_idle_sec` | `int` | `300` | Maximum idle wait (seconds, clamped `>= 60`) when a full pass makes no progress. With `watch_queues: true`, queue edits wake earlier (kqueue on macOS/BSD, ~1s poll fallback on Linux) and this acts as the fallback sweep interval (e.g., `900`–`1800`). |
 | `idle_log_interval_sec` | `int` | `3600` | Minimum interval (seconds, clamped `>= 60`) between repeated idle/guard log lines. Guard reason details (e.g., changing disk %) are deduplicated by reason kind. |
@@ -51,7 +62,8 @@ Configuration is split across three files:
 | `log_retention_days` | `int` | `14` | Days to retain per-step `logs/*.log` and `*.patch` files (`0` disables pruning). Pruned at startup and once every 24h while the loop runs. Core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved and `runner.log` rotates at 5 MB × 3 backups (cross-process locked via `runner.log.lock`). |
 | `min_free_disk_pct` | `float` | `15` | Pre-flight guard: pause execution passes when free disk space drops below this percentage on the orchestrator directory or any enabled project repo (`0` disables; unreadable paths are skipped). |
 | `pause_on_battery` | `bool` | `false` | Pre-flight guard: when `true`, pause execution passes while a laptop is running on battery power (macOS `pmset`; Linux sysfs `power_supply` including USB/Wireless online supplies). |
-| `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
+| `max_parallel_repos` | `int` | `1` | Max enabled repos processed concurrently. `1` (default) keeps the sequential loop; `N > 1` starts one strictly FIFO worker per enabled repo with up to `N` active repo cycles at once (clamped to enabled count); `0` means all enabled repos; negative values fall back to `1`. Overridden by `--max-parallel-repos`. Within any single repo, tasks always run one at a time in FIFO order. |
+| `max_tasks_per_run` | `int` | `0` | Stop cleanly after processing this many tasks (`done`/`blocked`) in a single run (`0` = unlimited). Overridden by `--max-tasks`. Slots are reserved before dispatch so parallel repo workers cannot overshoot the limit; `idle`/`skip` cycles release their slot. Exits with status `10`; `start.sh`'s watchdog recognizes it and exits cleanly too. |
 | `max_calls_per_day` | `int` | `0` | Pause execution passes once `daily_usage[today].total_calls` reaches this budget (`0` = unlimited). State is refreshed from disk before checks; checked between projects/tasks, so an in-flight task may finish slightly above the cap. |
 | `queue_only` | `bool` | `true` | When `true`, empty queues go idle instead of invoking `ao-orchestrator`. Set `false` to re-enable automatic roadmap discovery. |
 | `open_pr` | `bool` | `false` | Opt-in: after `git_push_staging.sh` succeeds on an eligible task branch (`target_branch != base_branch` and not in `PROTECTED_BRANCHES`), ensure a GitHub PR exists via `gh pr view` / `gh pr create` and record `pr_url` in completed/queue metadata. Skips cleanly with a warning if `gh` is missing or unauthenticated. |
@@ -75,6 +87,12 @@ Configuration is split across three files:
 | `test_cmd` | `string` | `""` | Default deterministic shell gate executed after each coder round (600s timeout). Empty string skips the test gate. |
 | `tasks_file` | `string` | *(optional)* | Explicit path to this project's queue JSON (`~` expanded). Precedence: `tasks_file` → `<queues_dir>/<name>.json` → `<repo>/tasks.json`. |
 | `queue_only` | `bool` | *(inherits global)* | Optional per-project override of global `queue_only`. |
+| `max_files_changed` | `int` | *(inherits global)* | Optional per-project override of global `max_files_changed`. |
+| `max_lines_changed` | `int` | *(inherits global)* | Optional per-project override of global `max_lines_changed`. |
+| `allowed_paths` | `string[]` | *(inherits global)* | Optional per-project override of global `allowed_paths`. |
+| `forbidden_paths` | `string[]` | *(inherits global)* | Optional per-project override of global `forbidden_paths`. |
+| `coder_model` / `reviewer_model` / `orchestrator_model` | `string` | *(inherits global role key, then `primary_model`)* | Optional per-project role model overrides. Precedence: per-project role key → global role key → `primary_model`. |
+| `coder_fallback_models` / `reviewer_fallback_models` / `orchestrator_fallback_models` | `string[]` | *(inherits global role key, then `fallback_models`)* | Optional per-project role fallback lists. Precedence: per-project role list → global role list → `fallback_models`. The `opencode/*` daily cap and `model_cooldowns` filtering apply identically across all roles. |
 | `open_pr`, `wait_for_ci`, `ci_timeout_sec`, `ci_poll_sec` | `bool` / `int` | *(inherit global)* | Optional per-project overrides of the PR/CI feedback workflow. Task queue entries can override them again (precedence: task > project > global). |
 | `notes` | `string` | *(optional)* | Human-readable note (ignored by code). |
 
@@ -97,20 +115,29 @@ Queue files may be either a top-level JSON array `[...]` or `{"tasks": [...]}`. 
     "files_to_check": [
       "tests/"
     ],
+    "depends_on": [
+      "example-add-health-endpoint"
+    ],
     "test_cmd": "",
     "branch": "",
     "base_branch": "",
+    "max_files_changed": 0,
+    "max_lines_changed": 0,
+    "allowed_paths": [],
+    "forbidden_paths": [],
     "status": "pending"
   }
 ]
 ```
 
 - `task_id` is slugified (`[a-zA-Z0-9_-]`, lowercase, max 48 chars).
+- Optional `depends_on` is a list of task IDs (each slugified and deduplicated) that must be `done` before this task can be popped. A dependency counts as satisfied when its ID appears in `state/state.json` `completed` or its queue entry has `"status": "done"`. Pending tasks with unmet dependencies are skipped (and `runner.py` logs a rate-limited waiting message); self-dependencies, missing dependency IDs, and dependencies on blocked tasks are treated as unmet without crashing. Queues without `depends_on` behave exactly as before.
 - Optional `branch` targets a specific branch for this task (e.g., `feat/payments` or `test/self-suite`). Protected branches (`main`, `master`, `production`, `prod`) are refused as per-task overrides.
 - Optional task-level `open_pr` (default `false`), `wait_for_ci` (default `false`), `ci_timeout_sec` (default `900`), and `ci_poll_sec` (default `30`) override project/global PR + CI settings (precedence: task > project > global). `wait_for_ci` only takes effect when `open_pr` is enabled for an eligible non-protected task branch distinct from its `base_branch`.
 - Optional `base_branch` specifies where to branch from when `branch` does not yet exist locally or on `origin` (defaults to the project's configured `branch`, usually `staging`). After pushing or stashing on a task branch, `runner.py` switches cleanly back to the project's default branch.
 - If `test_cmd` is empty or omitted, the project's default `test_cmd` is used.
-- `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`.
+- Optional diff-scope guardrails (`max_files_changed`, `max_lines_changed`, `allowed_paths`, `forbidden_paths`) may be set globally, per project, or per task. Task overrides project overrides global; unset or empty values disable the check. After the deterministic `test_cmd` gate passes and before `ao-reviewer` runs, violations are appended to the coder's review issues and the round continues so `ao-coder` can trim or fix scope (still bounded by `max_review_rounds`).
+- `status` lifecycle: `pending` → `in_progress` → `done` or `blocked`. A `blocked` or `in_progress` task can be reset to `pending` with `python3 runner.py --project <name> --requeue <task_id>` (stores prior error under `previous_error` and removes the task from the project's state `blocked` list).
 - `discover.py --enqueue` also attaches `"source": "discovery"`, `"discovered_at"`, and `"rationale"` (when provided by `ao-orchestrator`).
 - Items whose `task_id` already appears in `state/state.json` `completed` or `blocked` lists are skipped even if marked `pending`.
 

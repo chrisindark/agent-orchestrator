@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,12 @@ sys.path.insert(0, str(ROOT))
 
 import preview  # noqa: E402
 import runner  # noqa: E402
+
+
+def _git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+    )
 
 
 class TestPreviewHelpers(unittest.TestCase):
@@ -37,6 +44,24 @@ class TestPreviewHelpers(unittest.TestCase):
         self.assertEqual(
             preview.fmt_task(done_task, 0),
             "      #1  [done] third: third",
+        )
+        gated_task = {
+            "task_id": "gated",
+            "title": "Gated task",
+            "status": "pending",
+            "depends_on": ["first", "second"],
+        }
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1),
+            "      #2  [pending] gated: Gated task (waiting on: first, second)",
+        )
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1, {"first"}),
+            "      #2  [pending] gated: Gated task (waiting on: second)",
+        )
+        self.assertEqual(
+            preview.fmt_task(gated_task, 1, {"first", "second"}),
+            "      #2  [pending] gated: Gated task",
         )
 
 
@@ -169,6 +194,78 @@ class TestPreviewCLI(unittest.TestCase):
         self.assertIn("[in_progress] running: Running task", out)
         self.assertNotIn("=== disabled", out)
 
+    def test_pending_queue_shows_waiting_on_for_unmet_dependencies(self) -> None:
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {"task_id": "done-task", "title": "Already done"},
+                    {
+                        "task_id": "ready-task",
+                        "title": "Ready task",
+                        "status": "pending",
+                        "depends_on": ["done-task"],
+                    },
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["done-task", "later-task"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("ready-task: Ready task", out)
+        self.assertNotIn("ready-task: Ready task (waiting on:", out)
+        self.assertIn("gated-task: Gated task (waiting on: later-task)", out)
+
+    def test_gated_first_task_does_not_take_next_marker_or_pop_slot(self) -> None:
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["later-task"],
+                    },
+                    {"task_id": "ready-task", "title": "Ready task", "status": "pending"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("#1  [pending] gated-task: Gated task (waiting on: later-task)", out)
+        self.assertNotIn("→ NEXT [pending] gated-task", out)
+        self.assertIn("→ NEXT [pending] ready-task: Ready task", out)
+        self.assertIn("POP FIFO task 'ready-task'", out)
+        self.assertNotIn("POP FIFO task 'gated-task'", out)
+
+        # All pending tasks gated: no NEXT marker and explicit WAITING next line.
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "gated-task",
+                        "title": "Gated task",
+                        "status": "pending",
+                        "depends_on": ["later-task"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("→ NEXT", out)
+        self.assertIn("WAITING (all pending tasks are waiting on dependencies)", out)
+
     def test_disabled_pending_queue_reports_disabled_next(self) -> None:
         (self.queues_dir / "disabled.json").write_text(
             json.dumps([{"task_id": "first", "title": "First task"}]),
@@ -286,6 +383,148 @@ class TestPreviewCLI(unittest.TestCase):
         self.assertIn("rationale: raise coverage", outputs[3])
         self.assertIn("→ SUGGESTED: clean-up: Clean up", outputs[4])
         self.assertNotIn("rationale:", outputs[4])
+
+
+class TestHygieneAudit(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+        self.repo = self.tmp / "hygiene-repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-b", "staging")
+        _git(self.repo, "config", "user.email", "test@example.com")
+        _git(self.repo, "config", "user.name", "Test")
+        (self.repo / "base.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "init")
+
+        for branch in (
+            "main",
+            "master",
+            "production",
+            "prod",
+            "develop",
+            "feat/extra-one",
+            "task/extra-two",
+        ):
+            _git(self.repo, "branch", branch)
+
+        for name, marker in (
+            ("wip1.txt", "ao-interrupted-task-1"),
+            ("wip2.txt", "ao-blocked-task-2"),
+            ("wip3.txt", "manual-wip"),
+        ):
+            (self.repo / name).write_text(marker, encoding="utf-8")
+            _git(self.repo, "stash", "push", "-u", "-m", marker)
+
+        self.proj = {"name": "demo", "path": str(self.repo), "branch": "develop"}
+
+    def test_detects_ao_stashes_and_excludes_manual_stash(self) -> None:
+        audit = preview.audit_repo_hygiene(self.proj)
+        self.assertTrue(audit["exists"])
+        self.assertEqual(len(audit["ao_stashes"]), 2)
+        self.assertTrue(
+            any("ao-interrupted-task-1" in line for line in audit["ao_stashes"])
+        )
+        self.assertTrue(any("ao-blocked-task-2" in line for line in audit["ao_stashes"]))
+        self.assertFalse(any("manual-wip" in line for line in audit["ao_stashes"]))
+
+    def test_detects_extra_branches_excluding_defaults_and_configured(self) -> None:
+        audit = preview.audit_repo_hygiene(self.proj)
+        self.assertEqual(audit["extra_branches"], ["feat/extra-one", "task/extra-two"])
+        for excluded in ("main", "master", "staging", "production", "prod", "develop"):
+            self.assertNotIn(excluded, audit["extra_branches"])
+
+    def test_audit_is_non_destructive(self) -> None:
+        before_stashes = _git(self.repo, "stash", "list").stdout
+        before_branches = _git(self.repo, "branch", "--format=%(refname:short)").stdout
+        before_status = _git(self.repo, "status", "--porcelain").stdout
+        before_head = _git(self.repo, "rev-parse", "HEAD").stdout
+
+        preview.audit_repo_hygiene(self.proj)
+        preview.audit_repo_hygiene(self.proj)
+
+        self.assertEqual(_git(self.repo, "stash", "list").stdout, before_stashes)
+        self.assertEqual(
+            _git(self.repo, "branch", "--format=%(refname:short)").stdout, before_branches
+        )
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, before_status)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD").stdout, before_head)
+
+    def test_missing_and_non_git_paths_are_graceful(self) -> None:
+        missing = preview.audit_repo_hygiene(
+            {"name": "missing", "path": str(self.tmp / "nope"), "branch": "staging"}
+        )
+        self.assertFalse(missing["exists"])
+        self.assertEqual(missing["ao_stashes"], [])
+        self.assertEqual(missing["extra_branches"], [])
+
+        plain = self.tmp / "not-a-repo"
+        plain.mkdir()
+        non_git = preview.audit_repo_hygiene(
+            {"name": "plain", "path": str(plain), "branch": "staging"}
+        )
+        self.assertTrue(non_git["exists"])
+        self.assertEqual(non_git["ao_stashes"], [])
+        self.assertEqual(non_git["extra_branches"], [])
+
+    def test_cli_hygiene_report_and_json(self) -> None:
+        cfg_path = self.tmp / "hygiene-projects.json"
+        cfg = {
+            "primary_model": "tokenrouter-local/demo-free",
+            "queues_dir": str(self.tmp / "queues"),
+            "projects": [
+                {
+                    "name": "demo",
+                    "path": str(self.repo),
+                    "branch": "develop",
+                    "enabled": True,
+                },
+                {
+                    "name": "missing",
+                    "path": str(self.tmp / "nope"),
+                    "branch": "staging",
+                    "enabled": False,
+                },
+            ],
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["preview.py", "--config", str(cfg_path), "--hygiene"]),
+            contextlib.redirect_stdout(stdout),
+        ):
+            rc = preview.main()
+        out = stdout.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("=== demo ===", out)
+        self.assertIn("ao stashes:     2", out)
+        self.assertIn("extra branches: 2", out)
+        self.assertIn("ao-blocked-task-2", out)
+        self.assertIn("feat/extra-one", out)
+        self.assertIn("NEEDS CLEANUP", out)
+        self.assertNotIn("=== missing ===", out)
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(
+                sys, "argv", ["preview.py", "--config", str(cfg_path), "--hygiene", "--all", "--json"]
+            ),
+            contextlib.redirect_stdout(stdout),
+        ):
+            rc = preview.main()
+        self.assertEqual(rc, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual([p["name"] for p in payload], ["demo", "missing"])
+        self.assertTrue(payload[0]["exists"])
+        self.assertEqual(len(payload[0]["ao_stashes"]), 2)
+        self.assertEqual(payload[0]["extra_branches"], ["feat/extra-one", "task/extra-two"])
+        self.assertFalse(payload[1]["exists"])
+        self.assertEqual(payload[1]["ao_stashes"], [])
+        self.assertEqual(payload[1]["extra_branches"], [])
 
 
 if __name__ == "__main__":

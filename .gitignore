@@ -9,4 +9,5 @@ projects.json
 coverage.xml
 coverage/
 queues/*.json
+queues/*.lock
 !queues/_template.json

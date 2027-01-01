@@ -8,7 +8,9 @@ read-only for enabled clean repos whose FIFO queue is currently empty.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
+import subprocess
 import sys
 from typing import Any
 
@@ -17,15 +19,98 @@ sys.path.insert(0, str(BASE_DIR))
 
 import runner  # noqa: E402
 
+HYGIENE_DEFAULT_BRANCHES = {"main", "master", "staging", "production", "prod"}
+HYGIENE_STASH_MARKERS = ("ao-interrupted-", "ao-blocked-")
 
-def fmt_task(task: dict[str, Any], idx: int) -> str:
+
+def _git_lines(repo: pathlib.Path, args: list[str]) -> list[str]:
+    """Run a read-only git command with a short timeout; empty list on any failure."""
+    try:
+        result = runner.run_cmd(["git", *args], repo, 10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.rstrip("\n") for line in result.stdout.splitlines() if line.strip()]
+
+
+def audit_repo_hygiene(proj: dict[str, Any]) -> dict[str, Any]:
+    """Read-only audit of leftover orchestrator stashes and extra local branches.
+
+    Never modifies git state. Missing paths and non-git directories return empty
+    lists instead of raising.
+    """
+    repo = pathlib.Path(proj["path"])
+    audit: dict[str, Any] = {
+        "name": proj.get("name", repo.name),
+        "path": str(repo),
+        "exists": repo.exists(),
+        "ao_stashes": [],
+        "extra_branches": [],
+    }
+    if not audit["exists"]:
+        return audit
+
+    stash_lines = _git_lines(repo, ["stash", "list", "--format=%gd: %s"])
+    audit["ao_stashes"] = [
+        line for line in stash_lines if any(marker in line for marker in HYGIENE_STASH_MARKERS)
+    ]
+
+    configured_branch = proj.get("branch") or "staging"
+    excluded = HYGIENE_DEFAULT_BRANCHES | {configured_branch}
+    branches = _git_lines(repo, ["branch", "--format=%(refname:short)"])
+    audit["extra_branches"] = [b for b in branches if b not in excluded]
+    return audit
+
+
+def fmt_hygiene_report(audit: dict[str, Any]) -> str:
+    lines = [f"=== {audit['name']} ===", f"  path:           {audit['path']}"]
+    if not audit["exists"]:
+        lines.append("  status:         MISSING (path does not exist)")
+        return "\n".join(lines)
+
+    stashes = audit["ao_stashes"]
+    branches = audit["extra_branches"]
+    lines.append(f"  ao stashes:     {len(stashes)}")
+    lines.extend(f"      {line}" for line in stashes)
+    lines.append(f"  extra branches: {len(branches)}")
+    lines.extend(f"      {branch}" for branch in branches)
+    if stashes or branches:
+        lines.append("  status:         NEEDS CLEANUP (inspect stashes/branches manually)")
+    else:
+        lines.append("  status:         clean")
+    return "\n".join(lines)
+
+
+def has_unmet_deps(task: dict[str, Any], done_ids: set[str]) -> bool:
+    return any(dep not in done_ids for dep in task.get("depends_on") or [])
+
+
+def fmt_task(
+    task: dict[str, Any],
+    idx: int,
+    done_ids: set[str] | None = None,
+    is_next: bool | None = None,
+) -> str:
     tid = task["task_id"]
     status = task.get("status", "pending")
     title = task.get("title", tid)
     branch = task.get("branch")
     br_tag = f" [branch:{branch}]" if branch else ""
-    marker = "→ NEXT" if idx == 0 and status == "pending" else f"  #{idx + 1} "
-    return f"    {marker} [{status}]{br_tag} {tid}: {title}"
+    waiting_tag = ""
+    waiting: list[str] = []
+    if status == "pending":
+        done = done_ids or set()
+        waiting = [dep for dep in task.get("depends_on") or [] if dep not in done]
+        if waiting:
+            waiting_tag = f" (waiting on: {', '.join(waiting)})"
+    next_eligible = idx == 0 if is_next is None else is_next
+    marker = (
+        "→ NEXT"
+        if next_eligible and status == "pending" and not waiting
+        else f"  #{idx + 1} "
+    )
+    return f"    {marker} [{status}]{br_tag} {tid}: {title}{waiting_tag}"
 
 
 def main() -> int:
@@ -38,12 +123,19 @@ def main() -> int:
         action="store_true",
         help="For enabled clean repos with an empty queue, ask ao-orchestrator (read-only) what it would pick",
     )
+    parser.add_argument(
+        "--hygiene",
+        action="store_true",
+        help="Read-only audit of leftover ao stashes and extra local task branches per repo",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --hygiene, print the audit as JSON",
+    )
     args = parser.parse_args()
 
     cfg = runner.load_json(pathlib.Path(args.config), {})
-    state = runner.load_json(
-        runner.STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False}
-    )
 
     projects = cfg.get("projects", [])
     if args.project:
@@ -53,6 +145,20 @@ def main() -> int:
             return 2
     elif not args.all:
         projects = [p for p in projects if p.get("enabled", False)]
+
+    if args.hygiene:
+        audits = [audit_repo_hygiene(p) for p in projects]
+        if args.json:
+            print(json.dumps(audits, indent=2))
+        else:
+            for audit in audits:
+                print(fmt_hygiene_report(audit))
+                print()
+        return 0
+
+    state = runner.load_json(
+        runner.STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False}
+    )
 
     if args.discover:
         proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
@@ -75,19 +181,19 @@ def main() -> int:
 
         qpath = runner.resolve_queue_path(proj, cfg)
         queue = runner.load_queue(qpath)
+        normalized_queue = [runner.normalize_task(t, proj) for t in queue]
+        done_ids = completed_ids | {
+            nt["task_id"] for nt in normalized_queue if nt.get("status") == "done"
+        }
         pending_entries = [
-            runner.normalize_task(t, proj)
-            for t in queue
-            if (t.get("status", "pending") if isinstance(t, dict) else "pending") == "pending"
+            nt for nt in normalized_queue if nt.get("status", "pending") == "pending"
         ]
         pending = [
             nt for nt in pending_entries
             if nt["task_id"] not in completed_ids and nt["task_id"] not in blocked_ids
         ]
         other_items = [
-            runner.normalize_task(t, proj)
-            for t in queue
-            if (t.get("status", "pending") if isinstance(t, dict) else "pending") != "pending"
+            nt for nt in normalized_queue if nt.get("status", "pending") != "pending"
         ]
 
         print(f"=== {name} ({'enabled' if enabled else 'disabled'}) ===")
@@ -112,18 +218,36 @@ def main() -> int:
         )
 
         if pending:
+            next_pos = next(
+                (
+                    i
+                    for i, nt in enumerate(pending)
+                    if not has_unmet_deps(nt, done_ids)
+                ),
+                None,
+            )
             print("  pending queue (FIFO order):")
             for i, nt in enumerate(pending):
-                print(fmt_task(nt, i))
-            next_tid = pending[0]["task_id"]
-            if not enabled:
-                print(f"  next:      DISABLED (would pop '{next_tid}' when enabled)")
-            elif branch != expected_branch:
-                print(f"  next:      SKIP (wrong branch '{branch}')")
-            elif dirty:
-                print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                print(fmt_task(nt, i, done_ids, is_next=(i == next_pos)))
+            if next_pos is None:
+                if not enabled:
+                    print("  next:      DISABLED (all pending tasks are waiting on dependencies)")
+                elif branch != expected_branch:
+                    print(f"  next:      SKIP (wrong branch '{branch}')")
+                elif dirty:
+                    print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                else:
+                    print("  next:      WAITING (all pending tasks are waiting on dependencies)")
             else:
-                print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
+                next_tid = pending[next_pos]["task_id"]
+                if not enabled:
+                    print(f"  next:      DISABLED (would pop '{next_tid}' when enabled)")
+                elif branch != expected_branch:
+                    print(f"  next:      SKIP (wrong branch '{branch}')")
+                elif dirty:
+                    print("  next:      SKIP (dirty worktree — commit/stash WIP first)")
+                else:
+                    print(f"  next:      POP FIFO task '{next_tid}' (no orchestrator LLM call)")
         else:
             queue_only = runner.is_queue_only(proj, cfg)
             idle_skip, idle_reason = runner.should_skip_idle_orchestrator(repo, pstate, cfg)
