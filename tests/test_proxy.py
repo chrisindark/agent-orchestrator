@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
@@ -545,6 +546,93 @@ class _FakeStreamResponse:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+@unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
+class TestApiKeyPool(unittest.TestCase):
+    def setUp(self) -> None:
+        proxy.KEY_POOLS.pop("tokenrouter", None)
+        proxy._KEY_CURSORS.pop("tokenrouter", None)
+
+    def test_configured_keys_primary_numbered_and_csv(self) -> None:
+        pcfg = {"api_key": "primary-key"}
+        env = {
+            "TOKENROUTER_API_KEY_2": "second-key",
+            "TOKENROUTER_API_KEYS": "csv-key,primary-key",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            keys = proxy._configured_keys("tokenrouter", pcfg)
+        self.assertEqual(keys, ["primary-key", "csv-key", "second-key"])
+
+    def test_acquire_round_robin_skips_cooling_key(self) -> None:
+        pcfg = {"api_key": "k1"}
+
+        async def scenario() -> None:
+            with mock.patch.dict(os.environ, {"TOKENROUTER_API_KEY_2": "k2"}, clear=False):
+                first = await proxy.acquire_key_state("tokenrouter", pcfg)
+                second = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertEqual(first["key"], "k1")
+                self.assertEqual(second["key"], "k2")
+                first["cooldown_until"] = time.monotonic() + 60
+                third = await proxy.acquire_key_state("tokenrouter", pcfg)
+                self.assertEqual(third["key"], "k2")
+
+        asyncio.run(scenario())
+
+    def test_429_fails_over_to_second_key_and_uses_both_auth_headers(self) -> None:
+        pcfg = proxy.PROVIDERS["tokenrouter"]
+        upstream_429 = httpx.Response(
+            429, headers={"retry-after": "1"}, json={"error": {"message": "rate limited"}}
+        )
+        upstream_ok = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-pool",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                "choices": [{"message": {"content": "ok"}}],
+            },
+        )
+        env = {"TOKENROUTER_API_KEY_2": "test-key-two"}
+        seen_auth: list[str] = []
+
+        async def fake_request(method: str, url: str, headers: dict, content: bytes):
+            # Snapshot: the proxy mutates the same headers dict per key.
+            seen_auth.append(headers["Authorization"])
+            return upstream_429 if len(seen_auth) == 1 else upstream_ok
+
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(proxy, "MAX_ATTEMPTS", 3),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 0.0),
+            mock.patch("asyncio.sleep", new=mock.AsyncMock()),
+            mock.patch.object(proxy.client, "request", new=fake_request),
+        ):
+            proxy.KEY_POOLS.pop("tokenrouter", None)
+            client = TestClient(proxy.app)
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "deepseek/deepseek-v4.1-flash-1214-free",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(seen_auth), 2)
+        self.assertEqual(seen_auth, ["Bearer test-key", "Bearer test-key-two"])
+        pool = proxy.KEY_POOLS["tokenrouter"]
+        self.assertEqual(pool["test-key"]["rate_limited"], 1)
+        self.assertEqual(pool["test-key-two"]["success"], 1)
+
+    def test_health_reports_key_count_and_masked_keys(self) -> None:
+        with mock.patch.dict(os.environ, {"TOKENROUTER_API_KEY_2": "secret-key-two"}, clear=False):
+            proxy.KEY_POOLS.pop("tokenrouter", None)
+            client = TestClient(proxy.app)
+            health = client.get("/health").json()
+        tr = health["providers"]["tokenrouter"]
+        self.assertEqual(tr["key_count"], 2)
+        self.assertEqual([k["key"] for k in tr["keys"]], ["tes…-key", "sec…-two"])
+        self.assertTrue(all("secret" not in k["key"] and "test-key" != k["key"] for k in tr["keys"]))
 
 
 if __name__ == "__main__":
