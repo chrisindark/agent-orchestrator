@@ -204,6 +204,65 @@ class TestDiscoverCLI(unittest.TestCase):
         self.assertTrue(new_entry.get("discovered_at"))
         self.assertEqual(snapshot_repo(), before)
 
+    def test_enqueue_rereads_under_lock_preserving_concurrent_updates_and_wrapper(self) -> None:
+        wrapper = {
+            "schema": 3,
+            "meta": {"keep": True},
+            "tasks": [
+                {
+                    "task_id": "existing-task",
+                    "title": "Existing",
+                    "status": "pending",
+                    "custom": "v1",
+                },
+                {"task_id": "other-task", "title": "Other", "status": "pending"},
+            ],
+        }
+        self.queue_path.write_text(json.dumps(wrapper), encoding="utf-8")
+        plan = {
+            "task_id": "discovered-task",
+            "title": "Discovered task",
+            "instructions": "Implement coverage",
+        }
+
+        def ask_side_effect(*_args: object, **_kwargs: object):
+            # Simulate a runner/cleanup update landing after discover's initial read.
+            with runner.queue_lock(self.queue_path):
+                items, wrapper_doc = runner.load_queue_document(self.queue_path)
+                items[0]["status"] = "in_progress"
+                items[0]["custom"] = "v2"
+                items[0]["runner_added"] = {"a": 1}
+                items.append(
+                    {"task_id": "runner-inserted", "title": "Inserted", "status": "pending"}
+                )
+                runner.save_queue(self.queue_path, items, wrapper_doc)
+            return True, plan
+
+        ask = mock.Mock(side_effect=ask_side_effect)
+        rc, out, _ = self._run_main(
+            ["--config", str(self.cfg_path), "--project", "demo", "--enqueue", "--json"],
+            ask,
+        )
+
+        self.assertEqual(rc, 0)
+        results = json.loads(out)
+        self.assertEqual(results["demo"]["enqueued"], 1)
+        doc = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 3)
+        self.assertEqual(doc["meta"], {"keep": True})
+        self.assertEqual(
+            [item["task_id"] for item in doc["tasks"]],
+            ["existing-task", "other-task", "runner-inserted", "discovered-task"],
+        )
+        existing = doc["tasks"][0]
+        self.assertEqual(existing["status"], "in_progress")
+        self.assertEqual(existing["custom"], "v2")
+        self.assertEqual(existing["runner_added"], {"a": 1})
+        discovered = doc["tasks"][-1]
+        self.assertEqual(discovered["status"], "pending")
+        self.assertEqual(discovered["source"], "discovery")
+
     def test_dry_run_previews_without_enqueueing(self) -> None:
         plan = {
             "task_id": "dry-task",

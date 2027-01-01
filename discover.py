@@ -200,10 +200,27 @@ def main() -> int:
 
         enqueued = 0
         if args.enqueue and discovered:
-            updated_queue = list(raw_queue) + discovered
-            runner.save_queue(qpath, updated_queue)
-            enqueued = len(discovered)
-            print(f"  enqueued {enqueued} task(s) into {qpath}", file=out)
+            # Re-read the queue under the cross-process lock so concurrent
+            # runner/cleanup updates are never overwritten, and preserve the
+            # optional {"tasks": [...]} wrapper plus unknown fields.
+            with runner.queue_lock(qpath):
+                current_queue, wrapper = runner.load_queue_document(qpath)
+                present_ids = {
+                    runner.normalize_task(item, proj)["task_id"] for item in current_queue
+                }
+                for entry in discovered:
+                    tid = entry["task_id"]
+                    if tid in present_ids:
+                        continue
+                    current_queue.append(entry)
+                    present_ids.add(tid)
+                    enqueued += 1
+                if enqueued:
+                    runner.save_queue(qpath, current_queue, wrapper)
+            if enqueued:
+                print(f"  enqueued {enqueued} task(s) into {qpath}", file=out)
+            else:
+                print(f"  skip:  discovered task(s) already present in {qpath.name}", file=out)
         elif discovered and not args.json:
             if args.dry_run:
                 print(f"\n  (dry-run only — nothing enqueued in {qpath.name})", file=out)

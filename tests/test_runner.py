@@ -846,7 +846,7 @@ class TestRunnerHelpers(unittest.TestCase):
                 try:
                     barrier.wait(timeout=5)
                     runner.update_queue_item_status(
-                        qpath, idx, proj, "done", {"last_error": f"err-{idx}"}
+                        qpath, f"task-{idx}", proj, "done", {"last_error": f"err-{idx}"}
                     )
                 except BaseException as exc:
                     errors.append(exc)
@@ -863,6 +863,145 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertEqual(updated[idx]["task_id"], f"task-{idx}")
                 self.assertEqual(updated[idx]["status"], "done")
                 self.assertEqual(updated[idx]["last_error"], f"err-{idx}")
+
+    def test_update_queue_item_status_targets_task_id_after_reorder_and_preserves_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            proj = {"name": "demo", "branch": "staging"}
+            wrapper = {
+                "schema": 2,
+                "meta": {"owner": "ops", "keep": [1, 2, 3]},
+                "tasks": [
+                    {"task_id": "task-a", "title": "A", "status": "done", "custom_a": True},
+                    {"task_id": "task-b", "title": "B", "status": "in_progress", "custom_b": {"x": 1}},
+                    {"task_id": "task-c", "title": "C", "status": "pending", "custom_c": "keep"},
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+
+            # Simulate cleanup/archiving + reorder shifting task-b from index 1 to 0.
+            with runner.queue_lock(qpath):
+                items, wrapper_doc = runner.load_queue_document(qpath)
+                items = [items[1], items[2]]  # task-a archived/removed, task-b now index 0
+                items[0]["status"] = "pending"
+                runner.save_queue(qpath, items, wrapper_doc)
+
+            # Update by task_id: body must hit task-b, never the shifted index 1 (task-c).
+            runner.update_queue_item_status(
+                qpath, "task-b", proj, "done", {"commit_msg": "done-b", "remove_me": None}
+            )
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["schema"], 2)
+            self.assertEqual(doc["meta"], {"owner": "ops", "keep": [1, 2, 3]})
+            by_id = {i["task_id"]: i for i in doc["tasks"]}
+            self.assertEqual(by_id["task-b"]["status"], "done")
+            self.assertEqual(by_id["task-b"]["commit_msg"], "done-b")
+            self.assertEqual(by_id["task-b"]["custom_b"], {"x": 1})
+            self.assertEqual(by_id["task-c"]["status"], "pending")
+            self.assertEqual(by_id["task-c"]["custom_c"], "keep")
+
+            # Unknown task_id must be a no-op, not touch another item.
+            before = qpath.read_text(encoding="utf-8")
+            runner.update_queue_item_status(qpath, "missing-task", proj, "blocked")
+            self.assertEqual(qpath.read_text(encoding="utf-8"), before)
+
+    def test_update_queue_item_status_concurrent_preserves_wrapper_and_unknown_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            count = 8
+            wrapper = {
+                "format": "v2",
+                "custom_meta": {"trace": "abc"},
+                "tasks": [
+                    {
+                        "task_id": f"task-{idx}",
+                        "title": f"Task {idx}",
+                        "status": "pending",
+                        "unknown_field": f"keep-{idx}",
+                    }
+                    for idx in range(count)
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+            proj = {"name": "demo", "branch": "staging"}
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(count)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    runner.update_queue_item_status(
+                        qpath, f"task-{idx}", proj, "done", {"last_error": f"err-{idx}"}
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["format"], "v2")
+            self.assertEqual(doc["custom_meta"], {"trace": "abc"})
+            for idx, item in enumerate(doc["tasks"]):
+                self.assertEqual(item["task_id"], f"task-{idx}")
+                self.assertEqual(item["status"], "done")
+                self.assertEqual(item["last_error"], f"err-{idx}")
+                self.assertEqual(item["unknown_field"], f"keep-{idx}")
+
+    def test_pop_claim_is_atomic_under_queue_lock_and_preserves_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            wrapper = {
+                "version": 3,
+                "meta": {"owner": "ops"},
+                "tasks": [
+                    {
+                        "task_id": "only-task",
+                        "title": "Only",
+                        "status": "pending",
+                        "unknown_field": {"keep": True},
+                    }
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+            proj = {"name": "demo", "branch": "staging"}
+            pstate = {"completed": [], "blocked": []}
+
+            claims: list[str] = []
+            claims_lock = threading.Lock()
+            barrier = threading.Barrier(6)
+
+            def worker() -> None:
+                barrier.wait(timeout=5)
+                popped = runner.pop_next_queued_task(qpath, proj, pstate, claim=True)
+                if popped is not None:
+                    with claims_lock:
+                        claims.append(popped[1]["task_id"])
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(claims, ["only-task"])
+
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["version"], 3)
+            self.assertEqual(doc["meta"], {"owner": "ops"})
+            self.assertEqual(doc["tasks"][0]["status"], "in_progress")
+            self.assertEqual(doc["tasks"][0]["unknown_field"], {"keep": True})
+
+            # Already claimed -> no other caller can select it.
+            self.assertIsNone(runner.pop_next_queued_task(qpath, proj, pstate, claim=True))
 
     def test_save_state_merges_daily_usage_and_cooldowns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3427,6 +3566,88 @@ class TestDependencyGatingAndRequeue(unittest.TestCase):
         messages = "\n".join(str(call.args[0]) for call in log_mock.call_args_list)
         self.assertIn("project 'missing' not found", messages)
         self.assertIn("task 'missing-task' not found", messages)
+
+    def test_requeue_preserves_queue_wrapper_and_unknown_fields(self) -> None:
+        cfg_path = self.tmp / "projects.json"
+        cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self._proj()]}),
+            encoding="utf-8",
+        )
+        wrapper = {
+            "schema": 4,
+            "meta": {"owner": "ops"},
+            "tasks": [
+                {
+                    "task_id": "task-one",
+                    "title": "Task One",
+                    "status": "blocked",
+                    "last_error": "boom",
+                    "unknown_field": {"keep": True},
+                },
+                {"task_id": "task-two", "title": "Task Two", "status": "pending"},
+            ],
+        }
+        runner.save_json_atomic(self.queue_path, wrapper)
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:task-one",
+                        "completed": [],
+                        "blocked": [{"task_id": "task-one", "issues": ["boom"]}],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "demo", "--requeue", "task-one"]),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(runner, "log"),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        doc = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 4)
+        self.assertEqual(doc["meta"], {"owner": "ops"})
+        self.assertEqual([t["task_id"] for t in doc["tasks"]], ["task-one", "task-two"])
+        requeued = doc["tasks"][0]
+        self.assertEqual(requeued["status"], "pending")
+        self.assertEqual(requeued["previous_error"], "boom")
+        self.assertEqual(requeued["unknown_field"], {"keep": True})
+
+    def test_recover_interrupted_state_preserves_wrapper_and_unknown_fields(self) -> None:
+        wrapper = {
+            "schema": 7,
+            "meta": {"trace": "recover"},
+            "tasks": [
+                {
+                    "task_id": "interrupted-one",
+                    "title": "Interrupted",
+                    "status": "in_progress",
+                    "unknown_field": "keep",
+                },
+                {"task_id": "next-one", "title": "Next", "status": "pending", "extra": 5},
+            ],
+        }
+        runner.save_json_atomic(self.queue_path, wrapper)
+        proj = {"name": "demo", "path": str(self.tmp / "repo"), "branch": "staging"}
+        state = {"projects": {"demo": {"completed": [], "blocked": []}}}
+        runner.recover_interrupted_state([proj], {"queues_dir": str(self.queues)}, state, allow_dirty=False)
+        doc = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 7)
+        self.assertEqual(doc["meta"], {"trace": "recover"})
+        first, second = doc["tasks"]
+        self.assertEqual(first["status"], "pending")
+        self.assertEqual(first["last_error"], "interrupted_before_completion")
+        self.assertIn("recovered_at", first)
+        self.assertEqual(first["unknown_field"], "keep")
+        self.assertEqual(second["status"], "pending")
+        self.assertEqual(second["extra"], 5)
 
 
 class TestParallelRepoWorkers(unittest.TestCase):

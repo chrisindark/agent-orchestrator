@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -304,6 +305,120 @@ class TestCleanupArchive(CleanupScriptTestBase):
             p for p in archive_dir.rglob("*.tmp")
         ]
         self.assertEqual(leftovers, [])
+
+    def test_apply_waits_for_runner_lock_and_rereads_preserving_wrapper(self) -> None:
+        queues_dir = self.root / "custom-queues"
+        queues_dir.mkdir()
+        queue_path = queues_dir / "demo.json"
+        wrapper = {
+            "schema": 5,
+            "meta": {"owner": "ops"},
+            "tasks": [
+                {
+                    "task_id": "old-done",
+                    "title": "old done",
+                    "status": "done",
+                    "updated_at": _iso_days_ago(30),
+                    "custom": {"keep": True},
+                },
+                {"task_id": "pending-old", "title": "pending", "status": "pending"},
+            ],
+        }
+        _write_json(queue_path, wrapper)
+        archive_path = queues_dir / "archive" / "demo.json"
+
+        holder_code = (
+            "import json, pathlib, sys, time\n"
+            "sys.path.insert(0, sys.argv[4])\n"
+            "import runner\n"
+            "qpath = pathlib.Path(sys.argv[1])\n"
+            "ready = pathlib.Path(sys.argv[2])\n"
+            "release = pathlib.Path(sys.argv[3])\n"
+            "with runner.queue_lock(qpath):\n"
+            "    ready.write_text('locked', encoding='utf-8')\n"
+            "    deadline = time.time() + 15\n"
+            "    while not release.exists() and time.time() < deadline:\n"
+            "        time.sleep(0.02)\n"
+            "    doc = json.loads(qpath.read_text(encoding='utf-8'))\n"
+            "    doc['tasks'].append({'task_id': 'runner-added', 'title': 'Runner added', "
+            "'status': 'pending', 'unknown_field': 'keep'})\n"
+            "    tmp = qpath.with_name(qpath.name + '.holder.tmp')\n"
+            "    tmp.write_text(json.dumps(doc, indent=2) + '\\n', encoding='utf-8')\n"
+            "    tmp.replace(qpath)\n"
+        )
+        ready = self.root / "holder.ready"
+        release = self.root / "holder.release"
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                holder_code,
+                str(queue_path),
+                str(ready),
+                str(release),
+                str(ROOT),
+            ]
+        )
+        try:
+            deadline = time.time() + 10
+            while not ready.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "holder failed to acquire runner.queue_lock")
+
+            cleanup = subprocess.Popen(
+                [
+                    str(self.root / "cleanup.sh"),
+                    "--apply",
+                    "--days",
+                    "14",
+                    "--queues-dir",
+                    str(queues_dir),
+                    "--skip-logs",
+                    "--skip-opencode",
+                    "--skip-audit",
+                ],
+                cwd=self.root,
+                env={
+                    **os.environ,
+                    "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                time.sleep(0.8)
+                self.assertIsNone(
+                    cleanup.poll(),
+                    "cleanup.sh must block on the queue lock held by runner.py",
+                )
+                self.assertFalse(archive_path.exists())
+                release.write_text("go", encoding="utf-8")
+                out, err = cleanup.communicate(timeout=30)
+            finally:
+                if cleanup.poll() is None:
+                    cleanup.kill()
+                    cleanup.wait(timeout=5)
+            self.assertEqual(cleanup.returncode, 0, err)
+            self.assertIn("Archived 1 done item(s)", out)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+
+        archived = json.loads(archive_path.read_text(encoding="utf-8"))
+        self.assertEqual([i["task_id"] for i in archived], ["old-done"])
+        self.assertEqual(archived[0]["custom"], {"keep": True})
+
+        doc = json.loads(queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 5)
+        self.assertEqual(doc["meta"], {"owner": "ops"})
+        self.assertEqual(
+            [item["task_id"] for item in doc["tasks"]],
+            ["pending-old", "runner-added"],
+        )
+        self.assertEqual(doc["tasks"][1]["unknown_field"], "keep")
 
     def test_apply_skips_queue_when_existing_archive_is_corrupt(self) -> None:
         queues_dir = self.root / "custom-queues"

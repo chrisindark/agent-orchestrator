@@ -139,7 +139,9 @@ CLEANUP_QUEUES_DIR="$QUEUES_DIR" \
 python3 - <<'PY'
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import pathlib
@@ -322,6 +324,34 @@ def load_archive_entries(path: pathlib.Path) -> list[dict] | None:
     return list(data)
 
 
+@contextlib.contextmanager
+def queue_file_lock(path: pathlib.Path):
+    """Serialize queue mutations on runner.py's matching <queue>.lock file."""
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def split_archivable(
+    items: list[object], cutoff: dt.datetime
+) -> tuple[list[dict], list[object]]:
+    to_archive: list[dict] = []
+    remaining: list[object] = []
+    for item in items:
+        if isinstance(item, dict) and item.get("status") == "done":
+            updated = parse_updated_at(item.get("updated_at"))
+            if updated is not None and updated < cutoff:
+                to_archive.append(item)
+                continue
+        remaining.append(item)
+    return to_archive, remaining
+
+
 def section_archive() -> None:
     header("2. Queue archiving (done items only)")
     if SKIP_ARCHIVE:
@@ -338,26 +368,16 @@ def section_archive() -> None:
     for qpath in sorted(QUEUES_DIR.glob("*.json")):
         if qpath.name == "_template.json" or not qpath.is_file():
             continue
-        loaded = load_queue_file(qpath)
-        if loaded is None:
-            continue
-        items, wrapper = loaded
-        to_archive: list[dict] = []
-        remaining: list[object] = []
-        for item in items:
-            if isinstance(item, dict) and item.get("status") == "done":
-                updated = parse_updated_at(item.get("updated_at"))
-                if updated is not None and updated < cutoff:
-                    to_archive.append(item)
-                    continue
-            remaining.append(item)
-
-        if not to_archive:
-            continue
-        stem = qpath.stem
-        archive_path = archive_dir / f"{stem}.json"
-        ids = [str(item.get("task_id", "")) for item in to_archive]
         if not APPLY:
+            loaded = load_queue_file(qpath)
+            if loaded is None:
+                continue
+            items, _wrapper = loaded
+            to_archive, _remaining = split_archivable(items, cutoff)
+            if not to_archive:
+                continue
+            stem = qpath.stem
+            ids = [str(item.get("task_id", "")) for item in to_archive]
             moved_any = True
             print(
                 f"Would archive {len(to_archive)} done item(s) from {qpath.name} "
@@ -365,44 +385,58 @@ def section_archive() -> None:
             )
             continue
 
-        existing = load_archive_entries(archive_path)
-        if existing is None:
-            print(
-                f"  Skipping {qpath.name}: existing archive archive/{stem}.json is "
-                "unreadable or unexpected; leaving queue and archive untouched."
-            )
-            continue
-        seen: set[str] = set()
-        merged: list[dict] = []
-        for entry in existing:
-            tid = str(entry.get("task_id", ""))
-            if tid and tid in seen:
+        # APPLY: hold the same <queue>.lock flock used by runner.py/discover.py
+        # and re-read the queue inside the lock so concurrent runner updates
+        # (status changes, appends, reordering) are preserved.
+        with queue_file_lock(qpath):
+            loaded = load_queue_file(qpath)
+            if loaded is None:
                 continue
-            if tid:
-                seen.add(tid)
-            merged.append(entry)
-        added = 0
-        for entry in to_archive:
-            tid = str(entry.get("task_id", ""))
-            if tid and tid in seen:
+            items, wrapper = loaded
+            to_archive, remaining = split_archivable(items, cutoff)
+            if not to_archive:
                 continue
-            if tid:
-                seen.add(tid)
-            merged.append(entry)
-            added += 1
+            stem = qpath.stem
+            archive_path = archive_dir / f"{stem}.json"
+            existing = load_archive_entries(archive_path)
+            if existing is None:
+                print(
+                    f"  Skipping {qpath.name}: existing archive archive/{stem}.json is "
+                    "unreadable or unexpected; leaving queue and archive untouched."
+                )
+                continue
+            seen: set[str] = set()
+            merged: list[dict] = []
+            for entry in existing:
+                tid = str(entry.get("task_id", ""))
+                if tid and tid in seen:
+                    continue
+                if tid:
+                    seen.add(tid)
+                merged.append(entry)
+            added = 0
+            for entry in to_archive:
+                tid = str(entry.get("task_id", ""))
+                if tid and tid in seen:
+                    continue
+                if tid:
+                    seen.add(tid)
+                merged.append(entry)
+                added += 1
 
-        atomic_write_json(archive_path, merged)
-        if wrapper is not None:
-            wrapper["tasks"] = remaining
-            atomic_write_json(qpath, wrapper)
-        else:
-            atomic_write_json(qpath, remaining)
-        moved_any = True
-        print(
-            f"Archived {added} done item(s) from {qpath.name} to "
-            f"archive/{stem}.json (skipped {len(to_archive) - added} duplicate task_id); "
-            f"{len(remaining)} item(s) left in queue."
-        )
+            atomic_write_json(archive_path, merged)
+            if wrapper is not None:
+                updated_wrapper = dict(wrapper)
+                updated_wrapper["tasks"] = remaining
+                atomic_write_json(qpath, updated_wrapper)
+            else:
+                atomic_write_json(qpath, remaining)
+            moved_any = True
+            print(
+                f"Archived {added} done item(s) from {qpath.name} to "
+                f"archive/{stem}.json (skipped {len(to_archive) - added} duplicate task_id); "
+                f"{len(remaining)} item(s) left in queue."
+            )
 
     if not moved_any:
         print(f"No done queue items older than {DAYS} day(s) to archive.")

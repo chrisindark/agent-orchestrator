@@ -81,8 +81,8 @@ _CORE_LOG_PREFIXES = ("runner.log", "proxy.log", "watchdog.log")
 _LOGGER_LOCK = threading.RLock()
 _STATE_MEM_LOCK = threading.RLock()
 _LAST_LOGGED_SKIP_LOCK = threading.Lock()
-_QUEUE_LOCKS_GUARD = threading.Lock()
-_QUEUE_LOCKS: dict[str, threading.Lock] = {}
+_QUEUE_THREAD_LOCKS_GUARD = threading.Lock()
+_QUEUE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
 _FALLBACK_POLL_SEC = 1.0
 _STOP_POLL_SEC = 0.25
@@ -275,7 +275,11 @@ def save_json_atomic(path: pathlib.Path, data: Any) -> None:
 
 @contextlib.contextmanager
 def state_lock() -> Iterator[None]:
-    """Serialize read-modify-write access to state/state.json across runner.py and discover.py."""
+    """Serialize read-modify-write access to state/state.json across runner.py and discover.py.
+
+    Lock ordering: acquire state_lock before queue_lock; never acquire
+    state_lock while holding queue_lock.
+    """
     STATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with STATE_LOCK_PATH.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -401,17 +405,40 @@ def format_history_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _queue_thread_lock(qpath: pathlib.Path) -> threading.Lock:
+    """Return the in-process lock for one queue path (pair with queue_lock's flock)."""
+    key = str(pathlib.Path(qpath).resolve())
+    with _QUEUE_THREAD_LOCKS_GUARD:
+        lock = _QUEUE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _QUEUE_THREAD_LOCKS[key] = lock
+        return lock
+
+
 @contextlib.contextmanager
 def queue_lock(qpath: pathlib.Path) -> Iterator[None]:
-    """Serialize read-modify-write access to a queue file across runner processes."""
-    lock_path = qpath.with_name(qpath.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    """Serialize read-modify-write access to a queue file across threads/processes.
+
+    Acquires the in-process per-queue thread lock and an exclusive ``flock`` on
+    the matching ``<queue>.lock`` file (shared with discover.py and cleanup.sh).
+    Not reentrant: never call queue_lock while already holding the same queue's
+    lock.
+
+    Lock ordering (deadlock-free): when both are required, acquire state_lock()
+    before queue_lock(). Never acquire state_lock() while holding queue_lock(),
+    and never acquire queue_lock() while holding _STATE_MEM_LOCK (snapshot state
+    fields under _STATE_MEM_LOCK before entering this context).
+    """
+    with _queue_thread_lock(qpath):
+        lock_path = qpath.with_name(qpath.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _parse_total_calls(entry: Any) -> int:
@@ -1294,29 +1321,40 @@ def resolve_queue_path(proj: dict[str, Any], cfg: dict[str, Any]) -> pathlib.Pat
     return central
 
 
-def load_queue(qpath: pathlib.Path) -> list[Any]:
+def load_queue_document(qpath: pathlib.Path) -> tuple[list[Any], dict[str, Any] | None]:
+    """Load queue items and the optional wrapper document.
+
+    Returns ``(items, wrapper)`` where ``wrapper`` is the original
+    ``{"tasks": [...]}`` object (preserving unknown metadata fields) or None
+    for a plain list file.
+    """
     if not qpath.exists():
-        return []
+        return [], None
     data = json.loads(qpath.read_text(encoding="utf-8"))
     if isinstance(data, list):
-        return data
+        return data, None
     if isinstance(data, dict) and isinstance(data.get("tasks"), list):
-        return data["tasks"]
+        return data["tasks"], data
     raise ValueError(f"Queue file {qpath} must be a JSON list or {{\"tasks\": [...]}}")
 
 
-def save_queue(qpath: pathlib.Path, items: list[Any]) -> None:
-    save_json_atomic(qpath, items)
+def load_queue(qpath: pathlib.Path) -> list[Any]:
+    items, _ = load_queue_document(qpath)
+    return items
 
 
-def _queue_lock(qpath: pathlib.Path) -> threading.Lock:
-    key = str(pathlib.Path(qpath).resolve())
-    with _QUEUE_LOCKS_GUARD:
-        lock = _QUEUE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _QUEUE_LOCKS[key] = lock
-        return lock
+def save_queue(
+    qpath: pathlib.Path,
+    items: list[Any],
+    wrapper: dict[str, Any] | None = None,
+) -> None:
+    """Atomically write queue items, preserving an optional wrapper and its fields."""
+    if wrapper is not None:
+        document = dict(wrapper)
+        document["tasks"] = items
+        save_json_atomic(qpath, document)
+    else:
+        save_json_atomic(qpath, items)
 
 
 def _to_str_list(value: Any) -> list[str]:
@@ -1395,50 +1433,94 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _push_pending_blocks_claim(nt: dict[str, Any]) -> bool:
+    marker = nt.get("push_pending")
+    if not isinstance(marker, dict):
+        return False
+    due, _ = push_pending_is_due(marker)
+    return not due
+
+
+def _queue_task_index(items: list[Any], target: str, proj: dict[str, Any]) -> int | None:
+    for idx, raw in enumerate(items):
+        if normalize_task(raw, proj)["task_id"] == target:
+            return idx
+    return None
+
+
 def pop_next_queued_task(
-    qpath: pathlib.Path, proj: dict[str, Any], pstate: dict[str, Any]
+    qpath: pathlib.Path,
+    proj: dict[str, Any],
+    pstate: dict[str, Any],
+    *,
+    claim: bool = False,
 ) -> tuple[int, dict[str, Any], list[Any]] | None:
+    """Select the next pending queue task, optionally claiming it as in_progress.
+
+    Selection and the in_progress transition happen atomically under the
+    cross-process queue lock, and the update is keyed by task_id so a
+    concurrent reorder/archive cannot target a different item.
+    """
     if not qpath.exists():
         return None
-    items = load_queue(qpath)
+    # Snapshot state-derived IDs before taking the queue lock (lock ordering:
+    # never acquire queue_lock() while holding _STATE_MEM_LOCK).
     with _STATE_MEM_LOCK:
         completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
         blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
-    normalized = [normalize_task(raw, proj) for raw in items]
-    done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
-    items_by_id: dict[str, dict[str, Any]] = {}
-    for nt in normalized:
-        items_by_id.setdefault(nt["task_id"], nt)
-    name = proj.get("name", "?")
-    for idx, nt in enumerate(normalized):
-        if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
-            continue
-        deps = nt.get("depends_on") or []
-        if deps:
-            unmet: list[str] = []
-            for dep in deps:
-                if dep in done_ids:
-                    continue
-                if dep == nt["task_id"]:
-                    unmet.append(f"{dep} (self-dependency)")
-                    continue
-                dep_item = items_by_id.get(dep)
-                dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
-                if dep in blocked_ids or dep_status == "blocked":
-                    unmet.append(f"{dep} (blocked)")
-                elif dep_item is None:
-                    unmet.append(f"{dep} (missing)")
-                else:
-                    unmet.append(f"{dep} ({dep_status or 'pending'})")
-            if unmet:
-                detail = ", ".join(unmet)
-                log_key = f"depends:{name}:{nt['task_id']}"
-                if _LAST_LOGGED_SKIP.get(log_key) != detail:
-                    _LAST_LOGGED_SKIP[log_key] = detail
-                    log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+    with queue_lock(qpath):
+        if not qpath.exists():
+            return None
+        items, wrapper = load_queue_document(qpath)
+        normalized = [normalize_task(raw, proj) for raw in items]
+        done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
+        items_by_id: dict[str, dict[str, Any]] = {}
+        for nt in normalized:
+            items_by_id.setdefault(nt["task_id"], nt)
+        name = proj.get("name", "?")
+        for idx, nt in enumerate(normalized):
+            if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
                 continue
-        return idx, nt, items
-    return None
+            deps = nt.get("depends_on") or []
+            if deps:
+                unmet: list[str] = []
+                for dep in deps:
+                    if dep in done_ids:
+                        continue
+                    if dep == nt["task_id"]:
+                        unmet.append(f"{dep} (self-dependency)")
+                        continue
+                    dep_item = items_by_id.get(dep)
+                    dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
+                    if dep in blocked_ids or dep_status == "blocked":
+                        unmet.append(f"{dep} (blocked)")
+                    elif dep_item is None:
+                        unmet.append(f"{dep} (missing)")
+                    else:
+                        unmet.append(f"{dep} ({dep_status or 'pending'})")
+                if unmet:
+                    detail = ", ".join(unmet)
+                    log_key = f"depends:{name}:{nt['task_id']}"
+                    if _LAST_LOGGED_SKIP.get(log_key) != detail:
+                        _LAST_LOGGED_SKIP[log_key] = detail
+                        log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+                    continue
+            if claim:
+                if _push_pending_blocks_claim(nt):
+                    # Push retry not due yet: caller returns retry_later; leave pending.
+                    return idx, nt, items
+                item = dict(items[idx]) if isinstance(items[idx], dict) else {}
+                item.update(nt)
+                item["status"] = "in_progress"
+                item["updated_at"] = now_iso()
+                items[idx] = item
+                save_queue(qpath, items, wrapper)
+                nt = dict(nt)
+                nt["status"] = "in_progress"
+                nt["updated_at"] = item["updated_at"]
+                return idx, nt, items
+            return idx, nt, items
+        return None
 
 
 def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int:
@@ -1447,12 +1529,13 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
     raw_target = str(task_id).strip()
     target = slugify_task_id(raw_target)
     qpath = resolve_queue_path(proj, cfg)
+    # Lock ordering: state_lock() before queue_lock().
     with state_lock(), queue_lock(qpath):
         if not qpath.exists():
             log(f"[{name}] ERROR: cannot requeue '{task_id}': queue file not found: {qpath}")
             return 1
         try:
-            items = load_queue(qpath)
+            items, wrapper = load_queue_document(qpath)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             log(f"[{name}] ERROR: cannot read queue {qpath}: {exc}")
             return 1
@@ -1485,7 +1568,7 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
         item["status"] = "pending"
         item["updated_at"] = now_iso()
         items[match_idx] = item
-        save_queue(qpath, items)
+        save_queue(qpath, items, wrapper)
 
         state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
         projects_state = state.setdefault("projects", {})
@@ -1508,16 +1591,24 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
 
 def update_queue_item_status(
     qpath: pathlib.Path,
-    idx: int,
+    task_id: str,
     proj: dict[str, Any],
     status: str,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    with _queue_lock(qpath):
+    """Update one queue entry by task_id under the cross-process queue lock.
+
+    Re-reads the queue under the lock so concurrent reordering or archiving
+    cannot redirect the update to a different item, and preserves wrapper and
+    unknown fields.
+    """
+    target = slugify_task_id(str(task_id))
+    with queue_lock(qpath):
         if not qpath.exists():
             return
-        items = load_queue(qpath)
-        if idx < 0 or idx >= len(items):
+        items, wrapper = load_queue_document(qpath)
+        idx = _queue_task_index(items, target, proj)
+        if idx is None:
             return
         existing = items[idx]
         nt = dict(existing) if isinstance(existing, dict) else {}
@@ -1531,7 +1622,7 @@ def update_queue_item_status(
                 else:
                     nt[key] = value
         items[idx] = nt
-        save_queue(qpath, items)
+        save_queue(qpath, items, wrapper)
 
 
 def _clear_state_push_pending(pstate: dict[str, Any], task_id: str) -> None:
@@ -2269,8 +2360,8 @@ def recover_interrupted_state(
         qpath = resolve_queue_path(proj, cfg)
         if qpath.exists():
             try:
-                with _queue_lock(qpath):
-                    items = load_queue(qpath)
+                with queue_lock(qpath):
+                    items, wrapper = load_queue_document(qpath)
                     q_changed = False
                     for idx, raw in enumerate(items):
                         nt = dict(raw) if isinstance(raw, dict) else {}
@@ -2291,7 +2382,7 @@ def recover_interrupted_state(
                             items[idx] = nt
                             q_changed = True
                     if q_changed:
-                        save_queue(qpath, items)
+                        save_queue(qpath, items, wrapper)
             except Exception as exc:
                 log(f"[{name}] RECOVERY WARNING: failed to inspect queue {qpath}: {exc}")
 
@@ -2403,7 +2494,7 @@ def run_project_cycle(
             pstate["last_run"] = now_iso()
 
     qpath = resolve_queue_path(proj, cfg)
-    queued = pop_next_queued_task(qpath, proj, pstate)
+    queued = pop_next_queued_task(qpath, proj, pstate, claim=not dry_run)
     queue_only = is_queue_only(proj, cfg)
 
     if dry_run:
@@ -2424,7 +2515,7 @@ def run_project_cycle(
         return "dry_run"
 
     # 1. Exact FIFO queue first, else go idle in queue-only mode (or fallback to ao-orchestrator)
-    queue_idx: int | None = None
+    queue_task_id: str | None = None
     source = "roadmap"
     state_pending_plan: dict[str, Any] | None = None
 
@@ -2470,7 +2561,8 @@ def run_project_cycle(
         return False, pending_plan
 
     if queued:
-        queue_idx, plan, _ = queued
+        _, plan, _ = queued
+        queue_task_id = str(plan.get("task_id") or "")
         source = "queue"
         history_source = "queue"
         queued_marker = plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
@@ -2488,7 +2580,8 @@ def run_project_cycle(
                 return "retry_later"
             _LAST_LOGGED_SKIP.pop(log_key, None)
         log(f"[{name}] POPPED FIFO task from {qpath.name}: {plan['task_id']}: {plan['title']}")
-        update_queue_item_status(qpath, queue_idx, proj, "in_progress")
+        # pop_next_queued_task(claim=True) already atomically marked it in_progress
+        # under the queue lock and keyed by task_id.
         # Clear any prior idle_none state since new queued work arrived
         with _STATE_MEM_LOCK:
             pstate.pop("idle_head", None)
@@ -2589,9 +2682,9 @@ def run_project_cycle(
             )
             pstate["last_status"] = f"blocked:{task_id}"
             _clear_state_push_pending(pstate, task_id)
-        if queue_idx is not None:
+        if queue_task_id is not None:
             update_queue_item_status(
-                qpath, queue_idx, proj, "blocked",
+                qpath, queue_task_id, proj, "blocked",
                 {"last_error": br_err, "branch": target_branch, "push_pending": None},
             )
         save_state(state, project_name=name)
@@ -2608,9 +2701,9 @@ def run_project_cycle(
                 )
                 pstate["last_status"] = f"blocked:{task_id}"
                 _clear_state_push_pending(pstate, task_id)
-            if queue_idx is not None:
+            if queue_task_id is not None:
                 update_queue_item_status(
-                    qpath, queue_idx, proj, "blocked",
+                    qpath, queue_task_id, proj, "blocked",
                     {"last_error": co_err, "branch": target_branch, "push_pending": None},
                 )
             save_state(state, project_name=name)
@@ -2676,9 +2769,9 @@ def run_project_cycle(
             pstate["active_task"] = None
             pstate["last_status"] = f"blocked:{task_id}"
             _clear_state_push_pending(pstate, task_id)
-        if queue_idx is not None:
+        if queue_task_id is not None:
             update_queue_item_status(
-                qpath, queue_idx, proj, "blocked", {**extra, "push_pending": None}
+                qpath, queue_task_id, proj, "blocked", {**extra, "push_pending": None}
             )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500])
@@ -2726,9 +2819,9 @@ def run_project_cycle(
             pstate["active_task"] = None
             pstate["last_status"] = f"git_push_failed:{task_id}"
             _clear_state_push_pending(pstate, task_id)
-        if queue_idx is not None:
+        if queue_task_id is not None:
             update_queue_item_status(
-                qpath, queue_idx, proj, "blocked", {**meta, "push_pending": None}
+                qpath, queue_task_id, proj, "blocked", {**meta, "push_pending": None}
             )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500], commit_msg=commit_msg, pushed=False)
@@ -2810,7 +2903,7 @@ def run_project_cycle(
             pstate["active_task"] = None
             pstate["last_status"] = f"pushed:{task_id}"
             _clear_state_push_pending(pstate, task_id)
-        if queue_idx is not None:
+        if queue_task_id is not None:
             done_extra: dict[str, Any] = {
                 "branch": target_branch,
                 "commit_msg": commit_msg,
@@ -2823,7 +2916,7 @@ def run_project_cycle(
                 done_extra["pr_url"] = pr_url
             if pr_attempted and do_wait_ci:
                 done_extra["ci_status"] = ci_status
-            update_queue_item_status(qpath, queue_idx, proj, "done", done_extra)
+            update_queue_item_status(qpath, queue_task_id, proj, "done", done_extra)
         save_state(state, project_name=name)
         record_history("done", commit_msg=commit_msg, pushed=True)
         if switched_branch:
@@ -2870,14 +2963,14 @@ def run_project_cycle(
         with _STATE_MEM_LOCK:
             pstate["active_task"] = None
             pstate["last_status"] = f"push_pending:{task_id}"
-            if queue_idx is None:
+            if queue_task_id is None:
                 pending_map = pstate.get("push_pending")
                 if not isinstance(pending_map, dict):
                     pending_map = {}
                     pstate["push_pending"] = pending_map
                 pending_map[task_id] = marker
-        if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "pending", queue_extra)
+        if queue_task_id is not None:
+            update_queue_item_status(qpath, queue_task_id, proj, "pending", queue_extra)
         save_state(state, project_name=name)
         return marker
 
@@ -3236,8 +3329,8 @@ def run_project_cycle(
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"coder_failed:{task_id}"
-            if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "coder_failed"})
+            if queue_task_id is not None:
+                update_queue_item_status(qpath, queue_task_id, proj, "pending", {"last_error": "coder_failed"})
             save_state(state, project_name=name)
             record_history("retry_later", error="coder_failed")
             return "retry_later"
@@ -3293,8 +3386,8 @@ def run_project_cycle(
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"reviewer_failed:{task_id}"
-            if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "reviewer_failed"})
+            if queue_task_id is not None:
+                update_queue_item_status(qpath, queue_task_id, proj, "pending", {"last_error": "reviewer_failed"})
             save_state(state, project_name=name)
             record_history("retry_later", error="reviewer_failed")
             return "retry_later"
@@ -3320,9 +3413,9 @@ def run_project_cycle(
                     pstate["active_task"] = None
                     pstate["last_status"] = f"approved_no_push:{task_id}"
                     _clear_state_push_pending(pstate, task_id)
-                if queue_idx is not None:
+                if queue_task_id is not None:
                     update_queue_item_status(
-                        qpath, queue_idx, proj, "done",
+                        qpath, queue_task_id, proj, "done",
                         {
                             "branch": target_branch,
                             "pushed": False,
@@ -3393,9 +3486,9 @@ def run_project_cycle(
                     pstate["active_task"] = None
                     pstate["last_status"] = f"blocked:{task_id}"
                     _clear_state_push_pending(pstate, task_id)
-                if queue_idx is not None:
+                if queue_task_id is not None:
                     update_queue_item_status(
-                        qpath, queue_idx, proj, "blocked", {**no_changes_meta, "push_pending": None}
+                        qpath, queue_task_id, proj, "blocked", {**no_changes_meta, "push_pending": None}
                     )
                 save_state(state, project_name=name)
                 record_history("blocked", error="no_changes_to_commit", pushed=False)
@@ -3506,9 +3599,9 @@ def run_project_cycle(
         pstate["active_task"] = None
         pstate["last_status"] = f"blocked:{task_id}"
         _clear_state_push_pending(pstate, task_id)
-    if queue_idx is not None:
+    if queue_task_id is not None:
         update_queue_item_status(
-            qpath, queue_idx, proj, "blocked",
+            qpath, queue_task_id, proj, "blocked",
             {"branch": target_branch, "issues": review_issues[-3:], "push_pending": None},
         )
     save_state(state, project_name=name)
