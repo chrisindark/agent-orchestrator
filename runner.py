@@ -48,6 +48,7 @@ STOP_SENTINEL = BASE_DIR / "state" / "stop.requested"
 LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
 GIT_GUARD = BASE_DIR / "git_push_staging.sh"
+GIT_GUARD_NO_CHANGES_EXIT = 3
 OPENCODE_BIN = (
     os.environ.get("OPENCODE_BIN")
     or shutil.which("opencode")
@@ -2573,6 +2574,39 @@ def run_project_cycle(
                 return "done"
 
             pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
+            if pr.returncode == GIT_GUARD_NO_CHANGES_EXIT:
+                guard_out = f"{pr.stdout} {pr.stderr}".strip()
+                log(
+                    f"[{name}] git-guard reported NO STAGED CHANGES for task {task_id}: "
+                    f"{guard_out or 'no_changes_to_commit'}"
+                )
+                if not allow_dirty and git_is_dirty(repo):
+                    stash_blocked_changes(repo, task_id)
+                no_changes_meta: dict[str, Any] = {
+                    "branch": target_branch,
+                    "pushed": False,
+                    "last_error": "no_changes_to_commit",
+                    "issues": ["no_changes_to_commit"],
+                }
+                with _STATE_MEM_LOCK:
+                    pstate["blocked"].append(
+                        {
+                            "task_id": task_id,
+                            "title": title,
+                            "source": source,
+                            "at": now_iso(),
+                            **no_changes_meta,
+                        }
+                    )
+                    pstate["active_task"] = None
+                    pstate["last_status"] = f"blocked:{task_id}"
+                if queue_idx is not None:
+                    update_queue_item_status(qpath, queue_idx, proj, "blocked", no_changes_meta)
+                save_state(state, project_name=name)
+                record_history("blocked", error="no_changes_to_commit", pushed=False)
+                if switched_branch:
+                    restore_default_branch(repo, expected_branch, name)
+                return "blocked"
             if pr.returncode != 0:
                 guard_out = f"{pr.stdout} {pr.stderr}".strip()
                 log(f"[{name}] git-guard FAILED: {guard_out}")

@@ -2291,6 +2291,49 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
 
+    def test_git_guard_no_changes_blocks_without_done_or_push(self) -> None:
+        self._write_queue([{"task_id": "no-op", "title": "No op"}])
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(
+                guard_results=[(runner.GIT_GUARD_NO_CHANGES_EXIT, "[git-guard] No staged changes to commit (no_changes_to_commit).")]
+            ),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "blocked:no-op")
+        self.assertEqual(pstate["completed"], [])
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "no-op")
+        self.assertEqual(blocked["last_error"], "no_changes_to_commit")
+        self.assertEqual(blocked["issues"], ["no_changes_to_commit"])
+        self.assertIs(blocked["pushed"], False)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "no_changes_to_commit")
+        self.assertEqual(queued[0]["issues"], ["no_changes_to_commit"])
+        self.assertIs(queued[0]["pushed"], False)
+        history = [
+            json.loads(line)
+            for line in runner.HISTORY_PATH.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(history[-1]["outcome"], "blocked")
+        self.assertEqual(history[-1]["error"], "no_changes_to_commit")
+        self.assertIs(history[-1]["pushed"], False)
+        self.assertFalse(runner.git_is_dirty(self.repo))
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+
     def test_cycle_records_history_for_done_blocked_retry_later(self) -> None:
         self._write_queue([{"task_id": "history-done", "title": "History Done"}])
         state = self._state()

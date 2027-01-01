@@ -191,6 +191,8 @@ Usually called automatically by `runner.py`, but runnable directly:
 ./git_push_staging.sh /path/to/repo "feat(scope): message" staging
 ```
 
+Exit codes: `0` committed and pushed, `1` refused/failed (wrong branch, missing origin, blocked or secret files, secret scan hit, gitleaks finding, rebase conflict), `2` usage error, and `3` no staged changes to commit. Exit code `3` prints `[git-guard] No staged changes to commit (no_changes_to_commit).` and leaves the repo clean on the expected branch. `runner.py` treats `3` as a non-success outcome: it does not append `completed`, does not set `pushed=True`, and does not mark the queue item `done`; instead the task is recorded as `blocked` with `last_error: "no_changes_to_commit"` (and `pushed: false`) in state, the queue item, and run history.
+
 ## Recommended Solo-Dev Workflow
 
 1. **Queue only what you intend to review** in `queues/<project>.json` (keep `queue_only: true`).
@@ -204,6 +206,7 @@ Usually called automatically by `runner.py`, but runnable directly:
 - **`SKIP: working tree is dirty`:** Commit or stash manual edits in the target repo before running `runner.py`.
 - **`SKIP: on branch 'X', expected 'staging'`:** Switch the repo to `staging` (or update `"branch"` in `projects.json`).
 - **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.; `.env.example`/`.env.sample`/`.env.template` are exempt) or secret regex matches, or resolve rebase conflicts manually in the target repo.
+- **Task blocked with `last_error: "no_changes_to_commit"`:** `git_push_staging.sh` exited `3` because the reviewer approved but no changes were staged (the coder produced no diff). The task is not marked `done` and `pushed` stays `false`; the repo remains clean on the expected branch. Requeue it with `python3 runner.py --project <name> --requeue <task_id>` after adjusting the task or coder output.
 - **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons. After fixing or deciding to retry, run `python3 runner.py --project <name> --requeue <task_id>`.
 - **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
 - **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.

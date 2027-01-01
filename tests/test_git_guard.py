@@ -117,7 +117,7 @@ class GitGuardTests(unittest.TestCase):
                 self.assertIn("potential secret token detected", res.stdout)
                 self.assertEqual(head_sha(work), before)
 
-    def test_clean_repo_exits_zero_without_commit(self):
+    def test_clean_repo_exits_no_changes_code_without_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             origin = Path(tmp) / "origin.git"
             work = Path(tmp) / "work"
@@ -128,9 +128,12 @@ class GitGuardTests(unittest.TestCase):
             before = head_sha(work)
 
             res = run_guard(work)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
             self.assertIn("No staged changes", res.stdout)
+            self.assertIn("no_changes_to_commit", res.stdout)
             self.assertEqual(head_sha(work), before)
+            self.assertEqual(git(work, "branch", "--show-current").stdout.strip(), "staging")
+            self.assertEqual(git(work, "status", "--porcelain").stdout.strip(), "")
 
     def test_commits_and_pushes_to_bare_origin(self):
         with tempfile.TemporaryDirectory() as tmp:

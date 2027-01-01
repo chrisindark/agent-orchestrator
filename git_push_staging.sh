@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_DIR="${1:-}"
 COMMIT_MSG="${2:-}"
 EXPECTED_BRANCH="${3:-staging}"
+NO_CHANGES_EXIT_CODE=3
 
 if [[ -z "$REPO_DIR" || -z "$COMMIT_MSG" ]]; then
   echo "Usage: git_push_staging.sh <repo_dir> <commit_message> [expected_branch]"
@@ -75,8 +76,8 @@ fi
 git add -A
 
 if git diff --cached --quiet; then
-  echo "[git-guard] No staged changes to commit."
-  exit 0
+  echo "[git-guard] No staged changes to commit (no_changes_to_commit)."
+  exit "$NO_CHANGES_EXIT_CODE"
 fi
 
 # Scan staged diff for obvious secret patterns (require a non-empty value for the API key name)
