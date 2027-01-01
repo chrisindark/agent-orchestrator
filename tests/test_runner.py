@@ -73,6 +73,32 @@ class TestRunnerHelpers(unittest.TestCase):
         self.assertEqual(runner.slugify_task_id("a" * 60), "a" * 48)
         self.assertEqual(runner.slugify_task_id("---"), "task")
 
+    def test_git_guard_output_helpers(self) -> None:
+        ansi = "\x1b[31mruff-format\x1b[0m would reformat\n\x1b[1mFAILED\x1b[0m"
+        self.assertEqual(runner.strip_ansi(ansi), "ruff-format would reformat\nFAILED")
+        formatted = runner.format_git_guard_output(ansi + "\n" + "a" * 2000, limit=100)
+        self.assertNotIn("\x1b", formatted)
+        self.assertIn("ruff-format", formatted)
+        self.assertLessEqual(len(formatted), 100)
+        self.assertTrue(formatted.endswith("... (truncated)"))
+        self.assertEqual(runner.classify_git_guard_failure(ansi), "hook_failure")
+        self.assertEqual(
+            runner.classify_git_guard_failure("REFUSING COMMIT: sensitive or local-tool files"),
+            "hard_refusal",
+        )
+        self.assertEqual(
+            runner.classify_git_guard_failure("[git-guard] REFUSING PUSH: no 'origin' remote"),
+            "hard_refusal",
+        )
+        self.assertEqual(
+            runner.resolve_git_guard_timeout(
+                {"git_guard_timeout_sec": 12}, {"git_guard_timeout_sec": 34}, {"git_guard_timeout_sec": 56}
+            ),
+            12,
+        )
+        self.assertEqual(runner.resolve_git_guard_timeout({}, {}, {}), runner.GIT_GUARD_DEFAULT_TIMEOUT_SEC)
+        self.assertEqual(runner.resolve_git_guard_timeout({}, {"git_guard_timeout_sec": 0}, {}), 1)
+
     def test_normalize_task_string_shorthand_and_defaults(self) -> None:
         proj = {"name": "demo", "branch": "develop", "test_cmd": "make test"}
         nt = runner.normalize_task("  Add /api/health route!  ", proj)
@@ -1934,7 +1960,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self,
         *,
         test_codes: list[int] | None = None,
-        guard_results: list[tuple[int, str]] | None = None,
+        guard_results: list[tuple[int, str] | BaseException] | None = None,
     ) -> mock.Mock:
         orig_run_cmd = runner.run_cmd
         test_codes = list(test_codes or [0])
@@ -1950,11 +1976,233 @@ class TestRunnerProjectCycle(unittest.TestCase):
                 rc = test_codes.pop(0) if len(test_codes) > 1 else test_codes[0]
                 return subprocess.CompletedProcess([cmd], rc, f"test rc={rc}\n", "")
             if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
-                rc, out = guard_results.pop(0) if len(guard_results) > 1 else guard_results[0]
+                entry = guard_results.pop(0) if len(guard_results) > 1 else guard_results[0]
+                if isinstance(entry, BaseException):
+                    raise entry
+                rc, out = entry
                 return subprocess.CompletedProcess(cmd, rc, out, "")
             return orig_run_cmd(cmd, cwd, timeout, shell=shell)
 
         return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd)
+
+    def test_git_guard_hook_failures_retry_with_sanitized_output(self) -> None:
+        hook_cases = [
+            (
+                "ruff-format",
+                "\x1b[31mruff-format\x1b[0m would reformat runner.py\n" + "x" * 2000,
+            ),
+            (
+                "prettier",
+                "\x1b[33m[prettier]\x1b[0m src/app.ts needs formatting\n" + "y" * 2000,
+            ),
+            (
+                "build error",
+                "\x1b[1mbuild failed\x1b[0m: npm run build exited 1\n" + "z" * 2000,
+            ),
+        ]
+        for label, hook_output in hook_cases:
+            with self.subTest(hook=label):
+                if self.queue_path.exists():
+                    self.queue_path.unlink()
+                self._write_queue([{"task_id": "hook-task", "title": "Hook Task"}])
+                log_path = self.tmp / "logs" / "runner.log"
+                if log_path.exists():
+                    log_path.unlink()
+                state = self._state()
+                cfg = self._cfg(max_review_rounds=2)
+                approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: hook fix"})
+                invoke = mock.Mock(
+                    side_effect=[
+                        (True, "", "model"),
+                        (True, approved, "model"),
+                        (True, "", "model"),
+                        (True, approved, "model"),
+                    ]
+                )
+                with (
+                    self._run_cmd_patch(guard_results=[(1, hook_output), (0, "pushed")]),
+                    mock.patch.object(runner, "invoke_opencode", invoke),
+                ):
+                    outcome = runner.run_project_cycle(
+                        self._proj(), cfg, state, False, False, True
+                    )
+                self.assertEqual(outcome, "done")
+                self.assertEqual(invoke.call_count, 4)
+                rework_prompt = invoke.call_args_list[2].args[2]
+                self.assertIn("PREVIOUS REVIEW / TEST ISSUES TO FIX", rework_prompt)
+                if "ruff" in hook_output:
+                    self.assertIn("ruff-format", rework_prompt)
+                elif "prettier" in hook_output:
+                    self.assertIn("prettier", rework_prompt)
+                else:
+                    self.assertIn("build failed", rework_prompt)
+                self.assertNotIn("\x1b", rework_prompt)
+                self.assertNotIn("x" * 1000, rework_prompt)
+                self.assertNotIn("y" * 1000, rework_prompt)
+                self.assertNotIn("z" * 1000, rework_prompt)
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertNotIn("\x1b", log_text)
+                self.assertIn("retrying after git-guard hook failure on round 1/2", log_text)
+                self.assertIn("(truncated)", log_text)
+                self.assertEqual(state["projects"]["demo"]["last_status"], "pushed:hook-task")
+                queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+                self.assertEqual(queued[0]["status"], "done")
+
+    def test_git_guard_timeout_blocks_cleanly_with_configurable_timeout(self) -> None:
+        self._write_queue([{"task_id": "timeout-task", "title": "Timeout Task"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=3, git_guard_timeout_sec=7)
+        seen_guard_timeouts: list[int] = []
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: timeout"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(
+            cmd: list[str] | str,
+            cwd: pathlib.Path,
+            timeout: int,
+            shell: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, str):
+                return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                seen_guard_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        with (
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(seen_guard_timeouts, [7])
+        self.assertEqual(invoke.call_count, 2)  # timeout is blocking, not a coder retry
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:timeout-task")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "timeout-task")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["guard_failure"], "timeout")
+        self.assertIn("timed out after 7s", blocked["issues"][0])
+        self.assertIs(blocked["pushed"], False)
+        self.assertEqual(blocked["round"], 1)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "git_push_failed")
+        self.assertEqual(queued[0]["guard_failure"], "timeout")
+        self.assertIn("timed out after 7s", queued[0]["issues"][0])
+        self.assertIs(queued[0]["pushed"], False)
+        self.assertFalse(runner.git_is_dirty(self.repo))
+
+    def test_git_guard_oserror_blocks_cleanly(self) -> None:
+        self._write_queue([{"task_id": "oserror-task", "title": "OSError Task"}])
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: oserror"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        with (
+            self._run_cmd_patch(guard_results=[OSError("spawn failed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=2), state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:oserror-task")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["guard_failure"], "os_error")
+        self.assertIn("failed to launch", blocked["issues"][0])
+        self.assertIn("spawn failed", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "os_error")
+
+    def test_git_guard_last_round_hook_failure_blocks_with_details(self) -> None:
+        self._write_queue([{"task_id": "last-round", "title": "Last Round"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=2)
+        hook_output = "\x1b[31mruff-format\x1b[0m would reformat runner.py\n" + "q" * 2000
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: last round"})
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, approved, "model"),
+                (True, "", "model"),
+                (True, approved, "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(1, hook_output), (1, hook_output)]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(invoke.call_count, 4)
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:last-round")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "last-round")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["guard_failure"], "hook_failure")
+        self.assertEqual(blocked["round"], 2)
+        self.assertIs(blocked["pushed"], False)
+        self.assertEqual(blocked["commit_msg"], "feat: last round")
+        self.assertTrue(blocked["issues"][0].startswith("Hook failed (rc=1):"))
+        self.assertIn("ruff-format", blocked["issues"][0])
+        self.assertNotIn("\x1b", blocked["issues"][0])
+        self.assertNotIn("q" * 1000, blocked["issues"][0])
+        self.assertIn("(truncated)", blocked["guard_output"])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "git_push_failed")
+        self.assertEqual(queued[0]["guard_failure"], "hook_failure")
+        self.assertEqual(queued[0]["round"], 2)
+        self.assertTrue(queued[0]["issues"][0].startswith("Hook failed (rc=1):"))
+        self.assertNotIn("\x1b", queued[0]["issues"][0])
+
+    def test_git_guard_hard_refusals_block_even_with_rounds_remaining(self) -> None:
+        cases = [
+            ("wrong_branch", "[git-guard] REFUSING PUSH: branch is 'feature', expected 'staging'"),
+            ("missing_remote", "[git-guard] REFUSING PUSH: no 'origin' remote configured"),
+            (
+                "sensitive_files",
+                "[git-guard] REFUSING COMMIT: sensitive or local-tool files detected:\n.env\n",
+            ),
+            ("secret_token", "[git-guard] REFUSING COMMIT: potential secret token detected in staged diff"),
+            ("rebase_conflict", "[git-guard] ERROR: rebase conflict against origin/staging; commit kept locally"),
+        ]
+        for label, guard_output in cases:
+            with self.subTest(refusal=label):
+                if self.queue_path.exists():
+                    self.queue_path.unlink()
+                self._write_queue([{"task_id": "guard-task", "title": "Guard Task"}])
+                state = self._state()
+                approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: guard"})
+                invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+                with (
+                    self._run_cmd_patch(guard_results=[(1, guard_output)]),
+                    mock.patch.object(runner, "invoke_opencode", invoke),
+                ):
+                    outcome = runner.run_project_cycle(
+                        self._proj(), self._cfg(max_review_rounds=3), state, False, False, True
+                    )
+                self.assertEqual(outcome, "blocked")
+                self.assertEqual(invoke.call_count, 2)
+                blocked = state["projects"]["demo"]["blocked"][0]
+                self.assertEqual(blocked["guard_failure"], "hard_refusal")
+                self.assertTrue(blocked["issues"][0].startswith("Guard refused (rc=1):"))
+                self.assertIn(guard_output.splitlines()[0].replace("[git-guard] ", ""), blocked["issues"][0])
+                self.assertEqual(
+                    blocked["issues"][0],
+                    f"Guard refused (rc=1): {runner.format_git_guard_output(guard_output)}",
+                )
+                queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+                self.assertEqual(queued[0]["status"], "blocked")
+                self.assertEqual(queued[0]["guard_failure"], "hard_refusal")
 
     def test_cycle_dry_run_and_skip_preconditions(self) -> None:
         state = self._state()

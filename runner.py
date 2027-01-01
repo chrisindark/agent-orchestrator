@@ -49,6 +49,19 @@ LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
 GIT_GUARD = BASE_DIR / "git_push_staging.sh"
 GIT_GUARD_NO_CHANGES_EXIT = 3
+GIT_GUARD_DEFAULT_TIMEOUT_SEC = 600
+GIT_GUARD_OUTPUT_MAX_CHARS = 800
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_GUARD_HARD_REFUSAL_MARKERS = (
+    "refusing push",
+    "refusing commit",
+    "no 'origin' remote",
+    "rebase conflict",
+    "sensitive or local-tool files",
+    "potential secret token",
+    "gitleaks detected",
+    "secret detected",
+)
 OPENCODE_BIN = (
     os.environ.get("OPENCODE_BIN")
     or shutil.which("opencode")
@@ -699,6 +712,37 @@ def resolve_pr_ci_config(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[s
         "ci_timeout_sec": max(0, pick_int("ci_timeout_sec", 900)),
         "ci_poll_sec": max(0, pick_int("ci_poll_sec", 30)),
     }
+
+
+def resolve_git_guard_timeout(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]) -> int:
+    """Resolve the git-guard subprocess timeout (task > project > global), clamped >= 1s."""
+    for source in (plan, proj, cfg):
+        if isinstance(source, dict) and source.get("git_guard_timeout_sec") is not None:
+            value = _resolve_opt_int(source.get("git_guard_timeout_sec"), GIT_GUARD_DEFAULT_TIMEOUT_SEC)
+            return max(1, value)
+    return GIT_GUARD_DEFAULT_TIMEOUT_SEC
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI/VT escape sequences from hook/command output."""
+    return _ANSI_ESCAPE_RE.sub("", str(text or ""))
+
+
+def format_git_guard_output(text: str, limit: int = GIT_GUARD_OUTPUT_MAX_CHARS) -> str:
+    """Return ANSI-free, trimmed, truncated output suitable for logs and review issues."""
+    cleaned = strip_ansi(text).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    suffix = "... (truncated)"
+    return cleaned[: max(0, limit - len(suffix))].rstrip() + suffix
+
+
+def classify_git_guard_failure(output: str) -> str:
+    """Classify a non-zero git-guard exit as 'hard_refusal' or retryable 'hook_failure'."""
+    lower = strip_ansi(output).lower()
+    if any(marker in lower for marker in _GUARD_HARD_REFUSAL_MARKERS):
+        return "hard_refusal"
+    return "hook_failure"
 
 
 def _truncate_detail(text: str, limit: int = 400) -> str:
@@ -2434,6 +2478,48 @@ def run_project_cycle(
             restore_default_branch(repo, expected_branch, name)
         return "blocked"
 
+    def block_after_guard_failure(
+        *,
+        commit_msg: str,
+        failure_kind: str,
+        output: str,
+        issues: list[str],
+        round_no: int,
+    ) -> str:
+        clean_output = format_git_guard_output(output)
+        if not allow_dirty and git_is_dirty(repo):
+            stash_blocked_changes(repo, task_id)
+        meta: dict[str, Any] = {
+            "branch": target_branch,
+            "commit_msg": commit_msg,
+            "pushed": False,
+            "last_error": "git_push_failed",
+            "guard_failure": failure_kind,
+            "issues": issues,
+            "round": round_no,
+        }
+        if clean_output:
+            meta["guard_output"] = clean_output
+        with _STATE_MEM_LOCK:
+            pstate["blocked"].append(
+                {
+                    "task_id": task_id,
+                    "title": title,
+                    "source": source,
+                    "at": now_iso(),
+                    **meta,
+                }
+            )
+            pstate["active_task"] = None
+            pstate["last_status"] = f"git_push_failed:{task_id}"
+        if queue_idx is not None:
+            update_queue_item_status(qpath, queue_idx, proj, "blocked", meta)
+        save_state(state, project_name=name)
+        record_history("blocked", error="; ".join(issues)[:500], commit_msg=commit_msg, pushed=False)
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        return "blocked"
+
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
         history_rounds = rnd
@@ -2573,9 +2659,40 @@ def run_project_cycle(
                 record_history("done", commit_msg=commit_msg, pushed=False)
                 return "done"
 
-            pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
+            guard_timeout = resolve_git_guard_timeout(plan, proj, cfg)
+            guard_exc_kind = ""
+            guard_exc_detail = ""
+            try:
+                pr = run_cmd(
+                    [str(GIT_GUARD), str(repo), commit_msg, target_branch],
+                    repo,
+                    timeout=guard_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                pr = None
+                guard_exc_kind = "timeout"
+                guard_exc_detail = f"git-guard timed out after {guard_timeout}s"
+            except OSError as exc:
+                pr = None
+                guard_exc_kind = "os_error"
+                guard_exc_detail = f"git-guard failed to launch: {exc}"
+
+            if pr is None:
+                clean_detail = format_git_guard_output(guard_exc_detail)
+                log(
+                    f"[{name}] git-guard {guard_exc_kind} for task {task_id}: "
+                    f"{clean_detail}"
+                )
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind=guard_exc_kind,
+                    output=clean_detail,
+                    issues=[clean_detail],
+                    round_no=rnd,
+                )
+
             if pr.returncode == GIT_GUARD_NO_CHANGES_EXIT:
-                guard_out = f"{pr.stdout} {pr.stderr}".strip()
+                guard_out = format_git_guard_output(f"{pr.stdout or ''}\n{pr.stderr or ''}")
                 log(
                     f"[{name}] git-guard reported NO STAGED CHANGES for task {task_id}: "
                     f"{guard_out or 'no_changes_to_commit'}"
@@ -2608,24 +2725,38 @@ def run_project_cycle(
                     restore_default_branch(repo, expected_branch, name)
                 return "blocked"
             if pr.returncode != 0:
-                guard_out = f"{pr.stdout} {pr.stderr}".strip()
-                log(f"[{name}] git-guard FAILED: {guard_out}")
-                if rnd < max_rounds and any(k in guard_out.lower() for k in ("commit-msg", "commitlint", "header-max-length")):
-                    review_issues = [f"Commit hook rejected message '{commit_msg.splitlines()[0]}': {guard_out[-800:]}"]
-                    log(f"[{name}] retrying after commit-msg hook rejection on round {rnd}/{max_rounds}")
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                failure_kind = classify_git_guard_failure(raw_guard_out)
+                log(
+                    f"[{name}] git-guard FAILED ({failure_kind}, rc={pr.returncode}): "
+                    f"{guard_out or 'no output'}"
+                )
+                if failure_kind == "hook_failure" and rnd < max_rounds:
+                    hook_issue = (
+                        f"Pre-commit/git-guard hook rejected commit "
+                        f"'{commit_msg.splitlines()[0]}' (rc={pr.returncode}):\n"
+                        f"{guard_out or 'no hook output'}"
+                    )
+                    if hook_issue not in review_issues:
+                        review_issues.append(hook_issue)
+                    log(
+                        f"[{name}] retrying after git-guard hook failure on round "
+                        f"{rnd}/{max_rounds}: {guard_out or 'no hook output'}"
+                    )
                     continue
-                if not allow_dirty and git_is_dirty(repo):
-                    stash_blocked_changes(repo, task_id)
-                with _STATE_MEM_LOCK:
-                    pstate["last_status"] = f"git_push_failed:{task_id}"
-                    pstate["active_task"] = None
-                if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "last_error": "git_push_failed"})
-                save_state(state, project_name=name)
-                record_history("blocked", error=guard_out[:500])
-                if switched_branch:
-                    restore_default_branch(repo, expected_branch, name)
-                return "blocked"
+                prefix = (
+                    f"Hook failed (rc={pr.returncode})"
+                    if failure_kind == "hook_failure"
+                    else f"Guard refused (rc={pr.returncode})"
+                )
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind=failure_kind,
+                    output=guard_out,
+                    issues=[f"{prefix}: {guard_out or 'no output'}"],
+                    round_no=rnd,
+                )
 
             pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
             do_open_pr = bool(pr_cfg["open_pr"])
