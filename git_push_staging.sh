@@ -86,6 +86,15 @@ if git diff --cached | grep -qE '^\+.*(TOKENROUTER_API_KEY[[:space:]]*[=:][[:spa
   exit 1
 fi
 
+# Optional local gitleaks scan (never required to be installed)
+if [[ "${AO_SKIP_GITLEAKS:-}" != "1" ]] && command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks protect --staged --no-banner --redact; then
+    git reset -q
+    echo "[git-guard] REFUSING COMMIT: gitleaks detected potential secret in staged diff"
+    exit 1
+  fi
+fi
+
 git commit -m "$COMMIT_MSG"
 
 # Pull rebase safely; never force push
