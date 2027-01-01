@@ -43,7 +43,7 @@ class TestRunnerHelpers(unittest.TestCase):
         )
         fenced = 'Sure!\n```json\n{"verdict":"APPROVED","commit_message":"ok"}\n```'
         self.assertEqual(runner.extract_json_object(fenced)["verdict"], "APPROVED")
-        raw_nl = 'Pre\n{"action":"TASK","task_id":"nl","instructions":"line 1\nline 2"}\nPost'
+        raw_nl = 'Pre\n{"action":"TASK","task_id":"nl","instructions":"line 1\nline 2","verdict":"APPROVED"}\nPost'
         parsed = runner.extract_json_object(raw_nl)
         self.assertEqual(parsed["task_id"], "nl")
         self.assertEqual(parsed["instructions"], "line 1\nline 2")
@@ -67,6 +67,180 @@ class TestRunnerHelpers(unittest.TestCase):
         lines = res.splitlines()
         self.assertLessEqual(len(lines[0]), 72)
         self.assertIn("Extra context line.", res)
+
+    def test_slugify_task_id_preserves_underscore_and_truncates(self) -> None:
+        self.assertEqual(runner.slugify_task_id("foo_bar  baz"), "foo_bar-baz")
+        self.assertEqual(runner.slugify_task_id("a" * 60), "a" * 48)
+        self.assertEqual(runner.slugify_task_id("---"), "task")
+
+    def test_normalize_task_string_shorthand_and_defaults(self) -> None:
+        proj = {"name": "demo", "branch": "develop", "test_cmd": "make test"}
+        nt = runner.normalize_task("  Add /api/health route!  ", proj)
+        self.assertEqual(nt["task_id"], "add-api-health-route")
+        self.assertEqual(nt["title"], "Add /api/health route!")
+        self.assertEqual(nt["instructions"], "Add /api/health route!")
+        self.assertEqual(nt["acceptance_criteria"], [])
+        self.assertEqual(nt["files_to_check"], [])
+        self.assertEqual(nt["depends_on"], [])
+        self.assertEqual(nt["test_cmd"], "make test")
+        self.assertEqual(nt["branch"], "")
+        self.assertEqual(nt["base_branch"], "develop")
+        self.assertEqual(nt["status"], "pending")
+
+        defaulted = runner.normalize_task("Plain task", {"name": "demo"})
+        self.assertEqual(defaulted["base_branch"], "staging")
+        self.assertEqual(defaulted["test_cmd"], "")
+
+    def test_normalize_task_dict_defaults_and_optional_branches(self) -> None:
+        proj = {"name": "demo", "test_cmd": "pytest"}
+        minimal = runner.normalize_task({"title": "Tidy docs"}, proj)
+        self.assertEqual(minimal["task_id"], "tidy-docs")
+        self.assertEqual(minimal["instructions"], "Tidy docs")
+        self.assertEqual(minimal["test_cmd"], "pytest")
+        self.assertEqual(minimal["branch"], "")
+        self.assertEqual(minimal["base_branch"], "staging")
+        self.assertEqual(minimal["status"], "pending")
+
+        untitled = runner.normalize_task({}, proj)
+        self.assertEqual(untitled["task_id"], "task")
+        self.assertEqual(untitled["title"], "task")
+        self.assertEqual(untitled["instructions"], "task")
+
+        with_branches = runner.normalize_task(
+            {
+                "task_id": "branch-task",
+                "title": "Branch task",
+                "branch": " feature/x ",
+                "base_branch": " staging ",
+            },
+            {"name": "demo", "branch": "main", "test_cmd": "pytest"},
+        )
+        self.assertEqual(with_branches["branch"], "feature/x")
+        self.assertEqual(with_branches["base_branch"], "staging")
+
+        overrides = runner.normalize_task(
+            {
+                "title": "Custom",
+                "test_cmd": "  npm test  ",
+                "open_pr": True,
+                "ci_timeout_sec": 0,
+                "max_files_changed": 3,
+            },
+            proj,
+        )
+        self.assertEqual(overrides["test_cmd"], "npm test")
+        self.assertTrue(overrides["open_pr"])
+        self.assertEqual(overrides["ci_timeout_sec"], 0)
+        self.assertEqual(overrides["max_files_changed"], 3)
+        self.assertNotIn("wait_for_ci", overrides)
+
+    def test_is_queue_only_defaults_and_precedence(self) -> None:
+        self.assertTrue(runner.is_queue_only({}, {}))
+        self.assertTrue(runner.is_queue_only({}, {"queue_only": True}))
+        self.assertFalse(runner.is_queue_only({}, {"queue_only": False}))
+        self.assertTrue(runner.is_queue_only({"queue_only": True}, {"queue_only": False}))
+        self.assertFalse(runner.is_queue_only({"queue_only": False}, {"queue_only": True}))
+        self.assertFalse(runner.is_queue_only({"queue_only": 0}, {"queue_only": True}))
+
+    def test_extract_json_object_fenced_embedded_and_invalid(self) -> None:
+        self.assertEqual(
+            runner.extract_json_object('{"verdict":"APPROVED","issues":[]}'),
+            {"verdict": "APPROVED", "issues": []},
+        )
+        raw_nl = '{"verdict":"APPROVED","instructions":"line 1\nline 2"}'
+        self.assertEqual(runner.extract_json_object(raw_nl)["instructions"], "line 1\nline 2")
+        self.assertEqual(
+            runner.extract_json_object('```\n{"verdict":"APPROVED"}\n```'),
+            {"verdict": "APPROVED"},
+        )
+        fenced_nl = (
+            '```json\n{"action":"TASK","instructions":"line 1\nline 2",'
+            '"verdict":"APPROVED"}\n```'
+        )
+        self.assertEqual(runner.extract_json_object(fenced_nl)["instructions"], "line 1\nline 2")
+        embedded = (
+            'Result follows: {"action":"TASK","task_id":"x","verdict":"APPROVED"} '
+            "trailing words"
+        )
+        self.assertEqual(
+            runner.extract_json_object(embedded),
+            {"action": "TASK", "task_id": "x", "verdict": "APPROVED"},
+        )
+        self.assertEqual(
+            runner.extract_json_object('prefix {"verdict":"APPROVED","issues":[]} suffix'),
+            {"verdict": "APPROVED", "issues": []},
+        )
+        self.assertIsNone(runner.extract_json_object(""))
+        self.assertIsNone(runner.extract_json_object('["not", "an", "object"]'))
+        self.assertIsNone(runner.extract_json_object('{"no": "action key"} trailing'))
+        self.assertIsNone(runner.extract_json_object('```json\n{"action": broken}\n```'))
+
+    def test_clamp_commit_header_edge_cases(self) -> None:
+        self.assertEqual(runner.clamp_commit_header(""), "")
+        self.assertEqual(runner.clamp_commit_header("   \n  "), "")
+        self.assertEqual(runner.clamp_commit_header("feat: short"), "feat: short")
+        self.assertEqual(
+            runner.clamp_commit_header("one two three four five six", 15),
+            "one two three",
+        )
+        self.assertEqual(
+            runner.clamp_commit_header("a " + "b" * 30, 10),
+            "a bbbbbbbb",
+        )
+        self.assertEqual(runner.clamp_commit_header("x" * 80, 20), "x" * 20)
+
+    def test_validate_task_branch_protected_invalid_and_feature(self) -> None:
+        for protected in ("main", "master", "production", "prod"):
+            ok, reason = runner.validate_task_branch(protected, "staging")
+            self.assertFalse(ok, protected)
+            self.assertIn(protected, reason)
+        ok, reason = runner.validate_task_branch("  production  ", "staging")
+        self.assertFalse(ok)
+        self.assertIn("protected", reason)
+
+        # The default branch is allowed even when protected; empty means default.
+        self.assertEqual(runner.validate_task_branch("main", "main"), (True, ""))
+        self.assertEqual(runner.validate_task_branch("", "staging"), (True, ""))
+        self.assertEqual(runner.validate_task_branch("   ", "staging"), (True, ""))
+
+        checked: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            checked.append(list(cmd))
+            rc = 0 if cmd[-1] == "feature/my-task" else 1
+            stderr = "" if rc == 0 else "fatal: invalid ref"
+            return subprocess.CompletedProcess(cmd, rc, "", stderr)
+
+        with mock.patch.object(runner.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(
+                runner.validate_task_branch(" feature/my-task ", "staging"), (True, "")
+            )
+            ok, reason = runner.validate_task_branch("bad..branch", "staging")
+            self.assertFalse(ok)
+            self.assertIn("invalid git branch name", reason)
+            ok, reason = runner.validate_task_branch("bad branch", "staging")
+            self.assertFalse(ok)
+            self.assertIn("invalid git branch name", reason)
+
+        self.assertEqual(
+            checked[0], ["git", "check-ref-format", "--branch", "feature/my-task"]
+        )
+        self.assertEqual(len(checked), 3)
+        self.assertTrue(all(cmd[0] == "git" for cmd in checked))
+
+    def test_is_rate_limit_error_tokens(self) -> None:
+        positive = (
+            "HTTP 429",
+            "Error: Too Many Requests",
+            "rate limit exceeded",
+            "RATE_LIMIT hit",
+            "provider: proxy_provider_cooldown",
+            "Quota Exceeded for model",
+        )
+        for text in positive:
+            self.assertTrue(runner.is_rate_limit_error(text), text)
+        for text in ("", "all good", "401 unauthorized"):
+            self.assertFalse(runner.is_rate_limit_error(text), text)
 
     def test_stash_find_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1324,6 +1498,62 @@ class TestRoleModelRouting(unittest.TestCase):
         self.assertEqual(
             runner.pick_models(cfg, state_under_cap, role="orchestrator"),
             ["orch-m", "orch-cooled", "opencode/orch-free"],
+        )
+
+    def test_pick_models_global_opencode_cap_and_active_cooldowns(self) -> None:
+        future = time.time() + 600
+        past = time.time() - 600
+        cfg = {
+            "primary_model": "opencode/primary-free",
+            "fallback_models": [
+                "cooled-active",
+                "cooled-expired",
+                "bad-cooldown",
+                "opencode/free-fb",
+                "normal-fb",
+            ],
+            "max_opencode_free_calls_per_day": 2,
+        }
+        state = self._state(opencode_free_calls=2)
+        state["model_cooldowns"] = {
+            "cooled-active": future,
+            "cooled-expired": past,
+            "bad-cooldown": "nope",
+        }
+        # Primary stays; capped opencode fallback and active cooldown are filtered.
+        self.assertEqual(
+            runner.pick_models(cfg, state),
+            ["opencode/primary-free", "cooled-expired", "bad-cooldown", "normal-fb"],
+        )
+        self.assertEqual(state["model_cooldowns"]["cooled-active"], future)
+
+        below_cap = self._state(opencode_free_calls=1)
+        below_cap["model_cooldowns"] = {
+            "cooled-active": future,
+            "cooled-expired": past,
+        }
+        self.assertEqual(
+            runner.pick_models(cfg, below_cap),
+            [
+                "opencode/primary-free",
+                "cooled-expired",
+                "bad-cooldown",
+                "opencode/free-fb",
+                "normal-fb",
+            ],
+        )
+
+        # Zero cap disables opencode free fallbacks entirely even with no usage.
+        cfg_zero = dict(cfg, max_opencode_free_calls_per_day=0)
+        self.assertEqual(
+            runner.pick_models(cfg_zero, self._state()),
+            [
+                "opencode/primary-free",
+                "cooled-active",
+                "cooled-expired",
+                "bad-cooldown",
+                "normal-fb",
+            ],
         )
 
     def test_invoke_opencode_routes_agents_to_role_models_and_logs(self) -> None:
