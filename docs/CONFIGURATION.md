@@ -21,7 +21,7 @@ Configuration is split across three files:
 | `PROVIDER_COOLDOWN_SEC` | `proxy.py` | `300.0` | `300.0` | Cooldown duration after HTTP `429` on fail-fast providers (`openrouter`, `groq`) when `Retry-After` is absent. |
 | `MIN_INTERVAL_SEC` | `proxy.py` | `2.0` | `2.0` | Minimum spacing in seconds between consecutive upstream requests. |
 | `MAX_WAIT_SEC` | `proxy.py` | `35.0` | `35.0` | Upper cap (seconds) on retry wait duration, including `Retry-After`. |
-| `MAX_ATTEMPTS` | `proxy.py` | `0` | `0` | Max retries for transient errors on retry-enabled providers (`0` = retry indefinitely). When exceeded, returns HTTP `503`. |
+| `MAX_ATTEMPTS` | `proxy.py` | `0` | `10` | Max retries for transient errors on retry-enabled providers (`0` = retry indefinitely). When exceeded, returns HTTP `503` so `runner.py` fallbacks engage. A finite value (e.g. `10`, ~3 min of backoff) is recommended when fallbacks are configured. |
 | `BACKOFF_BASE_SEC` | `proxy.py` | `2.0` | `2.0` | Base delay in seconds for exponential backoff (`base * 2^min(attempt, max_exp)`). |
 | `BACKOFF_MAX_EXPONENT` | `proxy.py` | `4` | `4` | Maximum exponent applied to exponential backoff. |
 | `JITTER_RATIO` | `proxy.py` | `0.3` | `0.3` | Symmetric random jitter ratio applied to backoff delays (clamped to `0.0–0.9`). |
@@ -40,7 +40,7 @@ Configuration is split across three files:
 | Key | Type | Default in code | Purpose |
 | :--- | :--- | :--- | :--- |
 | `primary_model` | `string` | *(required)* | First model passed to `opencode run -m` (e.g., `tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free`). Used for any role without a role-specific model. |
-| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if the active primary model fails. Models starting with `opencode/` are capped per day; any fallback hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. Used for any role without a role-specific fallback list. |
+| `fallback_models` | `string[]` | `[]` | Ordered fallback models tried if the active primary model fails. Models starting with `opencode/` are capped per day; any model hitting `429`/rate-limit cools down for `fallback_cooldown_sec`. Used for any role without a role-specific fallback list. To use the proxy's Groq/OpenRouter free tiers as fallbacks, define providers in OpenCode config (e.g. `groq-local` → `http://127.0.0.1:47821/providers/groq/v1`, `openrouter-local` → `http://127.0.0.1:47821/providers/openrouter/v1`, both `@opencode/ai/providers/openai-compatible` with `apiKey: "local-proxy"`) and list models such as `groq-local/openai/gpt-oss-120b` or `openrouter-local/google/gemma-4-31b-it:free`; proxy fail-fast 429 cooldowns (`PROVIDER_COOLDOWN_SEC`) then hand over to the next fallback. |
 | `coder_model` | `string` | *(optional)* | Optional model override for `ao-coder`. Empty/unset falls back to `primary_model`. |
 | `reviewer_model` | `string` | *(optional)* | Optional model override for `ao-reviewer`. Empty/unset falls back to `primary_model`. |
 | `orchestrator_model` | `string` | *(optional)* | Optional model override for `ao-orchestrator` (including `discover.py` via `ask_orchestrator`). Empty/unset falls back to `primary_model`. |

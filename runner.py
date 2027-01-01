@@ -1465,6 +1465,8 @@ def is_rate_limit_error(output: str) -> bool:
             "rate_limit",
             "proxy_provider_cooldown",
             "quota exceeded",
+            "tokens per minute",
+            "request too large for model",
         )
     )
 
@@ -1628,10 +1630,10 @@ def invoke_opencode(
                 return True, output, model
 
             lower = output.lower()
-            if model != primary_model and is_rate_limit_error(output):
+            if is_rate_limit_error(output):
                 cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                 record_model_cooldown(state, model, cooldown_sec)
-                log(f"[{repo.name}] {agent} hit 429/rate-limit on fallback {model}; cooling down {cooldown_sec}s")
+                log(f"[{repo.name}] {agent} hit 429/rate-limit on {model}; cooling down {cooldown_sec}s")
             else:
                 log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
             if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:

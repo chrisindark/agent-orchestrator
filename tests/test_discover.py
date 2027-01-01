@@ -204,6 +204,35 @@ class TestDiscoverCLI(unittest.TestCase):
         self.assertTrue(new_entry.get("discovered_at"))
         self.assertEqual(snapshot_repo(), before)
 
+    def test_dry_run_previews_without_enqueueing(self) -> None:
+        plan = {
+            "task_id": "dry-task",
+            "title": "Dry run task",
+            "instructions": "Preview only",
+        }
+        ask = mock.Mock(return_value=(True, plan))
+
+        rc, out, _ = self._run_main(
+            ["--config", str(self.cfg_path), "--project", "demo", "--dry-run"],
+            ask,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.queue_path.exists())
+        self.assertIn("(dry-run only — nothing enqueued", out)
+
+    def test_enqueue_and_dry_run_conflict_rejected_before_llm(self) -> None:
+        ask = mock.Mock(return_value=(True, {}))
+
+        rc, _, err = self._run_main(
+            ["--config", str(self.cfg_path), "--project", "demo", "--enqueue", "--dry-run"],
+            ask,
+        )
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(ask.call_count, 0)
+        self.assertIn("--enqueue and --dry-run", err)
+
     def test_json_mode_stdout_remains_parseable_when_orchestrator_prints(self) -> None:
         def noisy_ask(*_args: object, **_kwargs: object) -> tuple[bool, dict[str, str]]:
             print("runner log noise from ask_orchestrator")

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+PY="$DIR/.venv/bin/python"
+[[ -x "$PY" ]] || PY="python3"
 
 env_get() {
   local key="$1" file="$DIR/.env" line
@@ -19,7 +21,7 @@ PORT="${PROXY_PORT:-47821}"
 echo "=== PROXY HEALTH ==="
 HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
 if [[ -n "$HEALTH" ]]; then
-  printf '%s' "$HEALTH" | python3 -m json.tool 2>/dev/null || printf '%s\n' "$HEALTH"
+  printf '%s' "$HEALTH" | "$PY" -m json.tool 2>/dev/null || printf '%s\n' "$HEALTH"
 else
   echo "(proxy not running)"
 fi
@@ -35,7 +37,7 @@ done
 
 echo "=== PROJECT STATE ==="
 if [[ -f "$DIR/state/state.json" ]]; then
-  python3 - "$DIR/state/state.json" <<'PY'
+  "$PY" - "$DIR/state/state.json" <<'PY'
 import json
 import sys
 
@@ -91,7 +93,7 @@ else
 fi
 
 echo "=== REPO HYGIENE ==="
-python3 "$DIR/preview.py" --hygiene || true
+"$PY" "$DIR/preview.py" --hygiene || true
 
 echo "=== RECENT RUNNER LOG ==="
 tail -n 15 "$DIR/logs/runner.log" 2>/dev/null || echo "(no runner log yet)"

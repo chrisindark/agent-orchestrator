@@ -2,9 +2,11 @@
 """Manual, on-demand task discovery using ao-orchestrator (read-only on repos).
 
 Keeps roadmap/codebase discovery decoupled from runner.py's queue-only execution loop:
-- By default, prints suggested task(s) without modifying any queue or repository.
+- By default, prints suggested task(s) without modifying any queue or repository
+  (./plan.sh wraps this script and adds --enqueue by default).
 - Pass --enqueue to append discovered task(s) to queues/<project>.json as status="pending"
-  so you can review/edit them before runner.py executes them.
+  so you can review/edit them before runner.py executes them. --dry-run makes the
+  no-enqueue preview explicit (and conflicts with --enqueue).
 - Never edits target repositories, never commits, and never pushes to staging.
 """
 
@@ -85,11 +87,19 @@ def main() -> int:
         action="store_true",
         help="Append discovered task(s) to queues/<project>.json as pending (still never edits or pushes repo)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview suggested task(s) only; never enqueue (conflicts with --enqueue)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout")
     args = parser.parse_args()
 
     if args.count < 1:
         print("ERROR: --count must be >= 1", file=sys.stderr)
+        return 2
+    if args.enqueue and args.dry_run:
+        print("ERROR: --enqueue and --dry-run cannot be used together", file=sys.stderr)
         return 2
 
     cfg = runner.load_json(pathlib.Path(args.config), {})
@@ -195,7 +205,10 @@ def main() -> int:
             enqueued = len(discovered)
             print(f"  enqueued {enqueued} task(s) into {qpath}", file=out)
         elif discovered and not args.json:
-            print(f"\n  (dry discovery only — re-run with --enqueue to add to {qpath.name})", file=out)
+            if args.dry_run:
+                print(f"\n  (dry-run only — nothing enqueued in {qpath.name})", file=out)
+            else:
+                print(f"\n  (dry discovery only — re-run with --enqueue to add to {qpath.name})", file=out)
 
         results[name] = {
             "status": stop_reason or "ok",
