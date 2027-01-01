@@ -49,6 +49,12 @@ cp queues/_template.json queues/my-project.json
 
 ## CLI Reference
 
+Every bash entrypoint supports `-h`/`--help` listing its flags and what they do
+(`./start.sh --help`, `./stop.sh --help`, `./status.sh --help`, `./preview.sh --help`,
+`./plan.sh --help`, `./runner.sh --help`, `./logs.sh --help`, `./cleanup.sh --help`).
+The Python-backed wrappers (`preview.sh`, `runner.sh`, `plan.sh`) append the
+underlying script's own `--help` output after their wrapper-specific notes.
+
 ### `preview.sh` — Inspect queues (0 LLM calls by default)
 
 Thin bash wrapper around `preview.py` (uses `.venv/bin/python` when present); all arguments pass through.
@@ -73,7 +79,11 @@ non-git repo paths are reported gracefully as empty. `./status.sh` includes this
 This is the native planning entrypoint: `ao-orchestrator` reads the project's
 `ROADMAP.md`/`roadmap.md`, `MILESTONES.md`/`milestones/` (when present), `AGENTS.md`,
 README, and recent commits, dedupes against the queue + completed/blocked history, and
-appends suggested tasks to `queues/<project>.json` as `pending`. `plan.sh` adds
+appends suggested tasks to `queues/<project>.json` as `pending`, tagged
+`"tier": "architecture"` (architectural/refactoring/core-logic — restricted to
+`architecture_tier_models`, pauses on 429 instead of falling back to smaller
+models; see `docs/CONFIGURATION.md`) or `"small"` (boilerplate/tests/formatting/
+simple fixes — may spill over to smaller fallback models). `plan.sh` adds
 `--enqueue` by default (it wraps `discover.py`, which remains the underlying script).
 Never edits target repositories, never commits, and never pushes. Requires the proxy
 running (`./start.sh`). If the `./start.sh` loop is running it will pick up enqueued

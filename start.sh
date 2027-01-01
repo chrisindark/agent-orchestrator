@@ -2,6 +2,37 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: ./start.sh [runner.py flags...]
+
+Starts idempotently:
+  1. proxy.py on 127.0.0.1:$PROXY_PORT (default 47821; from .env or environment)
+     if GET /health is not already OK.
+  2. A watchdog loop that runs runner.py with .venv/bin/python (fallback: python3)
+     and relaunches it after unexpected exits (30s pause), unless
+     state/stop.requested exists (see ./stop.sh) or runner exited with code 10
+     (--max-tasks reached: intentional completion, watchdog exits too).
+
+All arguments are passed through to runner.py, e.g.:
+  ./start.sh --project echo-gate       Only run one project.
+  ./start.sh --max-tasks 5             Stop cleanly after 5 tasks (exit 10).
+  ./start.sh --max-parallel-repos 2    Process up to 2 repos concurrently.
+  ./start.sh --once --no-push          Single pass without committing/pushing.
+
+Run './runner.sh --help' for the full runner.py flag list.
+See also: ./stop.sh --help, ./status.sh --help, ./logs.sh --help,
+          ./preview.sh --help, ./plan.sh --help, ./cleanup.sh --help.
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+  esac
+done
+
 mkdir -p "$DIR/logs" "$DIR/state"
 
 env_get() {

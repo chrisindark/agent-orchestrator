@@ -63,6 +63,16 @@ class TestPreviewHelpers(unittest.TestCase):
             preview.fmt_task(gated_task, 1, {"first", "second"}),
             "      #2  [pending] gated: Gated task",
         )
+        arch_task = {
+            "task_id": "arch-task",
+            "title": "Refactor core",
+            "status": "pending",
+            "tier": "architecture",
+        }
+        self.assertEqual(
+            preview.fmt_task(arch_task, 0),
+            "    → NEXT [pending] [tier:architecture] arch-task: Refactor core",
+        )
 
 
 class TestPreviewCLI(unittest.TestCase):

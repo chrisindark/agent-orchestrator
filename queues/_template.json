@@ -13,6 +13,7 @@
     "test_cmd": "",
     "branch": "",
     "base_branch": "",
+    "tier": "small",
     "status": "pending"
   }
 ]

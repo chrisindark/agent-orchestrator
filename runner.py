@@ -1202,6 +1202,23 @@ def _to_str_list(value: Any) -> list[str]:
     return [str(value).strip()] if str(value).strip() else []
 
 
+def normalize_task_tier(value: Any) -> str:
+    """Normalize a queue task tier tag.
+
+    ``architecture`` tasks (architectural / refactoring / core-logic work) are
+    restricted to the ``architecture_tier_models`` allowlist in pick_models();
+    ``small`` tasks (boilerplate, tests, formatting, simple bug fixes) use the
+    normal chain and may spill over to smaller/free fallback models. Anything
+    else (including unset, for legacy queues) is standard/unrestricted ("").
+    """
+    tier = str(value or "").strip().lower()
+    if tier in {"architecture", "arch", "refactor", "refactoring", "complex", "large"}:
+        return "architecture"
+    if tier in {"small", "trivial", "boilerplate", "minor"}:
+        return "small"
+    return ""
+
+
 def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
     default_branch = str(proj.get("branch") or "staging").strip()
     if isinstance(entry, str):
@@ -1213,6 +1230,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
             "acceptance_criteria": [],
             "files_to_check": [],
             "depends_on": [],
+            "tier": "",
             "test_cmd": proj.get("test_cmd", ""),
             "branch": "",
             "base_branch": default_branch,
@@ -1232,6 +1250,7 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
         "acceptance_criteria": _to_str_list(entry.get("acceptance_criteria")),
         "files_to_check": _to_str_list(entry.get("files_to_check")),
         "depends_on": depends_on,
+        "tier": normalize_task_tier(entry.get("tier")),
         "test_cmd": str(entry.get("test_cmd") or proj.get("test_cmd") or "").strip(),
         "branch": str(entry.get("branch") or "").strip(),
         "base_branch": str(entry.get("base_branch") or default_branch).strip(),
@@ -1490,12 +1509,12 @@ def _first_nonempty_str(*values: Any) -> str:
     return ""
 
 
-def pick_models(
+def _role_model_chain(
     cfg: dict[str, Any],
-    state: dict[str, Any],
     role: str | None = None,
     proj: dict[str, Any] | None = None,
-) -> list[str]:
+) -> tuple[str, list[str]]:
+    """Resolve (primary, fallbacks) for a role without cooldown/cap filtering."""
     role = (role or "").strip().lower() or None
     proj_cfg = proj if isinstance(proj, dict) else {}
 
@@ -1512,6 +1531,64 @@ def pick_models(
     primary = primary or cfg["primary_model"]
     if not fallbacks:
         fallbacks = _to_str_list(cfg.get("fallback_models"))
+    return primary, fallbacks
+
+
+DEFAULT_ARCHITECTURE_TIER_MODELS = [
+    "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+    "groq-local/openai/gpt-oss-120b",
+    "opencode/deepseek-v4.1-flash-free",
+]
+
+
+def _architecture_tier_models(cfg: dict[str, Any]) -> list[str]:
+    """Models permitted for architecture-tier tasks (architecture_tier_models cfg)."""
+    models = _to_str_list(cfg.get("architecture_tier_models"))
+    return models or list(DEFAULT_ARCHITECTURE_TIER_MODELS)
+
+
+def _candidate_models(
+    cfg: dict[str, Any],
+    role: str | None = None,
+    proj: dict[str, Any] | None = None,
+    tier: str | None = None,
+) -> list[str]:
+    """All configured models for a role, ignoring cooldown/cap filtering."""
+    if normalize_task_tier(tier) == "architecture":
+        return _architecture_tier_models(cfg)
+    primary, fallbacks = _role_model_chain(cfg, role=role, proj=proj)
+    models = [primary]
+    for fb in fallbacks:
+        if fb not in models:
+            models.append(fb)
+    return models
+
+
+def _earliest_cooldown_wait_sec(state: dict[str, Any], candidates: list[str]) -> float:
+    """Seconds until the earliest candidate model cooldown expires (0 if none active)."""
+    with _STATE_MEM_LOCK:
+        cooldowns = state.get("model_cooldowns")
+        snapshot = dict(cooldowns) if isinstance(cooldowns, dict) else {}
+    now_ts = time.time()
+    waits: list[float] = []
+    for model in candidates:
+        try:
+            until = float(snapshot.get(model, 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if until > now_ts:
+            waits.append(until - now_ts)
+    return min(waits) if waits else 0.0
+
+
+def pick_models(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    role: str | None = None,
+    proj: dict[str, Any] | None = None,
+    tier: str | None = None,
+) -> list[str]:
+    primary, fallbacks = _role_model_chain(cfg, role=role, proj=proj)
 
     models = [primary]
     with _STATE_MEM_LOCK:
@@ -1532,6 +1609,10 @@ def pick_models(
         if not isinstance(cooldowns, dict):
             cooldowns = {}
         now_ts = time.time()
+        try:
+            primary_cooled = float(cooldowns.get(primary, 0) or 0) > now_ts
+        except (TypeError, ValueError):
+            primary_cooled = False
 
         for fb in fallbacks:
             if fb in models:
@@ -1545,6 +1626,35 @@ def pick_models(
             if until > now_ts:
                 continue
             models.append(fb)
+
+        # A rate-limited primary should not head every new invocation while its
+        # cooldown is active; try healthy fallbacks first, primary last.
+        if primary_cooled and len(models) > 1:
+            models = models[1:] + [primary]
+
+        # Architecture-tier tasks must never spill over to smaller models:
+        # restrict to the allowlist (role order first, then any allowlisted
+        # models missing from the role chain), still honoring cooldowns/caps.
+        # An empty result means "pause": invoke_opencode() waits for the
+        # earliest allowlisted cooldown to expire instead of using a small model.
+        if normalize_task_tier(tier) == "architecture":
+            allow = _architecture_tier_models(cfg)
+            allow_set = set(allow)
+            ordered = [m for m in models if m in allow_set]
+            for m in allow:
+                if m not in ordered:
+                    ordered.append(m)
+            models = []
+            for m in ordered:
+                if is_opencode_free_model(m) and opencode_used >= cap:
+                    continue
+                try:
+                    until = float(cooldowns.get(m, 0) or 0)
+                except (TypeError, ValueError):
+                    until = 0.0
+                if until > now_ts:
+                    continue
+                models.append(m)
     return models
 
 
@@ -1589,64 +1699,101 @@ def invoke_opencode(
     state: dict[str, Any],
     label: str,
     proj: dict[str, Any] | None = None,
+    tier: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries."""
+    """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries.
+
+    When every candidate model fails with a rate-limit error, wait until the
+    earliest model cooldown expires (capped by ``rate_limit_wait_max_sec``) and
+    retry the chain, up to ``rate_limit_retries`` times, instead of failing the
+    invocation outright. This keeps work flowing through short free-tier 429
+    windows (per-minute/per-hour limits) without manual intervention; daily-cap
+    exhaustion still surfaces as failure once the bounded waits are spent.
+    """
     timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
     role = agent_role(agent)
-    models = pick_models(cfg, state, role=role, proj=proj)
-    primary_model = models[0]
+    tier_norm = normalize_task_tier(tier)
     role_label = role or "default"
+    max_retries = max(0, _cfg_int(cfg, "rate_limit_retries", 3))
+    wait_cap = float(max(1, _cfg_int(cfg, "rate_limit_wait_max_sec", 900)))
 
     last_out = ""
-    for model in models:
-        record_model_call(state, model)
-        cmd = [OPENCODE_BIN, "run"]
-        if bool(cfg.get("opencode_standalone", False)):
-            cmd.append("--standalone")
-        cmd.extend([
-            "--auto",
-            "--archived",
-            "--agent",
-            agent,
-            "-m",
-            model,
-            "--title",
-            label,
-            prompt,
-        ])
-        log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
-        try:
-            proc = run_cmd(cmd, repo, timeout)
-            output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-            last_out = output
+    models: list[str] = []
+    wait_round = 0
+    while True:
+        models = pick_models(cfg, state, role=role, proj=proj, tier=tier_norm)
+        # Empty chain (architecture tier only: every allowlisted model is
+        # cooling down) counts as rate-limited so the wait-and-retry below
+        # pauses instead of failing or spilling over to smaller models.
+        rate_limited = not models
+        if not models:
+            last_out = "429 rate-limit: no available models (all tier-architecture models cooling down)"
+        fatal = False
+        for model in models:
+            record_model_call(state, model)
+            cmd = [OPENCODE_BIN, "run"]
+            if bool(cfg.get("opencode_standalone", False)):
+                cmd.append("--standalone")
+            cmd.extend([
+                "--auto",
+                "--archived",
+                "--agent",
+                agent,
+                "-m",
+                model,
+                "--title",
+                label,
+                prompt,
+            ])
+            log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
+            try:
+                proc = run_cmd(cmd, repo, timeout)
+                output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                last_out = output
 
-            step_log = LOGS_DIR / f"{repo.name}-{label}.log"
-            step_log.write_text(
-                f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
-                encoding="utf-8",
-            )
+                step_log = LOGS_DIR / f"{repo.name}-{label}.log"
+                step_log.write_text(
+                    f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
+                    encoding="utf-8",
+                )
 
-            if proc.returncode == 0 and output.strip():
-                return True, output, model
+                if proc.returncode == 0 and output.strip():
+                    return True, output, model
 
-            lower = output.lower()
-            if is_rate_limit_error(output):
-                cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
-                record_model_cooldown(state, model, cooldown_sec)
-                log(f"[{repo.name}] {agent} hit 429/rate-limit on {model}; cooling down {cooldown_sec}s")
-            else:
-                log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
-            if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:
-                log(f"[{repo.name}] auth error detected on {model}")
-        except subprocess.TimeoutExpired:
-            last_out = f"Timed out after {timeout}s on {model}"
-            log(f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s")
-        except OSError as exc:
-            last_out = f"Failed to launch {OPENCODE_BIN}: {exc}"
-            log(f"[{repo.name}] could not launch OpenCode ({OPENCODE_BIN}) for {agent}: {exc}")
+                lower = output.lower()
+                if is_rate_limit_error(output):
+                    rate_limited = True
+                    cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
+                    record_model_cooldown(state, model, cooldown_sec)
+                    log(f"[{repo.name}] {agent} hit 429/rate-limit on {model}; cooling down {cooldown_sec}s")
+                else:
+                    log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
+                if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:
+                    log(f"[{repo.name}] auth error detected on {model}")
+            except subprocess.TimeoutExpired:
+                last_out = f"Timed out after {timeout}s on {model}"
+                log(f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s")
+            except OSError as exc:
+                last_out = f"Failed to launch {OPENCODE_BIN}: {exc}"
+                log(f"[{repo.name}] could not launch OpenCode ({OPENCODE_BIN}) for {agent}: {exc}")
+                fatal = True
+                break
+
+        if fatal or not rate_limited or wait_round >= max_retries:
             break
+        wait_sec = _earliest_cooldown_wait_sec(
+            state, _candidate_models(cfg, role=role, proj=proj, tier=tier_norm)
+        )
+        wait_sec = min(max(wait_sec, 1.0), wait_cap)
+        log(
+            f"[{repo.name}] {agent} rate-limited on all available models; "
+            f"waiting {wait_sec:.0f}s for earliest cooldown to expire "
+            f"(retry {wait_round + 1}/{max_retries})"
+        )
+        time.sleep(wait_sec)
+        wait_round += 1
 
-    return False, last_out, models[-1]
+    return False, last_out, (models[-1] if models else "")
 
 
 def ask_orchestrator(
@@ -2311,6 +2458,7 @@ def run_project_cycle(
                 + "\n".join(f"- {issue}" for issue in review_issues)
             )
 
+        task_tier = normalize_task_tier(plan.get("tier"))
         coder_prompt = (
             f"TASK ID: {task_id}\n"
             f"TITLE: {title}\n"
@@ -2324,7 +2472,7 @@ def run_project_cycle(
             + rework_section
         )
         ok, _, coder_model = invoke_opencode(
-            repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}", proj=proj
+            repo, "ao-coder", coder_prompt, cfg, state, f"coder-{task_id}-r{rnd}", proj=proj, tier=task_tier
         )
         remember_history_model(coder_model)
         if not ok:
@@ -2381,7 +2529,7 @@ def run_project_cycle(
             "Inspect `git status --short` and `git diff` and output ONLY the verdict JSON."
         )
         ok, rev_out, reviewer_model = invoke_opencode(
-            repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}", proj=proj
+            repo, "ao-reviewer", rev_prompt, cfg, state, f"reviewer-{task_id}-r{rnd}", proj=proj, tier=task_tier
         )
         remember_history_model(reviewer_model)
         if not ok:

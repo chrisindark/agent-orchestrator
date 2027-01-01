@@ -22,6 +22,36 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 PY="$DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
 
+for a in "$@"; do
+  case "$a" in
+    -h|--help)
+      cat <<'EOF'
+Usage: ./plan.sh [--project NAME] [--count N] [--dry-run] [--all] [--json] [--config PATH]
+
+Plans tasks natively with ao-orchestrator and populates queues: the read-only
+orchestrator reads each project's ROADMAP/milestones, AGENTS.md, recent
+commits, and completed/blocked history, suggests concrete tasks (tagged
+"tier": "architecture" or "small"), and appends them to
+queues/<project>.json as "pending". It never edits target repositories,
+never commits, and never pushes. Requires the proxy from ./start.sh.
+
+This wrapper adds --enqueue by default (unless --dry-run is given), wrapping
+discover.py. Flags:
+  --project NAME   Plan for one project (default: all enabled projects).
+  --count N        Max distinct tasks to plan per project (default: 1).
+  --all            Include disabled projects when --project is omitted.
+  --dry-run        Preview suggestions only; do not enqueue.
+  --enqueue        Explicit enqueue (default behavior; conflicts with --dry-run).
+  --json           Machine-readable JSON on stdout (logs go to stderr).
+  --config PATH    Alternate projects.json path.
+
+Full flag list from discover.py:
+EOF
+      exec "$PY" "$DIR/discover.py" --help
+      ;;
+  esac
+done
+
 args=("$@")
 enqueue=0
 dry=0

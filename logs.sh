@@ -18,7 +18,30 @@ FOLLOW=1
 LOG=""
 
 usage() {
-  echo "Usage: ./logs.sh [runner|proxy|watchdog] [--lines N] [--no-follow]"
+  cat <<'EOF'
+Usage: ./logs.sh [runner|proxy|watchdog] [--lines N] [--no-follow] [-h|--help]
+
+Tails the orchestrator's core logs in one place (no separate tail -f per log).
+With no log name, all three are shown interleaved with
+"==> logs/<name>.log <==" headers before each file's chunk.
+
+Arguments:
+  runner|proxy|watchdog   Show only that one log (logs/<name>.log).
+                          Default: all three (runner, proxy, watchdog).
+  --lines N               Lines of backlog to print before following
+                          (default: 50). Must be a non-negative integer.
+  --no-follow             Print the backlog snapshot and exit (no live tail).
+  -h, --help              Show this help and exit.
+
+Examples:
+  ./logs.sh                          Last 50 lines of all three, then follow live.
+  ./logs.sh runner                   Only runner.log, then follow.
+  ./logs.sh proxy --lines 100        Only proxy.log, last 100 lines, then follow.
+  ./logs.sh watchdog --no-follow     Snapshot of watchdog.log only; exits.
+  ./logs.sh --lines 20 --no-follow   Last 20 lines of all three; exits.
+
+Notes: missing log files are created empty under logs/. Ctrl-C stops following.
+EOF
 }
 
 while [[ $# -gt 0 ]]; do

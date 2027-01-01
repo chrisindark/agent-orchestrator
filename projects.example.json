@@ -1,7 +1,14 @@
 {
   "primary_model": "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
   "fallback_models": ["opencode/deepseek-v4.1-flash-free"],
+  "architecture_tier_models": [
+    "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+    "groq-local/openai/gpt-oss-120b",
+    "opencode/deepseek-v4.1-flash-free"
+  ],
   "fallback_cooldown_sec": 300,
+  "rate_limit_retries": 3,
+  "rate_limit_wait_max_sec": 900,
   "max_opencode_free_calls_per_day": 30,
   "max_review_rounds": 3,
   "max_parallel_repos": 1,

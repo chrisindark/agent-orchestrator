@@ -5,6 +5,29 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 PY="$DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
 
+usage() {
+  cat <<'EOF'
+Usage: ./status.sh [--help]
+
+Takes no arguments. Prints, in order:
+  1. Proxy health (GET /health on 127.0.0.1:$PROXY_PORT, default 47821).
+  2. Process state for proxy/watchdog PID files (RUNNING/STOPPED).
+  3. Per-project state from state/state.json (last status, active task,
+     completed/blocked counts) and daily model-call usage.
+  4. Repo hygiene audit (preview.py --hygiene: leftover ao stashes/branches).
+  5. Last 15 lines of logs/runner.log.
+
+See also: ./logs.sh --help (live log tailing), ./preview.sh --help (queues).
+EOF
+}
+
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    *) echo "[status] Unknown option: $1 (use --help)" >&2; usage >&2; exit 2 ;;
+  esac
+fi
+
 env_get() {
   local key="$1" file="$DIR/.env" line
   [[ -f "$file" ]] || return 0

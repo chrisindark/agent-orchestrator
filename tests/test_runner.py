@@ -134,6 +134,23 @@ class TestRunnerHelpers(unittest.TestCase):
         self.assertEqual(overrides["max_files_changed"], 3)
         self.assertNotIn("wait_for_ci", overrides)
 
+    def test_normalize_task_tier_mapping(self) -> None:
+        proj = {"name": "demo"}
+        cases = [
+            ("architecture", "architecture"),
+            ("REFactor", "architecture"),
+            ("arch", "architecture"),
+            ("small", "small"),
+            ("Trivial", "small"),
+            ("weird", ""),
+            ("", ""),
+            (None, ""),
+        ]
+        for raw, expected in cases:
+            nt = runner.normalize_task({"title": "T", "tier": raw}, proj)
+            self.assertEqual(nt["tier"], expected, raw)
+        self.assertEqual(runner.normalize_task("Plain task", proj)["tier"], "")
+
     def test_is_queue_only_defaults_and_precedence(self) -> None:
         self.assertTrue(runner.is_queue_only({}, {}))
         self.assertTrue(runner.is_queue_only({}, {"queue_only": True}))
@@ -1693,6 +1710,8 @@ class TestRoleModelRouting(unittest.TestCase):
             rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
             ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
             with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
+                runner, "STATE_PATH", t / "state.json"
+            ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", side_effect=[rate_limited, ok_proc]
             ) as run_mock:
                 ok, _, used_model = runner.invoke_opencode(
@@ -1702,6 +1721,160 @@ class TestRoleModelRouting(unittest.TestCase):
             self.assertEqual(used_model, "fb-model")
             self.assertEqual(run_mock.call_count, 2)
             self.assertGreater(state["model_cooldowns"]["groq-reviewer-m"], time.time())
+
+    def test_pick_models_demotes_cooled_primary_behind_fallbacks(self) -> None:
+        cfg = {"primary_model": "m-primary", "fallback_models": ["m-fb1", "m-fb2"]}
+        state = {
+            "projects": {},
+            "daily_usage": {},
+            "model_cooldowns": {"m-primary": time.time() + 600},
+        }
+        self.assertEqual(
+            runner.pick_models(cfg, state), ["m-fb1", "m-fb2", "m-primary"]
+        )
+
+    def test_invoke_waits_for_cooldown_then_retries_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            (t / "logs").mkdir(parents=True, exist_ok=True)
+            repo = t / "demo-repo"
+            cfg = {
+                "primary_model": "m-primary",
+                "fallback_models": ["m-fb"],
+                "opencode_timeout_sec": 5,
+                "rate_limit_retries": 2,
+                "rate_limit_wait_max_sec": 900,
+                "fallback_cooldown_sec": 300,
+            }
+            state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+            rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
+            ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+            with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
+                runner, "STATE_PATH", t / "state.json"
+            ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
+                runner, "run_cmd", side_effect=[rate_limited, rate_limited, ok_proc]
+            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+                ok, _, used_model = runner.invoke_opencode(
+                    repo, "ao-coder", "prompt", cfg, state, "label-wait-retry"
+                )
+            self.assertTrue(ok)
+            self.assertEqual(used_model, "m-primary")
+            self.assertEqual(run_mock.call_count, 3)
+            sleep_mock.assert_called_once()
+            waited = sleep_mock.call_args.args[0]
+            self.assertGreater(waited, 0)
+            self.assertLessEqual(waited, 301)  # cooldown timestamps round to 0.1s
+
+    def test_invoke_no_wait_retry_when_failure_not_rate_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            (t / "logs").mkdir(parents=True, exist_ok=True)
+            repo = t / "demo-repo"
+            cfg = {
+                "primary_model": "m-primary",
+                "fallback_models": ["m-fb"],
+                "opencode_timeout_sec": 5,
+                "rate_limit_retries": 2,
+                "rate_limit_wait_max_sec": 900,
+            }
+            state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+            boom = subprocess.CompletedProcess([], 1, "boom: syntax error", "")
+            with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
+                runner, "STATE_PATH", t / "state.json"
+            ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
+                runner, "run_cmd", return_value=boom
+            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+                ok, _, _used = runner.invoke_opencode(
+                    repo, "ao-coder", "prompt", cfg, state, "label-no-wait"
+                )
+            self.assertFalse(ok)
+            self.assertEqual(run_mock.call_count, 2)
+            sleep_mock.assert_not_called()
+
+    def test_pick_models_architecture_tier_restricts_to_allowlist(self) -> None:
+        cfg = {
+            "primary_model": "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+            "fallback_models": [
+                "opencode/deepseek-v4.1-flash-free",
+                "groq-local/openai/gpt-oss-120b",
+                "openrouter-local/nvidia/nemotron-3.5-lightning:free",
+                "openrouter-local/~recursive/flint-latest:free",
+            ],
+            "architecture_tier_models": [
+                "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+                "groq-local/openai/gpt-oss-120b",
+                "opencode/deepseek-v4.1-flash-free",
+            ],
+        }
+        state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+        picked = runner.pick_models(cfg, state, tier="architecture")
+        self.assertEqual(
+            picked,
+            [
+                "tokenrouter-local/deepseek/deepseek-v4.1-flash-1214-free",
+                "opencode/deepseek-v4.1-flash-free",
+                "groq-local/openai/gpt-oss-120b",
+            ],
+        )
+        # Small/unset tiers keep the full chain (small models included).
+        small_picked = runner.pick_models(cfg, state, tier="small")
+        self.assertIn("openrouter-local/nvidia/nemotron-3.5-lightning:free", small_picked)
+        self.assertIn("openrouter-local/~recursive/flint-latest:free", small_picked)
+
+    def test_pick_models_architecture_tier_empty_when_all_cooled(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-small"],
+            "architecture_tier_models": ["m-primary", "m-arch"],
+        }
+        future = time.time() + 600
+        state = {
+            "projects": {},
+            "daily_usage": {},
+            "model_cooldowns": {"m-primary": future, "m-arch": future},
+        }
+        self.assertEqual(runner.pick_models(cfg, state, tier="architecture"), [])
+
+    def test_invoke_architecture_tier_waits_without_calling_models_when_all_cooled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            (t / "logs").mkdir(parents=True, exist_ok=True)
+            repo = t / "demo-repo"
+            cfg = {
+                "primary_model": "m-primary",
+                "fallback_models": ["m-small"],
+                "architecture_tier_models": ["m-primary", "m-arch"],
+                "opencode_timeout_sec": 5,
+                "rate_limit_retries": 1,
+                "rate_limit_wait_max_sec": 900,
+                "fallback_cooldown_sec": 300,
+            }
+            future = time.time() + 120
+            state = {
+                "projects": {},
+                "daily_usage": {},
+                "model_cooldowns": {"m-primary": future, "m-arch": future},
+            }
+            ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+            with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
+                runner, "STATE_PATH", t / "state.json"
+            ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
+                runner, "run_cmd", return_value=ok_proc
+            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+                ok, out, _used = runner.invoke_opencode(
+                    repo,
+                    "ao-coder",
+                    "prompt",
+                    cfg,
+                    state,
+                    "label-arch-pause",
+                    tier="architecture",
+                )
+            self.assertFalse(ok)
+            self.assertEqual(run_mock.call_count, 0)  # small model never invoked
+            sleep_mock.assert_called_once()
+            self.assertLessEqual(sleep_mock.call_args.args[0], 121)
+            self.assertIn("429", out)
 
 
 class TestRunnerProjectCycle(unittest.TestCase):
@@ -2048,6 +2221,21 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued2[0]["status"], "pending")
         self.assertEqual(queued2[0]["last_error"], "reviewer_failed")
+
+    def test_architecture_tier_threaded_to_invocations_and_pauses_on_failure(self) -> None:
+        self._write_queue(
+            [{"task_id": "arch-task", "title": "Refactor core", "tier": "architecture"}]
+        )
+        state = self._state()
+        invoke = mock.Mock(return_value=(False, "HTTP 429 rate limit exceeded", "m-arch"))
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "retry_later")
+        self.assertEqual(invoke.call_args.kwargs.get("tier"), "architecture")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")  # paused, not blocked/rewritten
 
     def test_reviewer_invalid_json_and_changes_requested_block_after_rounds(self) -> None:
         self._write_queue([{"task_id": "invalid-json", "title": "Invalid JSON"}])
