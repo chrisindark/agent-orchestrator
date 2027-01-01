@@ -1985,6 +1985,90 @@ class TestRunnerProjectCycle(unittest.TestCase):
 
         return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd)
 
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def _commit_task_change(self, filename: str, message: str) -> str:
+        (self.repo / filename).write_text("task change\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-m", message)
+        return runner.git_head(self.repo)
+
+    def _guard_sequence_patch(
+        self,
+        *,
+        initial_rc: int,
+        retry_rc: int,
+        retry_error: str,
+        commit_file: str = "feature.txt",
+        commit_message: str = "feat: push retry",
+    ):
+        """Mock GIT_GUARD: create a real local commit then return structured rc/rc."""
+        orig_run_cmd = runner.run_cmd
+        record: dict[str, object] = {
+            "guard_calls": [],
+            "internal_cmd": None,
+            "initial_commit": "",
+        }
+
+        def fake_run_cmd(
+            cmd: list[str] | str,
+            cwd: pathlib.Path,
+            timeout: int,
+            shell: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, str):
+                return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                record["guard_calls"].append(list(cmd))
+                if "--push-only" in cmd:
+                    if retry_rc == 0:
+                        return subprocess.CompletedProcess(cmd, 0, "pushed\n", "")
+                    status = (
+                        "rebase_conflict"
+                        if retry_rc == runner.GIT_GUARD_REBASE_CONFLICT_EXIT
+                        else "push_pending"
+                    )
+                    payload = {
+                        "status": status,
+                        "branch": cmd[-1],
+                        "commit": record["initial_commit"],
+                        "error": retry_error,
+                    }
+                    out = (
+                        "[git-guard] ERROR: simulated retry failure\n"
+                        f"[git-guard] RESULT: {json.dumps(payload)}\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, retry_rc, out, "")
+                record["internal_cmd"] = list(cmd)
+                sha = self._commit_task_change(commit_file, commit_message)
+                record["initial_commit"] = sha
+                status = (
+                    "rebase_conflict"
+                    if initial_rc == runner.GIT_GUARD_REBASE_CONFLICT_EXIT
+                    else "push_pending"
+                )
+                payload = {
+                    "status": status,
+                    "branch": cmd[-1],
+                    "commit": sha,
+                    "error": "fatal: unable to access origin",
+                }
+                out = (
+                    "[git-guard] ERROR: simulated post-commit failure\n"
+                    f"[git-guard] RESULT: {json.dumps(payload)}\n"
+                )
+                return subprocess.CompletedProcess(cmd, initial_rc, out, "")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd), record
+
     def test_git_guard_hook_failures_retry_with_sanitized_output(self) -> None:
         hook_cases = [
             (
@@ -2581,6 +2665,225 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertIs(history[-1]["pushed"], False)
         self.assertFalse(runner.git_is_dirty(self.repo))
         self.assertEqual(runner.git_branch(self.repo), "staging")
+
+    def test_push_failure_after_commit_preserves_pending_then_retries_without_coder_and_runs_pr_ci(self) -> None:
+        self._write_queue(
+            [{"task_id": "push-retry", "title": "Push Retry", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(
+            max_review_rounds=1,
+            open_pr=True,
+            wait_for_ci=True,
+            push_retry_backoff_sec=0,
+        )
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push retry"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=0,
+            retry_error="",
+        )
+        with (
+            patch,
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/42")
+            ),
+            mock.patch.object(runner, "poll_pr_checks", return_value=("passed", "")),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+
+        self.assertEqual(outcome, "retry_later")
+        self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        marker = queued[0]["push_pending"]
+        self.assertEqual(marker["task_id"], "push-retry")
+        self.assertEqual(marker["branch"], "feature")
+        self.assertEqual(marker["commit"], record["initial_commit"])
+        self.assertIn("unable to access origin", marker["last_error"])
+        self.assertEqual(marker["attempts"], 1)
+        self.assertEqual(queued[0]["last_error"], marker["last_error"])
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate["active_task"])
+        self.assertEqual(pstate["last_status"], "push_pending:push-retry")
+        self.assertEqual(pstate["blocked"], [])
+        self.assertEqual(pstate["completed"], [])
+
+        invoke_retry = mock.Mock()
+        with (
+            patch,
+            mock.patch.object(runner, "invoke_opencode", invoke_retry),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/42")
+            ) as ensure_pr,
+            mock.patch.object(runner, "poll_pr_checks", return_value=("passed", "")) as poll,
+        ):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+
+        self.assertEqual(outcome2, "done")
+        invoke_retry.assert_not_called()
+        ensure_pr.assert_called_once()
+        poll.assert_called_once()
+        guard_calls = record["guard_calls"]
+        self.assertEqual(len(guard_calls), 2)
+        self.assertEqual(
+            guard_calls[1],
+            [str(runner.GIT_GUARD), "--push-only", str(self.repo), "feature"],
+        )
+        completed = state["projects"]["demo"]["completed"][-1]
+        self.assertEqual(completed["task_id"], "push-retry")
+        self.assertIs(completed["pushed"], True)
+        self.assertEqual(completed["pr_url"], "https://github.com/o/r/pull/42")
+        self.assertEqual(completed["ci_status"], "passed")
+        self.assertEqual(state["projects"]["demo"]["last_status"], "pushed:push-retry")
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "done")
+        self.assertNotIn("push_pending", queued2[0])
+        self.assertNotIn("last_error", queued2[0])
+
+    def test_push_pending_retry_conflict_blocks_with_actionable_details(self) -> None:
+        self._write_queue(
+            [{"task_id": "push-conflict", "title": "Push Conflict", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=1, push_retry_backoff_sec=0)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=runner.GIT_GUARD_REBASE_CONFLICT_EXIT,
+            retry_error="CONFLICT (content): Merge conflict in feature.txt",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        self.assertEqual(invoke.call_count, 2)
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "blocked")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 2)
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate["active_task"])
+        self.assertEqual(pstate["last_status"], "git_push_failed:push-conflict")
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "push-conflict")
+        self.assertEqual(blocked["guard_failure"], "rebase_conflict")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertEqual(blocked["branch"], "feature")
+        self.assertIn("Rebase conflict", blocked["issues"][0])
+        self.assertIn("CONFLICT (content)", blocked["issues"][0])
+        self.assertIn("Resolve manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "rebase_conflict")
+        self.assertNotIn("push_pending", queued[0])
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+
+    def test_push_pending_retry_exhausted_blocks_with_actionable_details(self) -> None:
+        self._write_queue([{"task_id": "push-exhaust", "title": "Push Exhaust"}])
+        state = self._state()
+        cfg = self._cfg(
+            max_review_rounds=1,
+            push_retry_max_attempts=2,
+            push_retry_backoff_sec=0,
+        )
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_error="fatal: remote rejected the push",
+            commit_message="feat: push",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        queued1 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued1[0]["push_pending"]["attempts"], 1)
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "blocked")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 2)
+        blocked = state["projects"]["demo"]["blocked"][0]
+        self.assertEqual(blocked["task_id"], "push-exhaust")
+        self.assertEqual(blocked["guard_failure"], "push_retry_exhausted")
+        self.assertEqual(blocked["attempts"], 2)
+        self.assertEqual(blocked["max_attempts"], 2)
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertEqual(blocked["branch"], "staging")
+        self.assertIn("Push retry failed 2/2 times", blocked["issues"][0])
+        self.assertIn("remote rejected the push", blocked["issues"][0])
+        self.assertIn("push manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "push_retry_exhausted")
+        self.assertNotIn("push_pending", queued[0])
+
+    def test_initial_push_conflict_blocks_with_actionable_details(self) -> None:
+        self._write_queue([{"task_id": "initial-conflict", "title": "Initial Conflict"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=3)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: conflict"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_REBASE_CONFLICT_EXIT,
+            retry_rc=0,
+            retry_error="",
+            commit_message="feat: conflict",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(invoke.call_count, 2)
+        blocked = state["projects"]["demo"]["blocked"][0]
+        self.assertEqual(blocked["guard_failure"], "rebase_conflict")
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertIn("Rebase conflict", blocked["issues"][0])
+        self.assertIn("Resolve manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "rebase_conflict")
+
+    def test_push_pending_respects_backoff_before_retrying(self) -> None:
+        self._write_queue([{"task_id": "push-wait", "title": "Push Wait"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=1, push_retry_backoff_sec=120)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: wait"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=0,
+            retry_error="",
+            commit_message="feat: wait",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        self.assertEqual(len(record["guard_calls"]), 1)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertIn("next_retry_at", queued[0]["push_pending"])
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "retry_later")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 1)
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "pending")
+        self.assertEqual(queued2[0]["push_pending"]["commit"], record["initial_commit"])
 
     def test_cycle_records_history_for_done_blocked_retry_later(self) -> None:
         self._write_queue([{"task_id": "history-done", "title": "History Done"}])

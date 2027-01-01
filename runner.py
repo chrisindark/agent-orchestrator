@@ -49,8 +49,14 @@ LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
 GIT_GUARD = BASE_DIR / "git_push_staging.sh"
 GIT_GUARD_NO_CHANGES_EXIT = 3
+GIT_GUARD_PUSH_PENDING_EXIT = 4
+GIT_GUARD_REBASE_CONFLICT_EXIT = 5
 GIT_GUARD_DEFAULT_TIMEOUT_SEC = 600
 GIT_GUARD_OUTPUT_MAX_CHARS = 800
+DEFAULT_PUSH_RETRY_MAX_ATTEMPTS = 3
+DEFAULT_PUSH_RETRY_BACKOFF_SEC = 30
+DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC = 900
+_GUARD_RESULT_PREFIX = "[git-guard] RESULT:"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _GUARD_HARD_REFUSAL_MARKERS = (
     "refusing push",
@@ -86,6 +92,35 @@ _LAST_LOGGED_SKIP: dict[str, str] = {}
 
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def iso_after_seconds(seconds: float) -> str:
+    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(0.0, float(seconds)))
+    return when.astimezone().isoformat(timespec="seconds")
+
+
+def push_pending_is_due(marker: dict[str, Any]) -> tuple[bool, str]:
+    """Return (is_due, next_retry_at_raw) for a push-pending marker."""
+    raw = marker.get("next_retry_at")
+    if not raw:
+        return True, ""
+    try:
+        due_at = dt.datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return True, str(raw)
+    now = dt.datetime.now(dt.timezone.utc).astimezone()
+    if due_at.tzinfo is None:
+        due_at = due_at.replace(tzinfo=now.tzinfo)
+    return now >= due_at, str(raw)
+
+
+def push_retry_delay_sec(retry_cfg: dict[str, int], attempts: int) -> float:
+    base = max(0, int(retry_cfg.get("backoff_sec", 0) or 0))
+    if base <= 0:
+        return 0.0
+    cap = max(base, int(retry_cfg.get("max_backoff_sec", base) or base))
+    delay = base * (2 ** max(0, int(attempts) - 1))
+    return float(min(delay, cap))
 
 
 def today_str() -> str:
@@ -723,6 +758,30 @@ def resolve_git_guard_timeout(plan: dict[str, Any], proj: dict[str, Any], cfg: d
     return GIT_GUARD_DEFAULT_TIMEOUT_SEC
 
 
+def resolve_push_retry_config(
+    plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, int]:
+    """Resolve push-pending retry limits with task > project > global precedence."""
+    sources = (plan, proj, cfg)
+
+    def pick_int(key: str, default: int) -> int:
+        for source in sources:
+            if isinstance(source, dict) and source.get(key) is not None:
+                return _resolve_opt_int(source.get(key), default)
+        return default
+
+    max_attempts = max(1, pick_int("push_retry_max_attempts", DEFAULT_PUSH_RETRY_MAX_ATTEMPTS))
+    backoff = max(0, pick_int("push_retry_backoff_sec", DEFAULT_PUSH_RETRY_BACKOFF_SEC))
+    max_backoff = max(
+        backoff, pick_int("push_retry_max_backoff_sec", DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC)
+    )
+    return {
+        "max_attempts": max_attempts,
+        "backoff_sec": backoff,
+        "max_backoff_sec": max_backoff,
+    }
+
+
 def strip_ansi(text: str) -> str:
     """Remove ANSI/VT escape sequences from hook/command output."""
     return _ANSI_ESCAPE_RE.sub("", str(text or ""))
@@ -743,6 +802,30 @@ def classify_git_guard_failure(output: str) -> str:
     if any(marker in lower for marker in _GUARD_HARD_REFUSAL_MARKERS):
         return "hard_refusal"
     return "hook_failure"
+
+
+def parse_git_guard_result(output: str) -> dict[str, Any]:
+    """Parse the optional `[git-guard] RESULT: {...}` structured line from guard output."""
+    for line in strip_ansi(output).splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(_GUARD_RESULT_PREFIX):
+            continue
+        payload = stripped[len(_GUARD_RESULT_PREFIX):].strip()
+        try:
+            data = json.loads(payload)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def git_commit_exists(repo: pathlib.Path, commit: str) -> bool:
+    rev = str(commit or "").strip()
+    if not rev:
+        return False
+    r = run_cmd(["git", "cat-file", "-e", f"{rev}^{{commit}}"], repo, 15)
+    return r.returncode == 0
 
 
 def _truncate_detail(text: str, limit: int = 400) -> str:
@@ -1307,6 +1390,8 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
     for key in _SCOPE_GUARD_KEYS:
         if key in entry:
             normalized[key] = entry[key]
+    if isinstance(entry.get("push_pending"), dict):
+        normalized["push_pending"] = dict(entry["push_pending"])
     return normalized
 
 
@@ -1440,9 +1525,23 @@ def update_queue_item_status(
         nt["status"] = status
         nt["updated_at"] = now_iso()
         if extra:
-            nt.update(extra)
+            for key, value in extra.items():
+                if value is None:
+                    nt.pop(key, None)
+                else:
+                    nt[key] = value
         items[idx] = nt
         save_queue(qpath, items)
+
+
+def _clear_state_push_pending(pstate: dict[str, Any], task_id: str) -> None:
+    with _STATE_MEM_LOCK:
+        pending = pstate.get("push_pending")
+        if not isinstance(pending, dict):
+            return
+        pending.pop(task_id, None)
+        if not pending:
+            pstate.pop("push_pending", None)
 
 
 def is_queue_only(proj: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -2327,10 +2426,67 @@ def run_project_cycle(
     # 1. Exact FIFO queue first, else go idle in queue-only mode (or fallback to ao-orchestrator)
     queue_idx: int | None = None
     source = "roadmap"
+    state_pending_plan: dict[str, Any] | None = None
+
+    def _select_state_push_pending() -> tuple[bool, dict[str, Any] | None]:
+        """Return (waiting_for_backoff, plan) for the oldest state-level push-pending task."""
+        with _STATE_MEM_LOCK:
+            pending_map = pstate.get("push_pending")
+            pending_entries = (
+                [(tid, mk) for tid, mk in pending_map.items() if isinstance(mk, dict)]
+                if isinstance(pending_map, dict)
+                else []
+            )
+        if not pending_entries:
+            return False, None
+        pending_tid, pending_marker = pending_entries[0]
+        due, due_raw = push_pending_is_due(pending_marker)
+        log_key = f"push_pending_wait:{name}:{pending_tid}"
+        if not due:
+            if _LAST_LOGGED_SKIP.get(log_key) != due_raw:
+                _LAST_LOGGED_SKIP[log_key] = due_raw
+                log(
+                    f"[{name}] PUSH PENDING task '{pending_tid}': waiting until "
+                    f"{due_raw or 'retry window'} before retrying push "
+                    f"(attempt {pending_marker.get('attempts', '?')})"
+                )
+            return True, None
+        _LAST_LOGGED_SKIP.pop(log_key, None)
+        pending_plan = normalize_task(
+            {
+                "task_id": pending_tid,
+                "title": pending_marker.get("title") or pending_tid,
+                "instructions": pending_marker.get("instructions") or "",
+                "acceptance_criteria": pending_marker.get("acceptance_criteria") or [],
+                "files_to_check": pending_marker.get("files_to_check") or [],
+                "branch": pending_marker.get("branch") or expected_branch,
+                "base_branch": pending_marker.get("base_branch") or expected_branch,
+                "test_cmd": pending_marker.get("test_cmd") or "",
+                "status": "pending",
+                "push_pending": pending_marker,
+            },
+            proj,
+        )
+        return False, pending_plan
+
     if queued:
         queue_idx, plan, _ = queued
         source = "queue"
         history_source = "queue"
+        queued_marker = plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
+        if queued_marker is not None:
+            due, due_raw = push_pending_is_due(queued_marker)
+            log_key = f"push_pending_wait:{name}:{plan['task_id']}"
+            if not due:
+                if _LAST_LOGGED_SKIP.get(log_key) != due_raw:
+                    _LAST_LOGGED_SKIP[log_key] = due_raw
+                    log(
+                        f"[{name}] PUSH PENDING task '{plan['task_id']}': waiting until "
+                        f"{due_raw or 'retry window'} before retrying push "
+                        f"(attempt {queued_marker.get('attempts', '?')})"
+                    )
+                return "retry_later"
+            _LAST_LOGGED_SKIP.pop(log_key, None)
         log(f"[{name}] POPPED FIFO task from {qpath.name}: {plan['task_id']}: {plan['title']}")
         update_queue_item_status(qpath, queue_idx, proj, "in_progress")
         # Clear any prior idle_none state since new queued work arrived
@@ -2339,60 +2495,87 @@ def run_project_cycle(
             pstate.pop("idle_docs_sig", None)
             pstate.pop("idle_since", None)
     elif queue_only:
-        with _STATE_MEM_LOCK:
-            already_empty = pstate.get("last_status") == "idle_queue_empty"
+        waiting, state_pending_plan = _select_state_push_pending()
+        if waiting:
+            return "retry_later"
+        if state_pending_plan is None:
+            with _STATE_MEM_LOCK:
+                already_empty = pstate.get("last_status") == "idle_queue_empty"
+                if not already_empty:
+                    pstate["last_status"] = "idle_queue_empty"
             if not already_empty:
-                pstate["last_status"] = "idle_queue_empty"
-        if not already_empty:
-            save_state(state, project_name=name)
-            log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
-        return "idle"
+                save_state(state, project_name=name)
+                log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
+            return "idle"
     else:
-        if not force_orchestrator:
-            idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
-            if idle_skip:
-                log(f"[{name}] IDLE skip ({idle_reason}); add a task to {qpath.name} or commit to wake.")
+        waiting, state_pending_plan = _select_state_push_pending()
+        if waiting:
+            return "retry_later"
+        if state_pending_plan is None:
+            if not force_orchestrator:
+                idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
+                if idle_skip:
+                    log(f"[{name}] IDLE skip ({idle_reason}); add a task to {qpath.name} or commit to wake.")
+                    return "idle"
+
+            ok, plan = ask_orchestrator(repo, proj, cfg, state, pstate)
+            if not ok:
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "orchestrator_failed"
+                save_state(state, project_name=name)
+                record_history("retry_later", error="orchestrator_failed")
+                return "retry_later"
+
+            if not plan:
+                log(f"[{name}] orchestrator did not return valid JSON; saving raw output and retrying later")
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "orchestrator_bad_json"
+                save_state(state, project_name=name)
+                record_history("retry_later", error="orchestrator_bad_json")
+                return "retry_later"
+
+            if plan.get("action") == "NONE":
+                log(f"[{name}] no pending task: {plan.get('reason', '')}")
+                idle_head = git_head(repo)
+                idle_docs_sig = planning_docs_signature(repo)
+                idle_since = now_iso()
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "idle_none"
+                    pstate["idle_head"] = idle_head
+                    pstate["idle_docs_sig"] = idle_docs_sig
+                    pstate["idle_since"] = idle_since
+                save_state(state, project_name=name)
                 return "idle"
 
-        ok, plan = ask_orchestrator(repo, proj, cfg, state, pstate)
-        if not ok:
             with _STATE_MEM_LOCK:
-                pstate["last_status"] = "orchestrator_failed"
-            save_state(state, project_name=name)
-            record_history("retry_later", error="orchestrator_failed")
-            return "retry_later"
+                pstate.pop("idle_head", None)
+                pstate.pop("idle_docs_sig", None)
+                pstate.pop("idle_since", None)
 
-        if not plan:
-            log(f"[{name}] orchestrator did not return valid JSON; saving raw output and retrying later")
-            with _STATE_MEM_LOCK:
-                pstate["last_status"] = "orchestrator_bad_json"
-            save_state(state, project_name=name)
-            record_history("retry_later", error="orchestrator_bad_json")
-            return "retry_later"
-
-        if plan.get("action") == "NONE":
-            log(f"[{name}] no pending task: {plan.get('reason', '')}")
-            idle_head = git_head(repo)
-            idle_docs_sig = planning_docs_signature(repo)
-            idle_since = now_iso()
-            with _STATE_MEM_LOCK:
-                pstate["last_status"] = "idle_none"
-                pstate["idle_head"] = idle_head
-                pstate["idle_docs_sig"] = idle_docs_sig
-                pstate["idle_since"] = idle_since
-            save_state(state, project_name=name)
-            return "idle"
-
-        with _STATE_MEM_LOCK:
-            pstate.pop("idle_head", None)
-            pstate.pop("idle_docs_sig", None)
-            pstate.pop("idle_since", None)
+    if state_pending_plan is not None:
+        plan = state_pending_plan
+        source = "push_pending"
+        history_source = source
+        log(
+            f"[{name}] RETRYING PUSH task '{plan['task_id']}' on branch "
+            f"'{plan.get('branch') or expected_branch}' without invoking ao-coder"
+        )
 
     task_id = slugify_task_id(str(plan.get("task_id", "task")))
     title = str(plan.get("title", task_id))
     test_cmd = str(plan.get("test_cmd") or proj.get("test_cmd") or "").strip()
     target_branch = str(plan.get("branch") or expected_branch).strip()
     base_branch = str(plan.get("base_branch") or expected_branch).strip()
+    push_pending_marker = (
+        plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
+    )
+    if push_pending_marker is not None:
+        marker_branch = str(push_pending_marker.get("branch") or "").strip()
+        if marker_branch:
+            target_branch = marker_branch
+        marker_base = str(push_pending_marker.get("base_branch") or "").strip()
+        if marker_base:
+            base_branch = marker_base
     history_task_id = task_id
     history_branch = target_branch
     switched_branch = False
@@ -2405,8 +2588,12 @@ def run_project_cycle(
                 {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
             )
             pstate["last_status"] = f"blocked:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
         if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": br_err, "branch": target_branch})
+            update_queue_item_status(
+                qpath, queue_idx, proj, "blocked",
+                {"last_error": br_err, "branch": target_branch, "push_pending": None},
+            )
         save_state(state, project_name=name)
         record_history("blocked", error=br_err)
         return "blocked"
@@ -2420,8 +2607,12 @@ def run_project_cycle(
                     {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
                 )
                 pstate["last_status"] = f"blocked:{task_id}"
+                _clear_state_push_pending(pstate, task_id)
             if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": co_err, "branch": target_branch})
+                update_queue_item_status(
+                    qpath, queue_idx, proj, "blocked",
+                    {"last_error": co_err, "branch": target_branch, "push_pending": None},
+                )
             save_state(state, project_name=name)
             record_history("blocked", error=co_err)
             return "blocked"
@@ -2432,7 +2623,15 @@ def run_project_cycle(
     acceptance_criteria = _to_str_list(plan.get("acceptance_criteria"))
     files_to_check = _to_str_list(plan.get("files_to_check"))
 
-    log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
+    if push_pending_marker is not None:
+        attempts_now = int(push_pending_marker.get("attempts", 1) or 1)
+        retry_cfg_preview = resolve_push_retry_config(plan, proj, cfg)
+        log(
+            f"[{name}] PUSH PENDING retry ({source}) {task_id} on branch '{target_branch}' "
+            f"(attempt {attempts_now + 1}/{retry_cfg_preview['max_attempts']}): {title}"
+        )
+    else:
+        log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
     with _STATE_MEM_LOCK:
         pstate["active_task"] = {
             "task_id": task_id,
@@ -2442,10 +2641,16 @@ def run_project_cycle(
             "started_at": now_iso(),
             "round": 0,
         }
-        pstate["last_status"] = f"coding:{task_id}"
+        pstate["last_status"] = (
+            f"push_pending_retry:{task_id}" if push_pending_marker is not None else f"coding:{task_id}"
+        )
     save_state(state, project_name=name)
 
-    restored_from_stash = restore_task_stash(repo, task_id, name) if not allow_dirty else False
+    restored_from_stash = (
+        restore_task_stash(repo, task_id, name)
+        if not allow_dirty and push_pending_marker is None
+        else False
+    )
 
     def block_after_push(commit_msg: str, pr_url: str, ci_status: str, issues: list[str]) -> str:
         if not allow_dirty and git_is_dirty(repo):
@@ -2470,8 +2675,11 @@ def run_project_cycle(
             )
             pstate["active_task"] = None
             pstate["last_status"] = f"blocked:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
         if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "blocked", extra)
+            update_queue_item_status(
+                qpath, queue_idx, proj, "blocked", {**extra, "push_pending": None}
+            )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500])
         if switched_branch:
@@ -2485,6 +2693,7 @@ def run_project_cycle(
         output: str,
         issues: list[str],
         round_no: int,
+        extra_meta: dict[str, Any] | None = None,
     ) -> str:
         clean_output = format_git_guard_output(output)
         if not allow_dirty and git_is_dirty(repo):
@@ -2498,6 +2707,10 @@ def run_project_cycle(
             "issues": issues,
             "round": round_no,
         }
+        if extra_meta:
+            for key, value in extra_meta.items():
+                if value is not None:
+                    meta[key] = value
         if clean_output:
             meta["guard_output"] = clean_output
         with _STATE_MEM_LOCK:
@@ -2512,13 +2725,466 @@ def run_project_cycle(
             )
             pstate["active_task"] = None
             pstate["last_status"] = f"git_push_failed:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
         if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "blocked", meta)
+            update_queue_item_status(
+                qpath, queue_idx, proj, "blocked", {**meta, "push_pending": None}
+            )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500], commit_msg=commit_msg, pushed=False)
         if switched_branch:
             restore_default_branch(repo, expected_branch, name)
         return "blocked"
+
+    def finish_after_push_success(
+        *,
+        commit_msg: str,
+        round_no: int,
+        allow_ci_rework: bool,
+    ) -> tuple[str, list[str]]:
+        pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
+        do_open_pr = bool(pr_cfg["open_pr"])
+        do_wait_ci = do_open_pr and bool(pr_cfg["wait_for_ci"])
+        pr_url = ""
+        ci_status = ""
+        pr_attempted = False
+        if do_open_pr:
+            if target_branch == base_branch or target_branch in PROTECTED_BRANCHES:
+                log(
+                    f"[{name}] PR skipped: branch '{target_branch}' is not eligible "
+                    f"(base '{base_branch}')"
+                )
+            else:
+                pr_attempted = True
+                pr_title = clamp_commit_header(commit_msg, 72) or f"chore({name}): {title}"
+                pr_body = (
+                    f"Task: {task_id}\n\n{plan.get('instructions', '')}\n\n"
+                    "Acceptance criteria:\n"
+                    + ("\n".join(f"- {c}" for c in acceptance_criteria) or "- (none)")
+                    + f"\n\nVerification: {test_cmd or '(none)'}\n"
+                )
+                ok_pr, pr_detail = ensure_pull_request(repo, target_branch, base_branch, pr_title, pr_body)
+                if ok_pr:
+                    pr_url = pr_detail
+                    log(f"[{name}] PR ready for '{target_branch}': {pr_url}")
+                else:
+                    log(f"[{name}] WARNING: PR creation skipped/failed: {pr_detail}")
+                if do_wait_ci:
+                    ci_status, ci_detail = poll_pr_checks(
+                        repo,
+                        pr_url or target_branch,
+                        int(pr_cfg["ci_timeout_sec"]),
+                        int(pr_cfg["ci_poll_sec"]),
+                    )
+                    log(
+                        f"[{name}] CI status for {pr_url or target_branch}: {ci_status}"
+                        + (f" ({ci_detail})" if ci_detail else "")
+                    )
+                    if ci_status == "failed":
+                        ci_issue = f"CI checks failed: {ci_detail}" if ci_detail else "CI checks failed"
+                        if allow_ci_rework and round_no < max_rounds:
+                            log(f"[{name}] CI FAILED on round {round_no}/{max_rounds}; feeding failure back to ao-coder")
+                            return "ci_retry", [ci_issue]
+                        return block_after_push(commit_msg, pr_url, ci_status, [ci_issue]), []
+                    if ci_status == "timeout":
+                        timeout_note = f"CI checks timed out after {pr_cfg['ci_timeout_sec']}s"
+                        issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
+                        log(f"[{name}] CI TIMEOUT on round {round_no}/{max_rounds}; keeping PR for inspection: {pr_url}")
+                        return block_after_push(commit_msg, pr_url, ci_status, [issue]), []
+
+        completed_entry: dict[str, Any] = {
+            "task_id": task_id,
+            "title": title,
+            "source": source,
+            "branch": target_branch,
+            "commit_msg": commit_msg,
+            "at": now_iso(),
+            "pushed": True,
+        }
+        if pr_attempted:
+            completed_entry["pr_url"] = pr_url
+        if pr_attempted and do_wait_ci:
+            completed_entry["ci_status"] = ci_status
+        with _STATE_MEM_LOCK:
+            pstate["completed"].append(completed_entry)
+            pstate["active_task"] = None
+            pstate["last_status"] = f"pushed:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
+        if queue_idx is not None:
+            done_extra: dict[str, Any] = {
+                "branch": target_branch,
+                "commit_msg": commit_msg,
+                "pushed": True,
+                "push_pending": None,
+                "last_error": None,
+                "commit": None,
+            }
+            if pr_attempted:
+                done_extra["pr_url"] = pr_url
+            if pr_attempted and do_wait_ci:
+                done_extra["ci_status"] = ci_status
+            update_queue_item_status(qpath, queue_idx, proj, "done", done_extra)
+        save_state(state, project_name=name)
+        record_history("done", commit_msg=commit_msg, pushed=True)
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        return "done", []
+
+    def store_push_pending(
+        *,
+        commit: str,
+        commit_msg: str,
+        error_detail: str,
+        attempts: int,
+        max_attempts: int,
+        next_retry_at: str,
+        guard_output: str = "",
+    ) -> dict[str, Any]:
+        marker: dict[str, Any] = {
+            "task_id": task_id,
+            "title": title,
+            "source": source,
+            "branch": target_branch,
+            "base_branch": base_branch,
+            "commit": commit,
+            "commit_msg": commit_msg,
+            "last_error": error_detail or "push_failed",
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "next_retry_at": next_retry_at,
+            "recorded_at": now_iso(),
+            "instructions": str(plan.get("instructions") or ""),
+            "acceptance_criteria": list(acceptance_criteria),
+            "files_to_check": list(files_to_check),
+            "test_cmd": test_cmd,
+        }
+        if guard_output:
+            marker["guard_output"] = guard_output
+        queue_extra = {
+            "branch": target_branch,
+            "pushed": False,
+            "last_error": error_detail or "push_failed",
+            "commit": commit,
+            "push_pending": marker,
+        }
+        with _STATE_MEM_LOCK:
+            pstate["active_task"] = None
+            pstate["last_status"] = f"push_pending:{task_id}"
+            if queue_idx is None:
+                pending_map = pstate.get("push_pending")
+                if not isinstance(pending_map, dict):
+                    pending_map = {}
+                    pstate["push_pending"] = pending_map
+                pending_map[task_id] = marker
+        if queue_idx is not None:
+            update_queue_item_status(qpath, queue_idx, proj, "pending", queue_extra)
+        save_state(state, project_name=name)
+        return marker
+
+    def enter_push_pending(
+        *,
+        commit_msg: str,
+        structured: dict[str, Any],
+        error_detail: str,
+        guard_output: str,
+        raw_output: str,
+        round_no: int,
+    ) -> str:
+        head = git_head(repo)
+        structured_commit = str(structured.get("commit") or "").strip()
+        commit = structured_commit if structured_commit and git_commit_exists(repo, structured_commit) else ""
+        if not commit:
+            commit = head
+        commit_ok = bool(commit) and git_commit_exists(repo, commit)
+        clean = not git_is_dirty(repo)
+        retry_cfg = resolve_push_retry_config(plan, proj, cfg)
+        max_attempts = retry_cfg["max_attempts"]
+        if not clean or not commit_ok or commit != head:
+            issues = [
+                "Push failed after the commit, but the worktree/commit state is not safe to retry "
+                f"automatically (clean={clean}, head={head or 'none'}, commit={commit or 'none'}): "
+                f"{error_detail or 'push failed'}"
+            ]
+            log(
+                f"[{name}] git-guard push failed for task {task_id} and state is not retry-safe "
+                f"(clean={clean}, head={head or 'none'}, commit={commit or 'none'})"
+            )
+            return block_after_guard_failure(
+                commit_msg=commit_msg,
+                failure_kind="push_retry_invalid",
+                output=guard_output or raw_output or error_detail,
+                issues=issues,
+                round_no=round_no,
+                extra_meta={"commit": commit, "branch": target_branch},
+            )
+        attempts = 1
+        if attempts >= max_attempts:
+            issues = [
+                f"Push failed after committing {commit[:12]} on branch '{target_branch}' and "
+                f"push_retry_max_attempts={max_attempts} disables automatic retries: "
+                f"{error_detail or 'push failed'}. Inspect the repo and push manually or rerun the task."
+            ]
+            log(f"[{name}] git-guard push failed for task {task_id}; no retries allowed (max_attempts={max_attempts})")
+            return block_after_guard_failure(
+                commit_msg=commit_msg,
+                failure_kind="push_retry_exhausted",
+                output=guard_output or raw_output or error_detail,
+                issues=issues,
+                round_no=round_no,
+                extra_meta={
+                    "commit": commit,
+                    "branch": target_branch,
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                },
+            )
+        delay = push_retry_delay_sec(retry_cfg, attempts)
+        next_retry_at = iso_after_seconds(delay)
+        marker = store_push_pending(
+            commit=commit,
+            commit_msg=commit_msg,
+            error_detail=error_detail,
+            attempts=attempts,
+            max_attempts=max_attempts,
+            next_retry_at=next_retry_at,
+            guard_output=guard_output,
+        )
+        log(
+            f"[{name}] PUSH PENDING task {task_id}: commit {marker['commit'][:12]} kept locally on "
+            f"'{target_branch}'; retry {attempts + 1}/{max_attempts} scheduled after {delay:.0f}s "
+            f"(no ao-coder rerun): {error_detail or 'push failed'}"
+        )
+        record_history(
+            "retry_later",
+            error=("push_pending: " + (error_detail or "push failed"))[:500],
+            commit_msg=commit_msg,
+            pushed=False,
+        )
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        return "retry_later"
+
+    def block_push_pending(
+        *,
+        guard_failure: str,
+        issues: list[str],
+        commit: str,
+        commit_msg: str,
+        attempts: int,
+        max_attempts: int,
+        guard_output: str,
+        raw_output: str,
+        round_no: int,
+    ) -> str:
+        log(f"[{name}] PUSH PENDING BLOCKED task {task_id} ({guard_failure}): {issues[0]}")
+        return block_after_guard_failure(
+            commit_msg=commit_msg,
+            failure_kind=guard_failure,
+            output=guard_output or raw_output,
+            issues=issues,
+            round_no=round_no,
+            extra_meta={
+                "commit": commit,
+                "branch": target_branch,
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+            },
+        )
+
+    def retry_push_without_coder() -> str:
+        assert push_pending_marker is not None
+        marker = dict(push_pending_marker)
+        retry_cfg = resolve_push_retry_config(plan, proj, cfg)
+        max_attempts = retry_cfg["max_attempts"]
+        attempts = _resolve_opt_int(marker.get("attempts"), 1)
+        if attempts < 1:
+            attempts = 1
+        commit = str(marker.get("commit") or "").strip()
+        commit_msg = str(marker.get("commit_msg") or "").strip() or f"chore({name}): {title}"
+        error_detail = _truncate_detail(str(marker.get("last_error") or "push failed"), 300)
+
+        if attempts >= max_attempts:
+            issues = [
+                f"Push retry limit reached for task {task_id} on branch '{target_branch}' "
+                f"(attempts={attempts}, max_attempts={max_attempts}, local commit {commit[:12] or 'unknown'}). "
+                f"Last error: {error_detail}. Inspect {repo} and push manually or rerun the task."
+            ]
+            return block_push_pending(
+                guard_failure="push_retry_exhausted",
+                issues=issues,
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=format_git_guard_output(str(marker.get("guard_output") or "")),
+                raw_output="",
+                round_no=0,
+            )
+
+        head = git_head(repo)
+        commit_ok = git_commit_exists(repo, commit)
+        clean = not git_is_dirty(repo)
+        current_branch = git_branch(repo)
+        if not clean or not commit_ok or not commit or head != commit or current_branch != target_branch:
+            issues = [
+                f"Push-pending task {task_id} cannot be retried safely on branch '{target_branch}': "
+                f"expected clean worktree with HEAD={commit or 'unknown'}, found clean={clean}, "
+                f"branch='{current_branch}', head={head or 'none'}, commit_exists={commit_ok}. "
+                "Resolve the repository state manually before requeuing."
+            ]
+            return block_push_pending(
+                guard_failure="push_retry_invalid",
+                issues=issues,
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=format_git_guard_output(str(marker.get("guard_output") or "")),
+                raw_output="",
+                round_no=0,
+            )
+
+        guard_timeout = resolve_git_guard_timeout(plan, proj, cfg)
+        log(
+            f"[{name}] retrying push for task {task_id} on branch '{target_branch}' "
+            f"(attempt {attempts + 1}/{max_attempts}, commit {commit[:12]}, no ao-coder)"
+        )
+        guard_exc_kind = ""
+        guard_exc_detail = ""
+        try:
+            pr = run_cmd(
+                [str(GIT_GUARD), "--push-only", str(repo), target_branch],
+                repo,
+                timeout=guard_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            pr = None
+            guard_exc_kind = "timeout"
+            guard_exc_detail = f"git-guard push retry timed out after {guard_timeout}s"
+        except OSError as exc:
+            pr = None
+            guard_exc_kind = "os_error"
+            guard_exc_detail = f"git-guard push retry failed to launch: {exc}"
+
+        if pr is None:
+            clean_detail = format_git_guard_output(guard_exc_detail)
+            log(f"[{name}] git-guard {guard_exc_kind} for push retry of {task_id}: {clean_detail}")
+            return block_push_pending(
+                guard_failure=guard_exc_kind,
+                issues=[f"{clean_detail} (local commit {commit[:12]} kept on '{target_branch}')"],
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=clean_detail,
+                raw_output="",
+                round_no=0,
+            )
+
+        raw_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+        guard_out = format_git_guard_output(raw_out)
+        parsed = parse_git_guard_result(raw_out)
+
+        if pr.returncode == 0:
+            log(f"[{name}] push retry succeeded for task {task_id} on branch '{target_branch}'; continuing PR/CI flow")
+            outcome, _ = finish_after_push_success(
+                commit_msg=commit_msg,
+                round_no=0,
+                allow_ci_rework=False,
+            )
+            return outcome
+
+        if pr.returncode == GIT_GUARD_REBASE_CONFLICT_EXIT:
+            detail = _truncate_detail(str(parsed.get("error") or guard_out or "rebase conflict"), 300)
+            conflict_commit = str(parsed.get("commit") or head or commit).strip()
+            issues = [
+                f"Rebase conflict while retrying push for task {task_id} on branch '{target_branch}' "
+                f"(local commit {conflict_commit[:12] or commit[:12]} kept): {detail}. "
+                f"Resolve manually in {repo} (`git pull --rebase origin {target_branch}`, resolve conflicts, "
+                "`git rebase --continue`, `git push`), then requeue/retry."
+            ]
+            return block_push_pending(
+                guard_failure="rebase_conflict",
+                issues=issues,
+                commit=conflict_commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=guard_out,
+                raw_output=raw_out,
+                round_no=0,
+            )
+
+        if pr.returncode == GIT_GUARD_PUSH_PENDING_EXIT:
+            detail = _truncate_detail(str(parsed.get("error") or guard_out or "push failed"), 300)
+            new_commit = str(parsed.get("commit") or git_head(repo) or commit).strip()
+            new_head = git_head(repo)
+            if new_commit and not git_commit_exists(repo, new_commit):
+                new_commit = new_head if git_commit_exists(repo, new_head) else commit
+            attempts += 1
+            if attempts >= max_attempts:
+                issues = [
+                    f"Push retry failed {attempts}/{max_attempts} times for task {task_id} on branch "
+                    f"'{target_branch}' (local commit {new_commit[:12] or commit[:12]} kept): {detail}. "
+                    f"Inspect {repo}, push manually, or rerun the task."
+                ]
+                return block_push_pending(
+                    guard_failure="push_retry_exhausted",
+                    issues=issues,
+                    commit=new_commit,
+                    commit_msg=commit_msg,
+                    attempts=attempts,
+                    max_attempts=max_attempts,
+                    guard_output=guard_out,
+                    raw_output=raw_out,
+                    round_no=0,
+                )
+            delay = push_retry_delay_sec(retry_cfg, attempts)
+            next_retry_at = iso_after_seconds(delay)
+            store_push_pending(
+                commit=new_commit,
+                commit_msg=commit_msg,
+                error_detail=detail,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                next_retry_at=next_retry_at,
+                guard_output=guard_out,
+            )
+            log(
+                f"[{name}] PUSH PENDING retry failed for task {task_id} "
+                f"({attempts}/{max_attempts}; commit {new_commit[:12]} kept locally): {detail}; "
+                f"next retry after {delay:.0f}s"
+            )
+            record_history(
+                "retry_later",
+                error=("push_pending: " + detail)[:500],
+                commit_msg=commit_msg,
+                pushed=False,
+            )
+            if switched_branch:
+                restore_default_branch(repo, expected_branch, name)
+            return "retry_later"
+
+        # Any other non-zero exit (hard refusal / unexpected) blocks with guard details.
+        failure_kind = classify_git_guard_failure(raw_out)
+        issues = [
+            f"Guard refused (rc={pr.returncode}) during push retry for task {task_id} on "
+            f"branch '{target_branch}' (local commit {commit[:12]} kept): {guard_out or 'no output'}"
+        ]
+        return block_push_pending(
+            guard_failure=failure_kind,
+            issues=issues,
+            commit=commit,
+            commit_msg=commit_msg,
+            attempts=attempts,
+            max_attempts=max_attempts,
+            guard_output=guard_out,
+            raw_output=raw_out,
+            round_no=0,
+        )
+
+    if push_pending_marker is not None:
+        return retry_push_without_coder()
 
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
@@ -2653,8 +3319,17 @@ def run_project_cycle(
                     )
                     pstate["active_task"] = None
                     pstate["last_status"] = f"approved_no_push:{task_id}"
+                    _clear_state_push_pending(pstate, task_id)
                 if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "pushed": False})
+                    update_queue_item_status(
+                        qpath, queue_idx, proj, "done",
+                        {
+                            "branch": target_branch,
+                            "pushed": False,
+                            "push_pending": None,
+                            "last_error": None,
+                        },
+                    )
                 save_state(state, project_name=name)
                 record_history("done", commit_msg=commit_msg, pushed=False)
                 return "done"
@@ -2717,13 +3392,61 @@ def run_project_cycle(
                     )
                     pstate["active_task"] = None
                     pstate["last_status"] = f"blocked:{task_id}"
+                    _clear_state_push_pending(pstate, task_id)
                 if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "blocked", no_changes_meta)
+                    update_queue_item_status(
+                        qpath, queue_idx, proj, "blocked", {**no_changes_meta, "push_pending": None}
+                    )
                 save_state(state, project_name=name)
                 record_history("blocked", error="no_changes_to_commit", pushed=False)
                 if switched_branch:
                     restore_default_branch(repo, expected_branch, name)
                 return "blocked"
+            if pr.returncode == GIT_GUARD_PUSH_PENDING_EXIT:
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                parsed = parse_git_guard_result(raw_guard_out)
+                error_detail = _truncate_detail(
+                    str(parsed.get("error") or guard_out or "push failed after commit"), 300
+                )
+                log(
+                    f"[{name}] git-guard committed but push/rebase failed for task {task_id}: "
+                    f"{guard_out or 'push failed'}"
+                )
+                return enter_push_pending(
+                    commit_msg=commit_msg,
+                    structured=parsed,
+                    error_detail=error_detail,
+                    guard_output=guard_out,
+                    raw_output=raw_guard_out,
+                    round_no=rnd,
+                )
+            if pr.returncode == GIT_GUARD_REBASE_CONFLICT_EXIT:
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                parsed = parse_git_guard_result(raw_guard_out)
+                detail = _truncate_detail(
+                    str(parsed.get("error") or guard_out or "rebase conflict"), 300
+                )
+                conflict_commit = str(parsed.get("commit") or git_head(repo) or "").strip()
+                log(
+                    f"[{name}] git-guard REBASE CONFLICT for task {task_id} on "
+                    f"branch '{target_branch}' (commit kept locally): {guard_out or 'conflict'}"
+                )
+                issues = [
+                    f"Rebase conflict against origin/{target_branch} for task {task_id} "
+                    f"(local commit {conflict_commit[:12] or 'unknown'} kept): {detail}. "
+                    f"Resolve manually in {repo} (`git pull --rebase origin {target_branch}`, "
+                    "resolve conflicts, `git rebase --continue`, `git push`), then requeue/retry."
+                ]
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind="rebase_conflict",
+                    output=guard_out,
+                    issues=issues,
+                    round_no=rnd,
+                    extra_meta={"commit": conflict_commit, "branch": target_branch},
+                )
             if pr.returncode != 0:
                 raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
                 guard_out = format_git_guard_output(raw_guard_out)
@@ -2758,87 +3481,15 @@ def run_project_cycle(
                     round_no=rnd,
                 )
 
-            pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
-            do_open_pr = bool(pr_cfg["open_pr"])
-            do_wait_ci = do_open_pr and bool(pr_cfg["wait_for_ci"])
-            pr_url = ""
-            ci_status = ""
-            pr_attempted = False
-            if do_open_pr:
-                if target_branch == base_branch or target_branch in PROTECTED_BRANCHES:
-                    log(
-                        f"[{name}] PR skipped: branch '{target_branch}' is not eligible "
-                        f"(base '{base_branch}')"
-                    )
-                else:
-                    pr_attempted = True
-                    pr_title = clamp_commit_header(commit_msg, 72) or f"chore({name}): {title}"
-                    pr_body = (
-                        f"Task: {task_id}\n\n{plan.get('instructions', '')}\n\n"
-                        "Acceptance criteria:\n"
-                        + ("\n".join(f"- {c}" for c in acceptance_criteria) or "- (none)")
-                        + f"\n\nVerification: {test_cmd or '(none)'}\n"
-                    )
-                    ok_pr, pr_detail = ensure_pull_request(repo, target_branch, base_branch, pr_title, pr_body)
-                    if ok_pr:
-                        pr_url = pr_detail
-                        log(f"[{name}] PR ready for '{target_branch}': {pr_url}")
-                    else:
-                        log(f"[{name}] WARNING: PR creation skipped/failed: {pr_detail}")
-                    if do_wait_ci:
-                        ci_status, ci_detail = poll_pr_checks(
-                            repo,
-                            pr_url or target_branch,
-                            int(pr_cfg["ci_timeout_sec"]),
-                            int(pr_cfg["ci_poll_sec"]),
-                        )
-                        log(
-                            f"[{name}] CI status for {pr_url or target_branch}: {ci_status}"
-                            + (f" ({ci_detail})" if ci_detail else "")
-                        )
-                        if ci_status == "failed":
-                            ci_issue = f"CI checks failed: {ci_detail}" if ci_detail else "CI checks failed"
-                            review_issues = [ci_issue]
-                            if rnd < max_rounds:
-                                log(f"[{name}] CI FAILED on round {rnd}/{max_rounds}; feeding failure back to ao-coder")
-                                continue
-                            issues = [ci_issue]
-                            return block_after_push(commit_msg, pr_url, ci_status, issues)
-                        if ci_status == "timeout":
-                            timeout_note = f"CI checks timed out after {pr_cfg['ci_timeout_sec']}s"
-                            issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
-                            log(f"[{name}] CI TIMEOUT on round {rnd}/{max_rounds}; keeping PR for inspection: {pr_url}")
-                            return block_after_push(commit_msg, pr_url, ci_status, [issue])
-
-            completed_entry: dict[str, Any] = {
-                "task_id": task_id,
-                "title": title,
-                "source": source,
-                "branch": target_branch,
-                "commit_msg": commit_msg,
-                "at": now_iso(),
-                "pushed": True,
-            }
-            if pr_attempted:
-                completed_entry["pr_url"] = pr_url
-            if pr_attempted and do_wait_ci:
-                completed_entry["ci_status"] = ci_status
-            with _STATE_MEM_LOCK:
-                pstate["completed"].append(completed_entry)
-                pstate["active_task"] = None
-                pstate["last_status"] = f"pushed:{task_id}"
-            if queue_idx is not None:
-                done_extra: dict[str, Any] = {"branch": target_branch, "commit_msg": commit_msg, "pushed": True}
-                if pr_attempted:
-                    done_extra["pr_url"] = pr_url
-                if pr_attempted and do_wait_ci:
-                    done_extra["ci_status"] = ci_status
-                update_queue_item_status(qpath, queue_idx, proj, "done", done_extra)
-            save_state(state, project_name=name)
-            record_history("done", commit_msg=commit_msg, pushed=True)
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
-            return "done"
+            outcome, ci_review_issues = finish_after_push_success(
+                commit_msg=commit_msg,
+                round_no=rnd,
+                allow_ci_rework=True,
+            )
+            if outcome == "ci_retry":
+                review_issues = ci_review_issues
+                continue
+            return outcome
 
         review_issues = _to_str_list(verdict.get("issues")) or ["Changes requested"]
         log(f"[{name}] CHANGES_REQUESTED on round {rnd}/{max_rounds}: {verdict.get('summary', '')}")
@@ -2854,8 +3505,12 @@ def run_project_cycle(
         )
         pstate["active_task"] = None
         pstate["last_status"] = f"blocked:{task_id}"
+        _clear_state_push_pending(pstate, task_id)
     if queue_idx is not None:
-        update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "issues": review_issues[-3:]})
+        update_queue_item_status(
+            qpath, queue_idx, proj, "blocked",
+            {"branch": target_branch, "issues": review_issues[-3:], "push_pending": None},
+        )
     save_state(state, project_name=name)
     record_history("blocked", error="; ".join(review_issues[-3:])[:500])
     log(f"[{name}] BLOCKED task {task_id} after {max_rounds} rounds; moving on.")
