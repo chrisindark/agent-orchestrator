@@ -32,6 +32,9 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
   │       ao-reviewer  ──► read-only git diff review -> JSON verdict    │
   │         • CHANGES_REQUESTED -> feed issues back into next round     │
   │         • APPROVED          -> git_push_staging.sh -> origin/staging│
+  │             └─ optional open_pr: ensure PR via gh pr view/create    │
+  │             └─ optional wait_for_ci: poll gh pr checks; failure     │
+  │                feeds back into next round, timeout blocks w/ pr_url │
   │  4. Exhausted rounds -> save logs/*.patch + git stash -u + blocked  │
   └─────────────────────────────┬───────────────────────────────────────┘
                                 │ opencode run -m <model>
@@ -67,6 +70,14 @@ Agent Orchestrator is a local, single-host automation loop that executes queued 
 - **Queue watching (`wait_for_queue_or_stop`):** Idle waits watch the global `queues_dir`, each project's `tasks_file`, `<queues_dir>/<project>.json`, `<repo>/tasks.json`, and `state/`. On macOS/BSD, `kqueue` watches parent directories plus a self-pipe for SIGTERM/SIGINT wake-up; on Linux/other platforms, `Event.wait` polls every 1s. Idle log lines and repeated guard/disk log lines are rate-limited by `idle_log_interval_sec` (guard reasons normalized by kind).
 - **Log rotation & retention:** `log()` appends under an exclusive `logs/runner.log.lock` (`fcntl.flock`) and rotates `runner.log` at 5 MB × 3 backups, so `runner.py`, `discover.py`, and `--prune-logs` can share the file safely. Per-step logs and `.patch` files older than `log_retention_days` are pruned at startup and every 24h while the main loop is active; core logs (`runner.log*`, `proxy.log*`, `watchdog.log*`) are preserved. `AO_NO_STDOUT_LOG=1` suppresses stdout echo (used by `start.sh` so lines are not duplicated into `watchdog.log`).
 - **Bounded runs:** `max_tasks_per_run`/`--max-tasks` exits cleanly with status `10` (`EXIT_MAX_TASKS`) after N `done`/`blocked` outcomes (reserved per cycle so parallel workers cannot overshoot); `start.sh` recognizes `10` and stops the watchdog instead of restarting. In parallel mode, `--once` runs one pass per enabled repo and returns `10` when the limit is reached.
+
+## Optional PR & CI Feedback Loop
+
+Disabled by default (`open_pr: false`, `wait_for_ci: false`), so existing push-only workflows are unchanged. Options resolve with task > project > global precedence (`open_pr`, `wait_for_ci`, `ci_timeout_sec` default `900`, `ci_poll_sec` default `30`).
+
+- `ensure_pull_request(repo, head_branch, base_branch, title, body)` runs after `git_push_staging.sh` succeeds only when `open_pr` is true, `target_branch != base_branch`, and `target_branch` is not in `PROTECTED_BRANCHES`. It refuses same/protected branches, reuses an existing PR via `gh pr view`, creates one via `gh pr create`, and skips cleanly with a warning if `gh` is missing or unauthenticated.
+- `poll_pr_checks(repo, pr_url_or_branch, timeout_sec, poll_sec)` runs when `wait_for_ci` is also true, querying `gh pr checks --json` and returning `('passed'|'failed'|'timeout'|'unavailable', detail)` with failure details truncated for logs/prompts.
+- On `failed` with rounds remaining, the CI failure summary is appended to `review_issues` and the loop continues to the next `ao-coder` round. On `passed`/`unavailable`, the task completes as `done` with `ci_status` recorded; `timeout` or exhausted rounds mark the task `blocked` with `pr_url` preserved in both state and queue metadata for inspection. `pr_url` is stored in completed/queue metadata whenever PR creation was attempted.
 
 ## Local Proxy Internals (`proxy.py`)
 
