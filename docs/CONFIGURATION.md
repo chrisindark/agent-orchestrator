@@ -19,7 +19,7 @@ Configuration is split across three files:
 | `OPENROUTER_UPSTREAM_BASE` | `proxy.py` | `https://openrouter.ai/api/v1` | `https://openrouter.ai/api/v1` | Upstream base URL for OpenRouter. |
 | `GROQ_API_KEY` | `proxy.py` | *(empty)* | *(empty)* | Optional Groq API key exposed via `/providers/groq/v1/...`. |
 | `GROQ_UPSTREAM_BASE` | `proxy.py` | `https://api.groq.com/openai/v1` | `https://api.groq.com/openai/v1` | Upstream base URL for Groq. |
-| `PROVIDER_COOLDOWN_SEC` | `proxy.py` | `300.0` | `300.0` | Cooldown duration after HTTP `429` on fail-fast providers (`openrouter`, `groq`) when `Retry-After` is absent. Cooldowns are **per model**: a 429 on one model does not block sibling models on the same provider, so the runner's fallback chain can rotate within a provider. |
+| `PROVIDER_COOLDOWN_SEC` | `proxy.py` | `300.0` | `15.0` | Cooldown duration after HTTP `429` on fail-fast providers (`openrouter`, `groq`) when `Retry-After` is absent. Also applied to the rejected account key's cooldown; if another healthy pool key exists the request rotates to it instead of returning `429`. Once every configured account is exhausted, the cooldown is recorded **per model**: a `429` on one model does not block sibling models on the same provider, so the runner's fallback chain can rotate within a provider. `.env.example` tunes this down to `15.0`. |
 | `TOKENROUTER_MIN_INTERVAL_SEC` / `OPENROUTER_MIN_INTERVAL_SEC` / `GROQ_MIN_INTERVAL_SEC` | `proxy.py` | inherits `MIN_INTERVAL_SEC` (`2.0`) | `15.0` / `3.0` / `2.0` | Optional per-provider base/floor spacing in seconds between consecutive requests on the same account key. Providers adapt independently, so TokenRouter throttling never slows OpenRouter/Groq. When unset, `MIN_INTERVAL_SEC` is the backward-compatible fallback. |
 | `MIN_INTERVAL_SEC` | `proxy.py` | `2.0` | `15.0` | Legacy/global fallback minimum spacing in seconds between consecutive upstream requests for any provider without a `*_MIN_INTERVAL_SEC` override. Also serves as the adaptive floor when no provider override is set. |
 | `ADAPTIVE_SUCCESS_STREAK` | `proxy.py` | `3` | `3` | Consecutive upstream successes for a provider before adaptive spacing relaxes multiplicatively toward its base/floor. A 429 resets the streak. |
@@ -41,11 +41,15 @@ Configuration is split across three files:
 | `AO_WATCHDOG_HEALTHY_RUN_SEC` | `start.sh` | `300` | *(not set)* | If a runner run lasts at least this many seconds, the watchdog treats it as healthy and resets its consecutive-failure counter. |
 | `AO_SKIP_GITLEAKS` | `git_push_staging.sh` | *(unset)* | *(not set)* | When `1`, skips the optional `gitleaks protect --staged --no-banner --redact` scan even if `gitleaks` is installed. The filename blocklist and built-in regex secret scan still run. |
 
+> **Code defaults vs example tuning:** The "Code Default" column is what `proxy.py` uses when a variable is unset; `.env.example` is tuned example configuration, not a list of defaults. In particular `.env.example` sets `MIN_INTERVAL_SEC=15.0` (code `2.0`), `TOKENROUTER_MIN_INTERVAL_SEC=15.0` / `OPENROUTER_MIN_INTERVAL_SEC=3.0` / `GROQ_MIN_INTERVAL_SEC=2.0` (code: inherit `MIN_INTERVAL_SEC`), `MAX_ATTEMPTS=10` (code `0` = retry forever), and `PROVIDER_COOLDOWN_SEC=15.0` (code `300.0`). All other `.env.example` values match the code defaults shown above.
+
 ---
 
 ## 2. `projects.json` Schema
 
 ### Global fields
+
+The "Default in code" column is what `runner.py` uses when a key is omitted. `projects.example.json` is example tuning and intentionally differs for a few keys (summarized after the table).
 
 | Key | Type | Default in code | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -102,6 +106,8 @@ Configuration is split across three files:
 | `proxy_health_timeout_sec` | `float` | `1.0` | Short timeout (seconds) for cooldown-sync `/health` fetches. Any timeout/connection/parse failure is treated as "proxy unavailable": the sync is a no-op, existing runner cooldowns remain intact, and task progress is never blocked or crashed. |
 | `queues_dir` | `string` | `<repo>/queues` | Optional override directory for `<project>.json` queue files (`~` expanded). |
 | `projects` | `object[]` | `[]` | List of managed repositories (schema below). |
+
+> **Defaults vs `projects.example.json`:** `projects.example.json` tunes several keys away from the code defaults above: `fallback_cooldown_sec: 120` (default `300`), `rate_limit_retries: 2` (default `3`), `rate_limit_wait_max_sec: 300` (default `900`), `max_opencode_free_calls_per_day: 60` (default `30`), `pause_when_idle_sec: 900` (default `300`), and `max_calls_per_day: 300` (default `0` = unlimited). All other example values match the documented defaults; `git_guard_timeout_sec`, push-retry keys, per-role timeouts, and battery-guard keys are included so the documented schema is discoverable.
 
 ### Per-project fields (`projects[]`)
 
