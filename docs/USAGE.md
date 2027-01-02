@@ -112,6 +112,9 @@ Thin bash wrapper around `runner.py` (uses `.venv/bin/python` when present); all
 ./runner.sh --stats                                   # Summarize state/history.jsonl and exit (no proxy/lock needed)
 ./runner.sh --stats --json                            # Same summary as machine-readable JSON
 ./runner.sh --project echo-gate --requeue my-task      # Reset blocked/in_progress task to pending (no proxy/LLM)
+./runner.sh --reconcile                               # Dry-run queue/state drift report (no proxy/LLM)
+./runner.sh --reconcile --apply                       # Repair reported drift (stop the runner first)
+./runner.sh --reconcile --json                        # Machine-readable drift report
 ./runner.sh --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
 
@@ -133,7 +136,23 @@ separate `tail -f` terminals. Ctrl-C stops.
 
 Queue items may include `"depends_on": ["other-task-id"]`. `runner.py` only pops a pending task once every listed dependency is `done` (in `state.json` `completed` or as a `"status": "done"` queue item); unmet, blocked, missing, or self-referential dependencies are skipped with a waiting log line, and `preview.py` prints `(waiting on: ...)` next to gated tasks. Queues that omit `depends_on` are unaffected.
 
-`--requeue TASK_ID` (always with `--project NAME`) resets a `blocked` or `in_progress` queue item back to `pending`, preserves its prior error as `previous_error`, removes the task ID from the project's state `blocked` list, and exits 0 without starting the proxy or calling any LLM. It exits non-zero if the project or task ID is not found.
+`--requeue TASK_ID` (always with `--project NAME`) resets a `blocked` or `in_progress` queue item back to `pending`, preserves its prior error as `previous_error`, removes the task ID from the project's state `blocked` list, and exits 0 without starting the proxy or calling any LLM. It exits non-zero if the project or task ID is not found. Runner saves merge the current project's `completed`/`blocked` progress against disk under `state/state.lock`, so an external requeue performed while a cycle is active is not overwritten by the runner's next save.
+
+`--reconcile` is a no-proxy, no-LLM queue-versus-state audit for enabled projects (or `--project NAME`). It is a **dry-run by default and never modifies queue or state files**. It reports:
+
+- `pending-in-queue-but-state-blocked`: queue item is `pending` while its `task_id` is still in state `blocked` (e.g., a stale `chain-mcp` entry after an interrupted requeue).
+- `blocked-in-queue-missing-from-state`: queue item is `blocked` but absent from state `blocked`.
+- `orphaned-in-progress`: queue item is stuck in `in_progress`.
+- `completed-mismatch`: queue `done` missing from state `completed`, or state `completed` with a queue item not marked `done`.
+
+Exit status is `0` when clean (or after a successful `--apply`) and `1` when dry-run drift is found (or on unreadable queues). Add `--reconcile --apply` to repair drift; `--apply` requires the runner to be stopped (`state/runner.lock` must be free) and uses the state/queue locks. Deterministic repair rules:
+
+- queue `pending` + state `blocked`: the queue's pending state wins; the task is removed from state `blocked`.
+- queue `blocked` missing from state: a state `blocked` entry is appended from the queue metadata (`last_error`, `issues`, branch/commit fields, with `issues`/`last_error` always populated).
+- orphaned `in_progress`: marked `done` if in state `completed`, `blocked` if in state `blocked`, otherwise reset to `pending` with `last_error: "interrupted_before_completion"` and `recovered_at`.
+- completed mismatches: queue `done` adds a matching state `completed` entry; state `completed` entries whose queue item is not `done` mark that queue item `done`.
+
+`preview.py` (and `./status.sh`'s reconcile section) show these queue-versus-state conflicts explicitly under `conflicts:` instead of silently filtering conflicting queue entries out of view.
 
 ### Maintenance & Disk Cleanup
 
@@ -176,7 +195,7 @@ du -sh ~/.local/share/opencode/*
 ./start.sh                                 # Start proxy (if stopped) + watchdog loop running runner.py
 ./start.sh --project echo-gate             # Same, passing extra args through to runner.py
 ./start.sh --max-tasks 5                   # One bounded batch; watchdog exits when runner exits 10
-./status.sh                                # Show proxy /health, PID status, state.json summary, repo hygiene, recent runner log
+./status.sh                                # Show proxy /health, PID status, state.json summary, repo hygiene, queue/state reconcile, recent runner log
 ./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
 ./stop.sh --no-wait                        # Request graceful stop and return immediately
 ./stop.sh --force                          # Kill watchdog + runner + child opencode tree (next start auto-recovers)
@@ -218,6 +237,7 @@ When the guard exits non-zero, `runner.py` classifies the failure. **Hard guard 
 - **`git-guard REFUSING COMMIT`:** Check `logs/runner.log` for flagged filenames (`.env`, `.pem`, `.claude/`, `.repowise/`, etc.; `.env.example`/`.env.sample`/`.env.template` are exempt) or secret regex matches, or resolve rebase conflicts manually in the target repo.
 - **Task blocked with `last_error: "no_changes_to_commit"`:** `git_push_staging.sh` exited `3` because the reviewer approved but no changes were staged (the coder produced no diff). The task is not marked `done` and `pushed` stays `false`; the repo remains clean on the expected branch. Requeue it with `python3 runner.py --project <name> --requeue <task_id>` after adjusting the task or coder output.
 - **Task marked `blocked` after 3 rounds:** Inspect the saved diff in `logs/<repo>-blocked-<task_id>.patch` and `git stash list` in the target repo. Check `logs/<repo>-reviewer-<task_id>-r*.log` for the rejection reasons. After fixing or deciding to retry, run `python3 runner.py --project <name> --requeue <task_id>`.
+- **Queue/state drift (task pending in queue but still marked blocked in state, missing blocked/completed entries, or orphaned `in_progress`):** Run `python3 runner.py --reconcile` (dry-run report, no proxy/LLM) to inspect conflicts shown by `preview.py`/`./status.sh`, then stop the runner and run `python3 runner.py --reconcile --apply` to repair them using the deterministic rules above.
 - **Another runner instance holds `state/runner.lock`:** Check `./status.sh` and `ps aux | grep runner.py` before deleting anything.
 - **Discovery repeats a task:** `discover.py` deduplicates against `queues/<project>.json`, `state.json` `completed`/`blocked`, and IDs suggested within the same run. If the model returns an already-known `task_id`, `discover.py` stops early and logs `skip: orchestrator returned already-known task_id`.
 - **Re-running a previously completed/blocked `task_id`:** Remove its entry from `completed`/`blocked` in `state/state.json` or give the queue item a new `task_id`.

@@ -15,7 +15,8 @@ Takes no arguments. Prints, in order:
   3. Per-project state from state/state.json (last status, active task,
      completed/blocked counts) and daily model-call usage.
   4. Repo hygiene audit (preview.py --hygiene: leftover ao stashes/branches).
-  5. Last 15 lines of logs/runner.log.
+  5. Queue-versus-state reconcile report (runner.py --reconcile, dry-run).
+  6. Last 15 lines of logs/runner.log.
 
 See also: ./logs.sh --help (live log tailing), ./preview.sh --help (queues).
 EOF
@@ -135,6 +136,9 @@ fi
 
 echo "=== REPO HYGIENE ==="
 "$PY" "$DIR/preview.py" --hygiene || true
+
+echo "=== QUEUE/STATE RECONCILE ==="
+"$PY" "$DIR/runner.py" --reconcile || true
 
 echo "=== RECENT RUNNER LOG ==="
 tail -n 15 "$DIR/logs/runner.log" 2>/dev/null || echo "(no runner log yet)"

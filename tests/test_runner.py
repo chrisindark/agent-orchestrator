@@ -2762,6 +2762,122 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
 
+    def test_git_push_failed_records_consistent_blocked_state_and_queue_metadata(self) -> None:
+        self._write_queue([{"task_id": "push-fail", "title": "Push Fail"}])
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push fail"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        with (
+            self._run_cmd_patch(guard_results=[(1, "REFUSING PUSH: no 'origin' remote configured")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=2), state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:push-fail")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"]
+        self.assertEqual(len(blocked), 1)
+        entry = blocked[0]
+        self.assertEqual(entry["task_id"], "push-fail")
+        self.assertEqual(entry["last_error"], "git_push_failed")
+        self.assertEqual(entry["guard_failure"], "hard_refusal")
+        self.assertIn("no 'origin' remote configured", entry["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], entry["last_error"])
+        self.assertEqual(queued[0]["issues"], entry["issues"])
+        self.assertEqual(queued[0]["guard_failure"], entry["guard_failure"])
+
+    def test_requeue_during_active_cycle_is_not_overwritten_by_save(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "old-blocked",
+                    "title": "Old Blocked",
+                    "status": "blocked",
+                    "last_error": "old failure",
+                    "issues": ["old failure"],
+                },
+                {"task_id": "next-task", "title": "Next Task", "status": "pending"},
+            ]
+        )
+        runner.save_json_atomic(
+            runner.STATE_PATH,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:old-blocked",
+                        "completed": [],
+                        "blocked": [
+                            {
+                                "task_id": "old-blocked",
+                                "title": "Old Blocked",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        state = runner.load_json(runner.STATE_PATH, self._state())
+        runner.seed_state_progress_baseline(state)
+        proj = self._proj(test_cmd="")
+        cfg = self._cfg(max_review_rounds=1)
+        requeued_during_cycle: list[int] = []
+        calls: list[str] = []
+
+        def fake_invoke(
+            repo: pathlib.Path,
+            agent: str,
+            prompt: str,
+            cfg_arg: dict[str, object],
+            state_arg: dict[str, object],
+            step: str,
+            **kwargs: object,
+        ) -> tuple[bool, str, str]:
+            calls.append(agent)
+            if agent == "ao-coder":
+                # Simulate an external `--requeue old-blocked` while the cycle is active.
+                requeued_during_cycle.append(
+                    runner.requeue_task(proj, cfg, "old-blocked")
+                )
+                return True, "", "model"
+            return (
+                True,
+                json.dumps(
+                    {
+                        "verdict": "CHANGES_REQUESTED",
+                        "summary": "still broken",
+                        "issues": ["still broken"],
+                    }
+                ),
+                "model",
+            )
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(proj, cfg, state, False, True, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(requeued_during_cycle, [0])
+        self.assertEqual(calls, ["ao-coder", "ao-reviewer"])
+        saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+        blocked_ids = [b.get("task_id") for b in saved["projects"]["demo"]["blocked"]]
+        self.assertNotIn("old-blocked", blocked_ids)
+        self.assertIn("next-task", blocked_ids)
+        new_entry = next(
+            b for b in saved["projects"]["demo"]["blocked"] if b.get("task_id") == "next-task"
+        )
+        self.assertEqual(new_entry["last_error"], "still broken")
+        self.assertEqual(new_entry["issues"], ["still broken"])
+        queued = {t["task_id"]: t for t in json.loads(self.queue_path.read_text(encoding="utf-8"))}
+        self.assertEqual(queued["old-blocked"]["status"], "pending")
+        self.assertEqual(queued["next-task"]["status"], "blocked")
+
     def test_git_guard_no_changes_blocks_without_done_or_push(self) -> None:
         self._write_queue([{"task_id": "no-op", "title": "No op"}])
         state = self._state()
@@ -3648,6 +3764,184 @@ class TestDependencyGatingAndRequeue(unittest.TestCase):
         self.assertEqual(first["unknown_field"], "keep")
         self.assertEqual(second["status"], "pending")
         self.assertEqual(second["extra"], 5)
+
+
+class TestQueueStateReconcile(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.queues = self.tmp / "queues"
+        self.queues.mkdir()
+        self.queue_path = self.queues / "demo.json"
+        self.state_path = self.tmp / "state" / "state.json"
+        self.cfg_path = self.tmp / "projects.json"
+        self.orig = (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.HISTORY_PATH,
+        )
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = self.state_path
+        runner.STATE_LOCK_PATH = self.state_path.with_name("state.lock")
+        runner.HISTORY_PATH = self.state_path.with_name("history.jsonl")
+        self.proj = {
+            "name": "demo",
+            "path": str(self.tmp / "repo"),
+            "branch": "staging",
+            "enabled": True,
+        }
+        self.cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self.proj]}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH, runner.HISTORY_PATH = self.orig
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", *argv]),
+            mock.patch.object(runner, "wait_for_proxy", side_effect=AssertionError("proxy must not be checked")),
+            mock.patch.object(runner, "check_proxy_health", side_effect=AssertionError("proxy must not be checked")),
+            mock.patch.object(runner, "invoke_opencode", side_effect=AssertionError("LLM must not be called")),
+            redirect_stdout(buf),
+        ):
+            rc = runner.main()
+        return rc, buf.getvalue()
+
+    def test_reconcile_dry_run_reports_chain_mcp_pending_blocked_conflict_without_side_effects(self) -> None:
+        runner.save_json_atomic(
+            self.queue_path,
+            [
+                {"task_id": "chain-mcp", "title": "Chain MCP", "status": "pending"},
+                {"task_id": "orphan-run", "title": "Orphan Run", "status": "in_progress"},
+            ],
+        )
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:chain-mcp",
+                        "completed": [],
+                        "blocked": [
+                            {
+                                "task_id": "chain-mcp",
+                                "title": "Chain MCP",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        queue_before = self.queue_path.read_text(encoding="utf-8")
+        state_before = self.state_path.read_text(encoding="utf-8")
+        rc, out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Queue/state reconcile (dry-run)", out)
+        self.assertIn("pending-in-queue-but-state-blocked: chain-mcp: Chain MCP", out)
+        self.assertIn("orphaned-in-progress: orphan-run: Orphan Run", out)
+        self.assertIn("Dry-run only: no files were modified", out)
+        self.assertEqual(self.queue_path.read_text(encoding="utf-8"), queue_before)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), state_before)
+        self.assertFalse((self.tmp / "state" / "runner.lock").exists())
+
+    def test_reconcile_apply_repairs_all_drift_and_is_idempotent(self) -> None:
+        runner.save_json_atomic(
+            self.queue_path,
+            [
+                {"task_id": "chain-mcp", "title": "Chain MCP", "status": "pending"},
+                {
+                    "task_id": "blocked-missing",
+                    "title": "Blocked Missing",
+                    "status": "blocked",
+                    "last_error": "push failed",
+                    "issues": ["push failed"],
+                },
+                {"task_id": "orphan-pending", "title": "Orphan Pending", "status": "in_progress"},
+                {"task_id": "orphan-done", "title": "Orphan Done", "status": "in_progress"},
+                {
+                    "task_id": "done-queue",
+                    "title": "Done Queue",
+                    "status": "done",
+                    "pushed": True,
+                    "commit_msg": "feat: done queue",
+                },
+                {"task_id": "state-done", "title": "State Done", "status": "pending"},
+            ],
+        )
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "coding:orphan-done",
+                        "completed": [
+                            {"task_id": "orphan-done", "title": "Orphan Done"},
+                            {"task_id": "state-done", "title": "State Done"},
+                        ],
+                        "blocked": [
+                            {
+                                "task_id": "chain-mcp",
+                                "title": "Chain MCP",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        rc_dry, dry_out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc_dry, 1)
+        for expected in (
+            "pending-in-queue-but-state-blocked: chain-mcp",
+            "blocked-in-queue-missing-from-state: blocked-missing",
+            "orphaned-in-progress: orphan-pending",
+            "orphaned-in-progress: orphan-done",
+            "completed-mismatch (queue_done_missing_state): done-queue",
+            "completed-mismatch (state_completed_queue_not_done): state-done",
+        ):
+            self.assertIn(expected, dry_out)
+
+        rc_apply, apply_out = self._run_cli(
+            ["--config", str(self.cfg_path), "--reconcile", "--apply"]
+        )
+        self.assertEqual(rc_apply, 0, apply_out)
+        self.assertIn("Queue/state reconcile (apply)", apply_out)
+        self.assertIn("repairs applied:", apply_out)
+        saved_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        pstate = saved_state["projects"]["demo"]
+        blocked_ids = [b.get("task_id") for b in pstate["blocked"]]
+        self.assertEqual(blocked_ids, ["blocked-missing"])
+        blocked_entry = pstate["blocked"][0]
+        self.assertEqual(blocked_entry["last_error"], "push failed")
+        self.assertEqual(blocked_entry["issues"], ["push failed"])
+        completed_ids = {c.get("task_id") for c in pstate["completed"]}
+        self.assertEqual(completed_ids, {"orphan-done", "state-done", "done-queue"})
+
+        queued = {t["task_id"]: t for t in json.loads(self.queue_path.read_text(encoding="utf-8"))}
+        self.assertEqual(queued["chain-mcp"]["status"], "pending")
+        self.assertEqual(queued["blocked-missing"]["status"], "blocked")
+        self.assertEqual(queued["orphan-pending"]["status"], "pending")
+        self.assertEqual(queued["orphan-pending"]["last_error"], "interrupted_before_completion")
+        self.assertIn("recovered_at", queued["orphan-pending"])
+        self.assertEqual(queued["orphan-done"]["status"], "done")
+        self.assertEqual(queued["done-queue"]["status"], "done")
+        self.assertEqual(queued["state-done"]["status"], "done")
+
+        rc_clean, clean_out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc_clean, 0, clean_out)
+        self.assertIn("status: clean", clean_out)
 
 
 class TestParallelRepoWorkers(unittest.TestCase):

@@ -490,6 +490,79 @@ def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
         state["model_cooldowns"] = cleaned_cd
 
 
+_PROGRESS_BASELINE_KEY = "_progress_baseline"
+
+
+def _progress_entry_key(entry: Any) -> str:
+    """Stable identity key for one completed/blocked progress entry."""
+    if isinstance(entry, dict) and entry.get("task_id") is not None:
+        return "id:" + str(entry.get("task_id"))
+    try:
+        return "raw:" + json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return "raw:" + repr(entry)
+
+
+def _snapshot_progress(pstate: Any) -> dict[str, list[Any]]:
+    if not isinstance(pstate, dict):
+        return {"completed": [], "blocked": []}
+    completed = pstate.get("completed")
+    blocked = pstate.get("blocked")
+    return {
+        "completed": list(completed) if isinstance(completed, list) else [],
+        "blocked": list(blocked) if isinstance(blocked, list) else [],
+    }
+
+
+def _progress_baseline(state: dict[str, Any]) -> dict[str, Any]:
+    baseline = state.get(_PROGRESS_BASELINE_KEY)
+    if not isinstance(baseline, dict):
+        baseline = {}
+        state[_PROGRESS_BASELINE_KEY] = baseline
+    return baseline
+
+
+def seed_state_progress_baseline(state: dict[str, Any]) -> None:
+    """Record currently-known progress as the merge baseline for freshly loaded state."""
+    with _STATE_MEM_LOCK:
+        baseline = _progress_baseline(state)
+        projects = state.get("projects")
+        if isinstance(projects, dict):
+            for name, pstate in projects.items():
+                if name not in baseline:
+                    baseline[name] = _snapshot_progress(pstate)
+
+
+def _merge_progress_list(base: Any, mem: Any, disk: Any) -> list[Any]:
+    """Three-way merge completed/blocked lists (base=last synced, mem=local, disk=external).
+
+    Local additions are kept, external additions are kept, and external removals
+    (for example an external ``--requeue`` deleting a blocked entry) are preserved
+    unless the local side explicitly removed the entry too.
+    """
+    base_list = base if isinstance(base, list) else []
+    mem_list = mem if isinstance(mem, list) else []
+    disk_list = disk if isinstance(disk, list) else []
+    base_keys = {_progress_entry_key(e) for e in base_list}
+    mem_keys = {_progress_entry_key(e) for e in mem_list}
+    removed = base_keys - mem_keys
+    added = mem_keys - base_keys
+    merged: list[Any] = []
+    present: set[str] = set()
+    for entry in disk_list:
+        key = _progress_entry_key(entry)
+        if key in removed:
+            continue
+        merged.append(entry)
+        present.add(key)
+    for entry in mem_list:
+        key = _progress_entry_key(entry)
+        if key in added and key not in present:
+            merged.append(entry)
+            present.add(key)
+    return merged
+
+
 def _merge_project_progress(
     state: dict[str, Any], latest: Any, project_name: str | None = None
 ) -> None:
@@ -505,6 +578,7 @@ def _merge_project_progress(
     mem_projects = state.get("projects")
     if not isinstance(disk_projects, dict) or not isinstance(mem_projects, dict):
         return
+    baseline = _progress_baseline(state)
     targets = [project_name] if project_name is not None else list(disk_projects.keys())
     for name in targets:
         disk_pstate = disk_projects.get(name)
@@ -515,6 +589,7 @@ def _merge_project_progress(
             disk_list = disk_pstate.get(key)
             if isinstance(disk_list, list):
                 mem_pstate[key] = list(disk_list)
+        baseline[name] = _snapshot_progress(mem_pstate)
 
 
 def sync_shared_state_from_disk(state: dict[str, Any], project_name: str | None = None) -> None:
@@ -534,18 +609,52 @@ def _merge_projects_for_save(
     mem_projects: Any,
     disk_projects: Any,
     project_name: str | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Merge projects so saving one project cannot clobber another project's disk state."""
+    """Merge projects so saving cannot clobber disk progress or other projects."""
     merged: dict[str, Any] = dict(disk_projects) if isinstance(disk_projects, dict) else {}
     if isinstance(mem_projects, dict):
-        for name, pstate in mem_projects.items():
-            if project_name is None or name == project_name or name not in merged:
-                merged[name] = pstate
+        if project_name is None:
+            targets = list(mem_projects.items())
+        else:
+            targets = (
+                [(project_name, mem_projects[project_name])]
+                if project_name in mem_projects
+                else []
+            )
+        for name, pstate in targets:
+            if not isinstance(pstate, dict):
+                if name not in merged:
+                    merged[name] = pstate
+                continue
+            disk_pstate = merged.get(name)
+            if isinstance(disk_pstate, dict):
+                has_base = isinstance(baseline, dict) and name in baseline
+                base_pstate = baseline.get(name) if isinstance(baseline, dict) else None
+                base_dict = base_pstate if isinstance(base_pstate, dict) else {}
+                for key in ("completed", "blocked"):
+                    mem_list = pstate.get(key) if isinstance(pstate.get(key), list) else []
+                    disk_list = disk_pstate.get(key) if isinstance(disk_pstate.get(key), list) else []
+                    if has_base:
+                        merged_list = _merge_progress_list(
+                            base_dict.get(key), mem_list, disk_list
+                        )
+                    else:
+                        # No baseline yet (state not seeded from disk): keep the
+                        # legacy behavior of saving the local progress list as-is.
+                        merged_list = list(mem_list)
+                    pstate[key] = merged_list
+            merged[name] = pstate
     return merged
 
 
 def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
-    """Atomically save state while preserving concurrent daily_usage/model_cooldowns updates."""
+    """Atomically save state preserving concurrent usage plus external progress edits.
+
+    Completed/blocked lists are merged three-way (last synced baseline, in-memory
+    state, disk) under state_lock so an external ``--requeue`` during an active
+    cycle is not resurrected by the runner's next save.
+    """
     with _STATE_MEM_LOCK:
         with state_lock():
             latest: Any = {}
@@ -557,11 +666,23 @@ def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
             if isinstance(latest, dict):
                 _merge_shared_state(state, latest)
             disk_projects = latest.get("projects") if isinstance(latest, dict) else None
+            baseline = _progress_baseline(state)
+            mem_projects = state.get("projects")
+            if project_name is None:
+                target_names = list(mem_projects.keys()) if isinstance(mem_projects, dict) else []
+            else:
+                target_names = [project_name]
             payload = dict(state)
+            payload.pop(_PROGRESS_BASELINE_KEY, None)
             payload["projects"] = _merge_projects_for_save(
-                state.get("projects"), disk_projects, project_name
+                mem_projects, disk_projects, project_name, baseline
             )
             save_json_atomic(STATE_PATH, payload)
+            saved_projects = payload.get("projects")
+            if isinstance(saved_projects, dict):
+                for name in target_names:
+                    if name in saved_projects:
+                        baseline[name] = _snapshot_progress(saved_projects[name])
 
 
 def _get_project_state(state: dict[str, Any], name: str) -> dict[str, Any]:
@@ -1587,6 +1708,440 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
         save_json_atomic(STATE_PATH, state)
     log(f"[{name}] REQUEUED task '{target}' ({old_status} -> pending); removed from state blocked list")
     return 0
+
+
+_RECONCILE_BLOCKED_META_KEYS = (
+    "last_error",
+    "issues",
+    "branch",
+    "commit_msg",
+    "commit",
+    "guard_failure",
+    "pushed",
+    "pr_url",
+    "ci_status",
+    "round",
+    "attempts",
+    "max_attempts",
+    "guard_output",
+)
+_RECONCILE_COMPLETED_META_KEYS = (
+    "branch",
+    "commit_msg",
+    "commit",
+    "pushed",
+    "pr_url",
+    "ci_status",
+)
+
+
+def _state_progress_entry_ids(entries: Any) -> set[str]:
+    ids: set[str] = set()
+    if not isinstance(entries, list):
+        return ids
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("task_id") is not None:
+            tid = str(entry.get("task_id")).strip()
+            if tid:
+                ids.add(slugify_task_id(tid))
+    return ids
+
+
+def _state_progress_entry_by_id(entries: Any) -> dict[str, dict[str, Any]]:
+    mapping: dict[str, dict[str, Any]] = {}
+    if not isinstance(entries, list):
+        return mapping
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("task_id") is not None:
+            tid = slugify_task_id(str(entry.get("task_id")))
+            mapping.setdefault(tid, entry)
+    return mapping
+
+
+def _blocked_entry_from_queue_task(nt: dict[str, Any]) -> dict[str, Any]:
+    issues = _to_str_list(nt.get("issues"))
+    last_error = str(nt.get("last_error") or (issues[0] if issues else "") or "blocked")
+    entry: dict[str, Any] = {
+        "task_id": nt["task_id"],
+        "title": str(nt.get("title") or nt["task_id"]),
+        "source": "reconcile",
+        "at": str(nt.get("updated_at") or now_iso()),
+        "last_error": last_error,
+        "issues": issues or [last_error],
+    }
+    for key in _RECONCILE_BLOCKED_META_KEYS:
+        value = nt.get(key)
+        if value is not None:
+            entry.setdefault(key, value)
+    return entry
+
+
+def _completed_entry_from_queue_task(nt: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "task_id": nt["task_id"],
+        "title": str(nt.get("title") or nt["task_id"]),
+        "source": "reconcile",
+        "at": str(nt.get("updated_at") or now_iso()),
+        "pushed": bool(nt.get("pushed", True)),
+    }
+    for key in _RECONCILE_COMPLETED_META_KEYS:
+        value = nt.get(key)
+        if value is not None:
+            entry.setdefault(key, value)
+    return entry
+
+
+def _reconcile_project_state(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    apply: bool,
+) -> dict[str, Any]:
+    name = str(proj.get("name", "?"))
+    qpath = resolve_queue_path(proj, cfg)
+    report: dict[str, Any] = {
+        "project": name,
+        "queue_path": str(qpath),
+        "pending_blocked_conflicts": [],
+        "blocked_missing_state": [],
+        "orphaned_in_progress": [],
+        "completed_mismatches": [],
+        "repairs": [],
+        "clean": True,
+        "drift": False,
+    }
+    projects_state = state.get("projects")
+    if apply:
+        if not isinstance(projects_state, dict):
+            projects_state = {}
+            state["projects"] = projects_state
+        pstate = projects_state.setdefault(name, {"completed": [], "blocked": []})
+        if not isinstance(pstate, dict):
+            pstate = {"completed": [], "blocked": []}
+            projects_state[name] = pstate
+        pstate.setdefault("completed", [])
+        pstate.setdefault("blocked", [])
+    else:
+        pstate = (
+            projects_state.get(name)
+            if isinstance(projects_state, dict) and isinstance(projects_state.get(name), dict)
+            else {}
+        )
+
+    if qpath.exists():
+        try:
+            items, wrapper = load_queue_document(qpath)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            report["error"] = f"cannot read queue {qpath}: {exc}"
+            report["clean"] = False
+            report["drift"] = True
+            return report
+    else:
+        items, wrapper = [], None
+    if not items:
+        return report
+
+    normalized = [normalize_task(raw, proj) for raw in items]
+    completed_entries = pstate.get("completed") if isinstance(pstate.get("completed"), list) else []
+    blocked_entries = pstate.get("blocked") if isinstance(pstate.get("blocked"), list) else []
+    completed_ids = _state_progress_entry_ids(completed_entries)
+    blocked_ids = _state_progress_entry_ids(blocked_entries)
+    blocked_by_id = _state_progress_entry_by_id(blocked_entries)
+
+    remove_blocked_ids: set[str] = set()
+    add_blocked_entries: list[dict[str, Any]] = []
+    add_completed_entries: list[dict[str, Any]] = []
+    queue_updates: list[tuple[int, str, dict[str, Any]]] = []
+
+    for idx, nt in enumerate(normalized):
+        raw_item = items[idx]
+        task: dict[str, Any] = dict(raw_item) if isinstance(raw_item, dict) else {}
+        task.update(nt)
+        tid = nt["task_id"]
+        title = str(task.get("title") or tid)
+        status = str(task.get("status") or "pending")
+
+        if status == "in_progress":
+            report["orphaned_in_progress"].append(
+                {"task_id": tid, "title": title, "queue_status": status}
+            )
+            if apply:
+                if tid in completed_ids:
+                    queue_updates.append(
+                        (idx, "done", {"last_error": None, "push_pending": None})
+                    )
+                    report["repairs"].append(
+                        f"marked orphaned in_progress '{tid}' as done (already in state completed)"
+                    )
+                elif tid in blocked_ids:
+                    state_blocked = blocked_by_id.get(tid, {})
+                    extra: dict[str, Any] = {}
+                    if task.get("last_error") is None and state_blocked.get("last_error"):
+                        extra["last_error"] = state_blocked.get("last_error")
+                    if not task.get("issues") and state_blocked.get("issues"):
+                        extra["issues"] = state_blocked.get("issues")
+                    queue_updates.append((idx, "blocked", extra))
+                    report["repairs"].append(
+                        f"marked orphaned in_progress '{tid}' as blocked (already in state blocked)"
+                    )
+                else:
+                    queue_updates.append(
+                        (
+                            idx,
+                            "pending",
+                            {
+                                "last_error": "interrupted_before_completion",
+                                "recovered_at": now_iso(),
+                            },
+                        )
+                    )
+                    report["repairs"].append(
+                        f"reset orphaned in_progress '{tid}' to pending "
+                        "(last_error=interrupted_before_completion)"
+                    )
+            continue
+
+        if status == "done":
+            if tid not in completed_ids:
+                report["completed_mismatches"].append(
+                    {
+                        "task_id": tid,
+                        "title": title,
+                        "kind": "queue_done_missing_state",
+                        "queue_status": status,
+                    }
+                )
+                if apply:
+                    entry = _completed_entry_from_queue_task(task)
+                    add_completed_entries.append(entry)
+                    completed_ids.add(tid)
+                    report["repairs"].append(
+                        f"added '{tid}' to state completed (queue status done)"
+                    )
+            continue
+
+        if tid in completed_ids:
+            report["completed_mismatches"].append(
+                {
+                    "task_id": tid,
+                    "title": title,
+                    "kind": "state_completed_queue_not_done",
+                    "queue_status": status,
+                }
+            )
+            if apply:
+                queue_updates.append((idx, "done", {"last_error": None, "push_pending": None}))
+                report["repairs"].append(
+                    f"marked queue item '{tid}' done (already in state completed)"
+                )
+            continue
+
+        if status == "blocked" and tid not in blocked_ids:
+            issues = _to_str_list(task.get("issues"))
+            last_error = str(task.get("last_error") or (issues[0] if issues else "") or "blocked")
+            report["blocked_missing_state"].append(
+                {
+                    "task_id": tid,
+                    "title": title,
+                    "last_error": last_error,
+                    "issues": issues or [last_error],
+                }
+            )
+            if apply:
+                entry = _blocked_entry_from_queue_task(task)
+                add_blocked_entries.append(entry)
+                blocked_ids.add(tid)
+                report["repairs"].append(
+                    f"added '{tid}' to state blocked from queue metadata (last_error={last_error})"
+                )
+            continue
+
+        if status == "pending" and tid in blocked_ids:
+            report["pending_blocked_conflicts"].append(
+                {"task_id": tid, "title": title, "queue_status": status}
+            )
+            if apply:
+                remove_blocked_ids.add(tid)
+                report["repairs"].append(
+                    f"removed '{tid}' from state blocked (queue status pending wins on apply)"
+                )
+            continue
+
+    has_drift = any(
+        report[key]
+        for key in (
+            "pending_blocked_conflicts",
+            "blocked_missing_state",
+            "orphaned_in_progress",
+            "completed_mismatches",
+        )
+    )
+    report["drift"] = has_drift
+    report["clean"] = not has_drift
+
+    if not apply:
+        return report
+
+    state_changed = False
+    queue_changed = False
+    if remove_blocked_ids and isinstance(pstate.get("blocked"), list):
+        filtered = [
+            entry
+            for entry in pstate["blocked"]
+            if not (
+                isinstance(entry, dict)
+                and entry.get("task_id") is not None
+                and slugify_task_id(str(entry.get("task_id"))) in remove_blocked_ids
+            )
+        ]
+        if len(filtered) != len(pstate["blocked"]):
+            state_changed = True
+        pstate["blocked"] = filtered
+    if add_blocked_entries:
+        blocked_list = pstate.get("blocked")
+        if not isinstance(blocked_list, list):
+            blocked_list = []
+            pstate["blocked"] = blocked_list
+        blocked_list.extend(add_blocked_entries)
+        state_changed = True
+    if add_completed_entries:
+        completed_list = pstate.get("completed")
+        if not isinstance(completed_list, list):
+            completed_list = []
+            pstate["completed"] = completed_list
+        completed_list.extend(add_completed_entries)
+        state_changed = True
+    if queue_updates:
+        for idx, new_status, extra in queue_updates:
+            raw = items[idx]
+            item = dict(raw) if isinstance(raw, dict) else {}
+            item.update(normalized[idx])
+            item["status"] = new_status
+            item["updated_at"] = now_iso()
+            for key, value in extra.items():
+                if value is None:
+                    item.pop(key, None)
+                else:
+                    item[key] = value
+            items[idx] = item
+            queue_changed = True
+        if queue_changed:
+            save_queue(qpath, items, wrapper)
+    report["state_changed"] = state_changed
+    return report
+
+
+def reconcile_project(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Report (or with apply=True repair) queue/state drift for one project."""
+    qpath = resolve_queue_path(proj, cfg)
+    if apply and qpath.exists():
+        with queue_lock(qpath):
+            return _reconcile_project_state(proj, cfg, state, apply=True)
+    return _reconcile_project_state(proj, cfg, state, apply=apply)
+
+
+def reconcile_projects(
+    projects: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Report or repair queue/state drift for projects (no proxy/LLM required)."""
+    if not apply:
+        loaded = state
+        if loaded is None:
+            loaded = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        if not isinstance(loaded, dict):
+            loaded = {"projects": {}}
+        reports = [
+            reconcile_project(proj, cfg, loaded, apply=False) for proj in projects
+        ]
+        return {
+            "projects": reports,
+            "applied": False,
+            "had_drift": any(bool(r.get("drift")) for r in reports),
+            "repairs_applied": 0,
+            "errors": [str(r.get("project")) for r in reports if r.get("error")],
+        }
+    with state_lock():
+        disk_state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        if not isinstance(disk_state, dict):
+            disk_state = {"projects": {}}
+        disk_state.pop(_PROGRESS_BASELINE_KEY, None)
+        reports = [
+            reconcile_project(proj, cfg, disk_state, apply=True) for proj in projects
+        ]
+        if any(r.get("state_changed") for r in reports):
+            save_json_atomic(STATE_PATH, disk_state)
+        return {
+            "projects": reports,
+            "applied": True,
+            "had_drift": any(bool(r.get("drift")) for r in reports),
+            "repairs_applied": sum(len(r.get("repairs", [])) for r in reports),
+            "errors": [str(r.get("project")) for r in reports if r.get("error")],
+        }
+
+
+def reconcile_finding_lines(report: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if report.get("error"):
+        lines.append(f"queue-error: {report['error']}")
+    for item in report.get("pending_blocked_conflicts", []):
+        lines.append(
+            "pending-in-queue-but-state-blocked: "
+            f"{item.get('task_id')}: {item.get('title', '')}"
+        )
+    for item in report.get("blocked_missing_state", []):
+        lines.append(
+            "blocked-in-queue-missing-from-state: "
+            f"{item.get('task_id')}: {item.get('last_error', '')}"
+        )
+    for item in report.get("orphaned_in_progress", []):
+        lines.append(
+            f"orphaned-in-progress: {item.get('task_id')}: {item.get('title', '')}"
+        )
+    for item in report.get("completed_mismatches", []):
+        lines.append(
+            f"completed-mismatch ({item.get('kind', 'unknown')}): "
+            f"{item.get('task_id')}: {item.get('title', '')}"
+        )
+    return lines
+
+
+def format_reconcile_report(result: dict[str, Any]) -> str:
+    mode = "apply" if result.get("applied") else "dry-run"
+    lines = [f"Queue/state reconcile ({mode})"]
+    for report in result.get("projects", []):
+        lines.append(f"=== {report.get('project', '?')} ===")
+        lines.append(f"  queue: {report.get('queue_path', '?')}")
+        findings = reconcile_finding_lines(report)
+        if not findings:
+            lines.append("  status: clean (queue and state agree)")
+        else:
+            lines.append(f"  status: DRIFT ({len(findings)} finding(s))")
+            for finding in findings:
+                lines.append(f"    {finding}")
+        repairs = report.get("repairs") or []
+        if repairs:
+            lines.append(f"  repairs applied: {len(repairs)}")
+            for repair in repairs:
+                lines.append(f"    {repair}")
+    lines.append(
+        f"Summary: drift={'yes' if result.get('had_drift') else 'no'} "
+        f"repairs_applied={result.get('repairs_applied', 0)} "
+        f"errors={len(result.get('errors', []))}"
+    )
+    if not result.get("applied") and result.get("had_drift"):
+        lines.append("Dry-run only: no files were modified. Re-run with --reconcile --apply to repair.")
+    return "\n".join(lines)
 
 
 def update_queue_item_status(
@@ -2678,7 +3233,7 @@ def run_project_cycle(
         log(f"[{name}] BLOCKED task {task_id}: {br_err}")
         with _STATE_MEM_LOCK:
             pstate["blocked"].append(
-                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
+                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": br_err, "issues": [br_err]}
             )
             pstate["last_status"] = f"blocked:{task_id}"
             _clear_state_push_pending(pstate, task_id)
@@ -2697,7 +3252,7 @@ def run_project_cycle(
             log(f"[{name}] BLOCKED task {task_id}: failed to checkout branch '{target_branch}': {co_err}")
             with _STATE_MEM_LOCK:
                 pstate["blocked"].append(
-                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
+                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": co_err, "issues": [co_err]}
                 )
                 pstate["last_status"] = f"blocked:{task_id}"
                 _clear_state_push_pending(pstate, task_id)
@@ -2748,12 +3303,14 @@ def run_project_cycle(
     def block_after_push(commit_msg: str, pr_url: str, ci_status: str, issues: list[str]) -> str:
         if not allow_dirty and git_is_dirty(repo):
             stash_blocked_changes(repo, task_id)
+        last_error = "; ".join(issues)[:300] if issues else "blocked"
         extra: dict[str, Any] = {
             "branch": target_branch,
             "commit_msg": commit_msg,
             "pushed": True,
             "pr_url": pr_url,
             "ci_status": ci_status,
+            "last_error": last_error,
             "issues": issues,
         }
         with _STATE_MEM_LOCK:
@@ -3592,9 +4149,11 @@ def run_project_cycle(
         stash_blocked_changes(repo, task_id)
     if switched_branch:
         restore_default_branch(repo, expected_branch, name)
+    final_issues = review_issues[-3:]
+    final_error = "; ".join(final_issues)[:300] or "review_rejected"
     with _STATE_MEM_LOCK:
         pstate["blocked"].append(
-            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": review_issues[-3:]}
+            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": final_error, "issues": final_issues}
         )
         pstate["active_task"] = None
         pstate["last_status"] = f"blocked:{task_id}"
@@ -3602,7 +4161,7 @@ def run_project_cycle(
     if queue_task_id is not None:
         update_queue_item_status(
             qpath, queue_task_id, proj, "blocked",
-            {"branch": target_branch, "issues": review_issues[-3:], "push_pending": None},
+            {"branch": target_branch, "last_error": final_error, "issues": final_issues, "push_pending": None},
         )
     save_state(state, project_name=name)
     record_history("blocked", error="; ".join(review_issues[-3:])[:500])
@@ -3944,17 +4503,29 @@ def main() -> int:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="With --stats, print the summary as JSON",
+        help="With --stats or --reconcile, print the result as JSON",
     )
     parser.add_argument(
         "--requeue",
         metavar="TASK_ID",
         help="Reset a blocked/in_progress task to pending for --project NAME and exit (no proxy/LLM needed)",
     )
+    parser.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Report queue-versus-state drift for enabled projects and exit (dry-run; no proxy/LLM needed)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="With --reconcile, repair reported drift (requires the runner to be stopped)",
+    )
     args = parser.parse_args()
 
-    if args.json and not args.stats:
-        parser.error("--json requires --stats")
+    if args.json and not (args.stats or args.reconcile):
+        parser.error("--json requires --stats or --reconcile")
+    if args.apply and not args.reconcile:
+        parser.error("--apply requires --reconcile")
     if args.stats:
         summary = summarize_history()
         if args.json:
@@ -3983,8 +4554,50 @@ def main() -> int:
             return 2
         return requeue_task(matches[0], cfg, args.requeue)
 
+    if args.reconcile:
+        all_projects = cfg.get("projects", [])
+        if args.project:
+            projects = [p for p in all_projects if p.get("name") == args.project]
+            if not projects:
+                print(f"ERROR: project '{args.project}' not found in {args.config}", file=sys.stderr)
+                return 2
+        else:
+            projects = [p for p in all_projects if p.get("enabled", False)]
+        lock_fh = None
+        try:
+            if args.apply:
+                lock_path = STATE_PATH.with_name("runner.lock")
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_fh = lock_path.open("a+", encoding="utf-8")
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print(
+                        "ERROR: --reconcile --apply requires the runner to be stopped "
+                        "(state/runner.lock is held).",
+                        file=sys.stderr,
+                    )
+                    return 1
+            result = reconcile_projects(projects, cfg, apply=args.apply)
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fh.close()
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(format_reconcile_report(result))
+        if result.get("errors"):
+            return 1
+        if not args.apply and result.get("had_drift"):
+            return 1
+        return 0
+
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
+    seed_state_progress_baseline(state)
     proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
     watch_queues = bool(cfg.get("watch_queues", True))
     max_tasks_per_run = (

@@ -205,6 +205,15 @@ def main() -> int:
             f"  state:     {pstate.get('last_status', 'idle')} | "
             f"completed={len(completed_ids)} | blocked={len(blocked_ids)}"
         )
+        reconcile_report = runner.reconcile_project(proj, cfg, state)
+        conflict_lines = runner.reconcile_finding_lines(reconcile_report)
+        if conflict_lines:
+            print(
+                f"  conflicts: {len(conflict_lines)} queue/state conflict(s) "
+                "(inspect/fix with runner.py --reconcile)"
+            )
+            for line in conflict_lines:
+                print(f"      {line}")
 
         if not repo.exists():
             print("  next:      SKIP (path missing)")
