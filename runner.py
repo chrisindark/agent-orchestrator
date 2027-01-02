@@ -1412,6 +1412,16 @@ def restore_default_branch(repo: pathlib.Path, default_branch: str, name: str) -
         log(f"[{name}] WARNING: failed to switch back to '{default_branch}': {(co.stderr or co.stdout).strip()}")
 
 
+def is_recoverable_task_branch(branch: str, default_branch: str) -> bool:
+    """True when recovery may switch from branch back to default_branch.
+
+    Any non-default, non-protected branch on an orchestrator-managed repo is
+    treated as a task branch, including crashes before active_task was saved.
+    """
+    branch = branch.strip()
+    return bool(branch) and branch != default_branch and branch not in PROTECTED_BRANCHES
+
+
 def planning_docs_signature(repo: pathlib.Path) -> str:
     h = hashlib.sha256()
     for fname in PLANNING_DOCS:
@@ -2941,22 +2951,68 @@ def recover_interrupted_state(
             except Exception as exc:
                 log(f"[{name}] RECOVERY WARNING: failed to inspect queue {qpath}: {exc}")
 
-        # 2. Recover orphaned active_task & safely stash its WIP if worktree is dirty
+        # 2. Recover orphaned active_task, stash its WIP, and restore default branch
         with _STATE_MEM_LOCK:
             active = pstate.get("active_task")
+            branch_marker = pstate.get("branch_switch")
+        marker_branch = (
+            str(branch_marker.get("branch") or "").strip()
+            if isinstance(branch_marker, dict)
+            else ""
+        )
         if active:
             tid = slugify_task_id(str(active.get("task_id", "task")))
-            active_branch = str(active.get("branch") or expected_branch)
-            if not allow_dirty and repo.exists() and git_branch(repo) == active_branch and git_is_dirty(repo):
-                stash_worktree_changes(repo, tid, prefix="interrupted")
-                if active_branch != expected_branch:
+            active_branch = str(active.get("branch") or marker_branch or expected_branch).strip()
+            if repo.exists():
+                current_branch = git_branch(repo)
+                dirty = git_is_dirty(repo)
+                stashed = False
+                if not allow_dirty and current_branch == active_branch and dirty:
+                    stash_worktree_changes(repo, tid, prefix="interrupted")
+                    stashed = True
+                    dirty = git_is_dirty(repo)
+                    log(
+                        f"[{name}] RECOVERY: stashed interrupted WIP for '{tid}' "
+                        f"on branch '{current_branch}'."
+                    )
+                if dirty:
+                    log(
+                        f"[{name}] RECOVERY WARNING: worktree is dirty on branch "
+                        f"'{current_branch}' (active_task '{tid}'); leaving changes untouched. "
+                        "Resolve or stash them before the next cycle."
+                    )
+                elif is_recoverable_task_branch(current_branch, expected_branch):
                     restore_default_branch(repo, expected_branch, name)
+                log(
+                    f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' "
+                    f"({'stashed WIP' if stashed else 'worktree clean or skipped'})."
+                )
             else:
-                log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (worktree clean or skipped).")
+                log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (repo missing).")
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"recovered:{tid}"
             changed = True
+        elif repo.exists():
+            current_branch = git_branch(repo)
+            if git_is_dirty(repo):
+                log(
+                    f"[{name}] RECOVERY WARNING: worktree is dirty on branch "
+                    f"'{current_branch}' with no active_task; leaving changes untouched. "
+                    "Commit or stash them (or rerun with --allow-dirty) before the next cycle."
+                )
+            elif is_recoverable_task_branch(current_branch, expected_branch):
+                restore_default_branch(repo, expected_branch, name)
+                log(
+                    f"[{name}] RECOVERY: restored default branch '{expected_branch}' "
+                    f"from clean task branch '{current_branch}' (no active_task)."
+                )
+
+        if repo.exists() and git_branch(repo) == expected_branch:
+            with _STATE_MEM_LOCK:
+                marker_cleared = pstate.pop("branch_switch", None) is not None
+            if marker_cleared:
+                changed = True
 
     if changed:
         save_state(state)
@@ -3247,8 +3303,18 @@ def run_project_cycle(
         return "blocked"
 
     if target_branch != branch:
+        with _STATE_MEM_LOCK:
+            pstate["branch_switch"] = {
+                "branch": target_branch,
+                "base_branch": base_branch,
+                "task_id": task_id,
+                "recorded_at": now_iso(),
+            }
+        save_state(state, project_name=name)
         ok_br, switched_branch, co_err = ensure_task_branch(repo, target_branch, base_branch)
         if not ok_br:
+            with _STATE_MEM_LOCK:
+                pstate.pop("branch_switch", None)
             log(f"[{name}] BLOCKED task {task_id}: failed to checkout branch '{target_branch}': {co_err}")
             with _STATE_MEM_LOCK:
                 pstate["blocked"].append(
@@ -3294,6 +3360,15 @@ def run_project_cycle(
         )
     save_state(state, project_name=name)
 
+    def restore_default_branch_if_switched() -> None:
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        if git_branch(repo) == expected_branch:
+            with _STATE_MEM_LOCK:
+                had_marker = pstate.pop("branch_switch", None) is not None
+            if had_marker:
+                save_state(state, project_name=name)
+
     restored_from_stash = (
         restore_task_stash(repo, task_id, name)
         if not allow_dirty and push_pending_marker is None
@@ -3332,8 +3407,7 @@ def run_project_cycle(
             )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500])
-        if switched_branch:
-            restore_default_branch(repo, expected_branch, name)
+        restore_default_branch_if_switched()
         return "blocked"
 
     def block_after_guard_failure(
@@ -3382,8 +3456,7 @@ def run_project_cycle(
             )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500], commit_msg=commit_msg, pushed=False)
-        if switched_branch:
-            restore_default_branch(repo, expected_branch, name)
+        restore_default_branch_if_switched()
         return "blocked"
 
     def finish_after_push_success(
@@ -3476,8 +3549,7 @@ def run_project_cycle(
             update_queue_item_status(qpath, queue_task_id, proj, "done", done_extra)
         save_state(state, project_name=name)
         record_history("done", commit_msg=commit_msg, pushed=True)
-        if switched_branch:
-            restore_default_branch(repo, expected_branch, name)
+        restore_default_branch_if_switched()
         return "done", []
 
     def store_push_pending(
@@ -3610,8 +3682,7 @@ def run_project_cycle(
             commit_msg=commit_msg,
             pushed=False,
         )
-        if switched_branch:
-            restore_default_branch(repo, expected_branch, name)
+        restore_default_branch_if_switched()
         return "retry_later"
 
     def block_push_pending(
@@ -3811,8 +3882,7 @@ def run_project_cycle(
                 commit_msg=commit_msg,
                 pushed=False,
             )
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
+            restore_default_branch_if_switched()
             return "retry_later"
 
         # Any other non-zero exit (hard refusal / unexpected) blocks with guard details.
@@ -3881,8 +3951,7 @@ def run_project_cycle(
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
+            restore_default_branch_if_switched()
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"coder_failed:{task_id}"
@@ -3938,8 +4007,7 @@ def run_project_cycle(
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
+            restore_default_branch_if_switched()
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"reviewer_failed:{task_id}"
@@ -4049,8 +4117,7 @@ def run_project_cycle(
                     )
                 save_state(state, project_name=name)
                 record_history("blocked", error="no_changes_to_commit", pushed=False)
-                if switched_branch:
-                    restore_default_branch(repo, expected_branch, name)
+                restore_default_branch_if_switched()
                 return "blocked"
             if pr.returncode == GIT_GUARD_PUSH_PENDING_EXIT:
                 raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
@@ -4147,8 +4214,7 @@ def run_project_cycle(
     # Exhausted review rounds — stash safely so nothing is lost and keep repo clean
     if not allow_dirty and git_is_dirty(repo):
         stash_blocked_changes(repo, task_id)
-    if switched_branch:
-        restore_default_branch(repo, expected_branch, name)
+    restore_default_branch_if_switched()
     final_issues = review_issues[-3:]
     final_error = "; ".join(final_issues)[:300] or "review_rejected"
     with _STATE_MEM_LOCK:

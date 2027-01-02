@@ -453,6 +453,185 @@ class TestRunnerHelpers(unittest.TestCase):
                     orig_lock,
                 )
 
+    def test_recover_restores_clean_task_branch_without_active_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/clean"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                            "branch_switch": {
+                                "branch": "feature/clean",
+                                "base_branch": "staging",
+                                "task_id": "crashed-task",
+                                "recorded_at": "2026-01-01T00:00:00Z",
+                            },
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertNotIn("branch_switch", state["projects"]["demo"])
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                self.assertNotIn("branch_switch", saved["projects"]["demo"])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_restores_clean_task_branch_with_active_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/clean"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": {
+                                "task_id": "clean-active",
+                                "title": "Clean Active",
+                                "branch": "feature/clean",
+                            },
+                            "last_status": "coding:clean-active",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertIsNone(state["projects"]["demo"]["active_task"])
+                self.assertEqual(
+                    state["projects"]["demo"]["last_status"], "recovered:clean-active"
+                )
+                patches = list(runner.LOGS_DIR.glob("demo-repo-interrupted-clean-active-*.patch"))
+                self.assertEqual(patches, [])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_stashes_dirty_active_task_branch_then_restores_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/dirty"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            (repo / "base.txt").write_text("dirty-wip\n", encoding="utf-8")
+            (repo / "untracked.txt").write_text("new-wip\n", encoding="utf-8")
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": {
+                                "task_id": "dirty-task",
+                                "title": "Dirty Task",
+                                "branch": "feature/dirty",
+                            },
+                            "last_status": "coding:dirty-task",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertFalse(runner.git_is_dirty(repo))
+                self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "v1\n")
+                patches = list(runner.LOGS_DIR.glob("demo-repo-interrupted-dirty-task-*.patch"))
+                self.assertEqual(len(patches), 1)
+                self.assertIsNotNone(runner.find_task_stash(repo, "dirty-task"))
+                self.assertIsNone(state["projects"]["demo"]["active_task"])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_dirty_without_active_task_warns_and_keeps_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/dirty-no-task"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            (repo / "base.txt").write_text("human-wip\n", encoding="utf-8")
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                with mock.patch.object(runner, "log") as log_mock:
+                    runner.recover_interrupted_state(
+                        projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                    )
+                self.assertEqual(runner.git_branch(repo), "feature/dirty-no-task")
+                self.assertTrue(runner.git_is_dirty(repo))
+                self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "human-wip\n")
+                logged = " ".join(str(call.args[0]) for call in log_mock.call_args_list)
+                self.assertIn("RECOVERY WARNING", logged)
+                self.assertIn("feature/dirty-no-task", logged)
+                self.assertIn("dirty", logged.lower())
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
     def test_prune_old_logs_preserves_core_and_recent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logs = pathlib.Path(tmp) / "logs"
@@ -2662,6 +2841,49 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(outcome2, "blocked")
         invoke.assert_not_called()
         self.assertIn("checkout boom", state2["projects"]["demo"]["blocked"][0]["issues"][0])
+
+    def test_startup_recovery_restores_task_branch_then_cycle_runs_without_wrong_branch_skip(self) -> None:
+        self._git("checkout", "-b", "feature/crash")
+        self._write_queue([{"task_id": "after-recovery", "title": "After recovery"}])
+        state = {
+            "projects": {
+                "demo": {
+                    "completed": [],
+                    "blocked": [],
+                    "active_task": None,
+                    "last_status": "idle",
+                    "branch_switch": {
+                        "branch": "feature/crash",
+                        "base_branch": "staging",
+                        "task_id": "crashed-task",
+                        "recorded_at": "2026-01-01T00:00:00Z",
+                    },
+                }
+            },
+            "daily_usage": {},
+            "idle_notified": False,
+        }
+        runner.recover_interrupted_state(
+            [self._proj()], self._cfg(), state, allow_dirty=False
+        )
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        self.assertNotIn("branch_switch", state["projects"]["demo"])
+
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: after recovery"}), "model"),
+            ]
+        )
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(
+            state["projects"]["demo"]["last_status"], "approved_no_push:after-recovery"
+        )
+        self.assertNotIn("wrong_branch", str(state["projects"]["demo"]["last_status"]))
 
     def test_coder_and_reviewer_failures_reset_queue_to_pending(self) -> None:
         self._write_queue([{"task_id": "coder-fail", "title": "Coder fail"}])
