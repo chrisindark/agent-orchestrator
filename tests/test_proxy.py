@@ -21,6 +21,8 @@ os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 # keys up to _20, so isolate every slot the pool can discover.
 for _pool_prefix in ("TOKENROUTER", "OPENROUTER", "GROQ"):
     os.environ.setdefault(f"{_pool_prefix}_API_KEYS", "")
+    # Isolate legacy fallback resolution from any per-provider spacing in .env.
+    os.environ[f"{_pool_prefix}_MIN_INTERVAL_SEC"] = ""
     for _idx in range(2, 21):
         os.environ.setdefault(f"{_pool_prefix}_API_KEY_{_idx}", "")
 
@@ -697,6 +699,284 @@ class _StreamRequest:
 
     async def body(self) -> bytes:
         return self._body
+
+
+@unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")
+class TestAdaptiveProviderRateLimits(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(proxy.app)
+        self.addCleanup(self.client.close)
+        self._state_snapshot = {
+            name: dict(state) for name, state in proxy.PROVIDER_ADAPTIVE_STATE.items()
+        }
+        self._provider_min_snapshot = dict(proxy.PROVIDER_MIN_INTERVAL_SEC)
+        self._provider_stats_snapshot = {
+            name: {
+                "total_requests": p["total_requests"],
+                "total_success": p["total_success"],
+                "total_429": p["total_429"],
+                "model_cooldowns": dict(p.get("model_cooldowns") or {}),
+            }
+            for name, p in proxy.provider_stats.items()
+        }
+        self.addCleanup(self._restore)
+        proxy.KEY_POOLS.clear()
+        proxy._KEY_CURSORS.clear()
+        for name in proxy.PROVIDERS:
+            proxy.PROVIDER_ADAPTIVE_STATE[name] = {
+                "current_interval_sec": None,
+                "consecutive_successes": 0,
+            }
+            proxy.provider_stats[name] = {
+                "total_requests": 0,
+                "total_success": 0,
+                "total_429": 0,
+                "model_cooldowns": {},
+            }
+
+    def _restore(self) -> None:
+        proxy.PROVIDER_ADAPTIVE_STATE.clear()
+        proxy.PROVIDER_ADAPTIVE_STATE.update(self._state_snapshot)
+        proxy.PROVIDER_MIN_INTERVAL_SEC.clear()
+        proxy.PROVIDER_MIN_INTERVAL_SEC.update(self._provider_min_snapshot)
+        proxy.KEY_POOLS.clear()
+        proxy._KEY_CURSORS.clear()
+        for name, snapshot in self._provider_stats_snapshot.items():
+            proxy.provider_stats[name] = {
+                "total_requests": snapshot["total_requests"],
+                "total_success": snapshot["total_success"],
+                "total_429": snapshot["total_429"],
+                "model_cooldowns": dict(snapshot["model_cooldowns"]),
+            }
+
+    def test_provider_interval_env_parsing(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENROUTER_MIN_INTERVAL_SEC": "3.5",
+                "GROQ_MIN_INTERVAL_SEC": "not-a-number",
+            },
+            clear=False,
+        ):
+            self.assertEqual(proxy._parse_float_env("OPENROUTER_MIN_INTERVAL_SEC"), 3.5)
+            self.assertIsNone(proxy._parse_float_env("GROQ_MIN_INTERVAL_SEC"))
+            self.assertIsNone(proxy._parse_float_env("TOKENROUTER_MISSING_INTERVAL_SEC"))
+
+    def test_legacy_min_interval_fallback(self) -> None:
+        with (
+            mock.patch.dict(
+                proxy.PROVIDER_MIN_INTERVAL_SEC,
+                {"tokenrouter": None, "openrouter": None, "groq": None},
+                clear=False,
+            ),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 15.0),
+        ):
+            for provider in ("tokenrouter", "openrouter", "groq"):
+                self.assertEqual(proxy.provider_base_interval_sec(provider), 15.0)
+                self.assertEqual(proxy.current_interval_sec(provider), 15.0)
+
+    def test_per_provider_override_with_legacy_fallback(self) -> None:
+        with (
+            mock.patch.dict(
+                proxy.PROVIDER_MIN_INTERVAL_SEC,
+                {"tokenrouter": 15.0, "openrouter": 3.0, "groq": None},
+                clear=False,
+            ),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 15.0),
+        ):
+            self.assertEqual(proxy.provider_base_interval_sec("tokenrouter"), 15.0)
+            self.assertEqual(proxy.provider_base_interval_sec("openrouter"), 3.0)
+            self.assertEqual(proxy.provider_base_interval_sec("groq"), 15.0)
+            self.assertEqual(proxy.current_interval_sec("openrouter"), 3.0)
+
+    def test_adaptive_increase_on_429_and_retry_after_ceiling(self) -> None:
+        with (
+            mock.patch.dict(
+                proxy.PROVIDER_MIN_INTERVAL_SEC, {"openrouter": 3.0}, clear=False
+            ),
+            mock.patch.object(proxy, "ADAPTIVE_INCREASE_STEP_SEC", 2.0),
+            mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 10.0),
+        ):
+            self.assertEqual(proxy.current_interval_sec("openrouter"), 3.0)
+            self.assertEqual(proxy.record_provider_rate_limit("openrouter"), 5.0)
+            self.assertEqual(proxy.record_provider_rate_limit("openrouter", "4"), 7.0)
+            # Numeric Retry-After larger than step wins, still bounded by ceiling.
+            self.assertEqual(proxy.record_provider_rate_limit("openrouter", "9"), 9.0)
+            self.assertEqual(proxy.record_provider_rate_limit("openrouter", "999"), 10.0)
+            self.assertEqual(proxy.current_interval_sec("openrouter"), 10.0)
+
+    def test_adaptive_decrease_after_success_streak_floor(self) -> None:
+        with (
+            mock.patch.dict(proxy.PROVIDER_MIN_INTERVAL_SEC, {"groq": 2.0}, clear=False),
+            mock.patch.object(proxy, "ADAPTIVE_SUCCESS_STREAK", 2),
+            mock.patch.object(proxy, "ADAPTIVE_DECREASE_FACTOR", 0.5),
+            mock.patch.object(proxy, "ADAPTIVE_INCREASE_STEP_SEC", 2.0),
+            mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 20.0),
+        ):
+            self.assertEqual(proxy.record_provider_rate_limit("groq", "8"), 8.0)
+            # First success only counts toward the streak; spacing is unchanged.
+            self.assertEqual(proxy.record_provider_success("groq"), 8.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 8.0)
+            # Second consecutive success halves spacing toward the floor.
+            self.assertEqual(proxy.record_provider_success("groq"), 4.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 4.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 4.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 2.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 2.0)
+            # Repeated streaks never relax below the configured floor.
+            self.assertEqual(proxy.record_provider_success("groq"), 2.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 2.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 2.0)
+            # 429 resets the success streak and tightens spacing again.
+            self.assertEqual(proxy.record_provider_rate_limit("groq"), 4.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 4.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 2.0)
+
+    def test_provider_spacing_is_isolated_across_providers(self) -> None:
+        with (
+            mock.patch.dict(
+                proxy.PROVIDER_MIN_INTERVAL_SEC,
+                {"tokenrouter": 15.0, "openrouter": 3.0, "groq": 2.0},
+                clear=False,
+            ),
+            mock.patch.object(proxy, "ADAPTIVE_INCREASE_STEP_SEC", 5.0),
+            mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 60.0),
+        ):
+            self.assertEqual(proxy.record_provider_rate_limit("tokenrouter", "20"), 20.0)
+            self.assertEqual(proxy.current_interval_sec("tokenrouter"), 20.0)
+            self.assertEqual(proxy.current_interval_sec("openrouter"), 3.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 2.0)
+
+    def test_zero_base_disables_spacing_and_adaptation(self) -> None:
+        with (
+            mock.patch.dict(proxy.PROVIDER_MIN_INTERVAL_SEC, {"groq": 0.0}, clear=False),
+            mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 60.0),
+        ):
+            self.assertEqual(proxy.record_provider_rate_limit("groq", "30"), 0.0)
+            self.assertEqual(proxy.current_interval_sec("groq"), 0.0)
+            self.assertEqual(proxy.record_provider_success("groq"), 0.0)
+
+    def test_request_spacing_uses_provider_interval_with_mocked_time_and_sleep(self) -> None:
+        ok = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-adaptive",
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            },
+        )
+        fake_time = mock.Mock()
+        fake_time.monotonic.return_value = 1000.0
+        sleep = mock.AsyncMock()
+
+        async def scenario() -> None:
+            with (
+                mock.patch.dict(
+                    proxy.PROVIDER_MIN_INTERVAL_SEC,
+                    {"tokenrouter": 15.0, "openrouter": 3.0, "groq": 2.0},
+                    clear=False,
+                ),
+                mock.patch.object(proxy, "time", fake_time),
+                mock.patch.object(proxy, "ENFORCE_FREE_ONLY", True),
+                mock.patch.object(proxy, "ADAPTIVE_SUCCESS_STREAK", 3),
+                mock.patch.object(
+                    proxy.client, "request", new=mock.AsyncMock(return_value=ok)
+                ),
+                mock.patch.object(proxy.asyncio, "sleep", new=sleep),
+            ):
+                req = _StreamRequest(stream=False)
+                first = await proxy._forward_to_provider(
+                    "openrouter", "chat/completions", req
+                )
+                self.assertEqual(first.status_code, 200)
+                sleep.assert_not_awaited()
+                second = await proxy._forward_to_provider(
+                    "openrouter", "chat/completions", req
+                )
+                self.assertEqual(second.status_code, 200)
+                sleep.assert_awaited_once_with(3.0)
+
+        asyncio.run(scenario())
+
+    def test_request_429_increases_only_that_provider_interval(self) -> None:
+        upstream_429 = httpx.Response(
+            429,
+            headers={"retry-after": "4"},
+            json={"error": {"message": "rate limited"}},
+        )
+        fake_time = mock.Mock()
+        fake_time.monotonic.return_value = 5000.0
+
+        async def scenario() -> None:
+            with (
+                mock.patch.dict(
+                    proxy.PROVIDER_MIN_INTERVAL_SEC,
+                    {"tokenrouter": 2.0, "openrouter": 1.0, "groq": 1.0},
+                    clear=False,
+                ),
+                mock.patch.object(proxy, "time", fake_time),
+                mock.patch.object(proxy, "MAX_ATTEMPTS", 1),
+                mock.patch.object(proxy, "ENFORCE_FREE_ONLY", True),
+                mock.patch.object(proxy, "ADAPTIVE_INCREASE_STEP_SEC", 2.0),
+                mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 10.0),
+                mock.patch.object(
+                    proxy.client,
+                    "request",
+                    new=mock.AsyncMock(return_value=upstream_429),
+                ),
+                mock.patch.object(proxy.asyncio, "sleep", new=mock.AsyncMock()),
+            ):
+                resp = await proxy._forward_to_provider(
+                    "tokenrouter", "chat/completions", _StreamRequest(stream=False)
+                )
+                self.assertEqual(resp.status_code, 503)
+                self.assertEqual(proxy.current_interval_sec("tokenrouter"), 4.0)
+                self.assertEqual(proxy.current_interval_sec("openrouter"), 1.0)
+                self.assertEqual(proxy.current_interval_sec("groq"), 1.0)
+
+        asyncio.run(scenario())
+
+    def test_health_exposes_effective_intervals_and_keeps_legacy_fields(self) -> None:
+        with (
+            mock.patch.dict(
+                proxy.PROVIDER_MIN_INTERVAL_SEC,
+                {"tokenrouter": 15.0, "openrouter": 3.0, "groq": 2.0},
+                clear=False,
+            ),
+            mock.patch.object(proxy, "MIN_INTERVAL_SEC", 15.0),
+            mock.patch.object(proxy, "ADAPTIVE_INCREASE_STEP_SEC", 2.0),
+            mock.patch.object(proxy, "ADAPTIVE_MAX_INTERVAL_SEC", 60.0),
+        ):
+            proxy.record_provider_rate_limit("groq", "5")
+            health = self.client.get("/health").json()
+        self.assertEqual(health["min_interval_sec"], 15.0)
+        self.assertEqual(
+            health["provider_min_interval_sec"],
+            {"tokenrouter": 15.0, "openrouter": 3.0, "groq": 2.0},
+        )
+        self.assertEqual(
+            health["provider_current_interval_sec"],
+            {"tokenrouter": 15.0, "openrouter": 3.0, "groq": 5.0},
+        )
+        tr = health["providers"]["tokenrouter"]
+        self.assertEqual(tr["min_interval_sec"], 15.0)
+        self.assertEqual(tr["current_interval_sec"], 15.0)
+        self.assertEqual(tr["max_interval_sec"], 60.0)
+        self.assertEqual(tr["consecutive_successes"], 0)
+        self.assertEqual(health["providers"]["openrouter"]["current_interval_sec"], 3.0)
+        self.assertEqual(health["providers"]["groq"]["current_interval_sec"], 5.0)
+        for field in (
+            "configured",
+            "key_count",
+            "keys",
+            "upstream",
+            "fail_fast_429",
+            "cooldown_remaining_sec",
+            "model_cooldowns",
+            "total_requests",
+            "total_success",
+            "total_429",
+        ):
+            self.assertIn(field, tr)
 
 
 @unittest.skipIf(proxy is None, f"proxy dependencies unavailable: {PROXY_IMPORT_ERROR}")

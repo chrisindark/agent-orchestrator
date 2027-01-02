@@ -6,7 +6,9 @@ Features:
   account its own asyncio.Lock, spacing, and 429 cooldown, so N accounts allow
   up to N concurrent upstream calls (one per rate-limit bucket); a single key
   preserves the original fully serialized behavior
-- Minimum inter-request spacing (MIN_INTERVAL_SEC) per key reduces 429 bursts
+- Per-provider adaptive minimum inter-request spacing: <PREFIX>_MIN_INTERVAL_SEC
+  overrides MIN_INTERVAL_SEC (legacy fallback) per key; spacing relaxes after
+  consecutive successes and tightens on 429/Retry-After (bounded floor/ceiling)
 - Infinite (or capped) exponential backoff + jitter honoring Retry-After
 - Fails fast on non-retryable client/auth errors (400, 401, 403, 404, 422)
 - Optional ENFORCE_FREE_ONLY=1 guard refuses non-"-free" model IDs
@@ -69,8 +71,30 @@ def _configured_keys(provider: str, pcfg: dict[str, Any]) -> list[str]:
         if extra and extra not in keys:
             keys.append(extra)
     return keys
+def _parse_float_env(name: str) -> float | None:
+    """Parse a non-negative float env var; empty/invalid values mean unset."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
 PROVIDER_COOLDOWN_SEC = float(os.getenv("PROVIDER_COOLDOWN_SEC", "300.0"))
+# Legacy/global fallback spacing. Per-provider <PREFIX>_MIN_INTERVAL_SEC values
+# override it when set; the configured value is also the adaptive floor.
 MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "2.0"))
+PROVIDER_MIN_INTERVAL_SEC: dict[str, float | None] = {
+    provider: _parse_float_env(f"{prefix}_MIN_INTERVAL_SEC")
+    for provider, prefix in PROVIDER_ENV_PREFIX.items()
+}
+# Adaptive spacing (AIMD): relax after consecutive successes, tighten on 429.
+ADAPTIVE_SUCCESS_STREAK = int(os.getenv("ADAPTIVE_SUCCESS_STREAK", "3"))
+ADAPTIVE_DECREASE_FACTOR = float(os.getenv("ADAPTIVE_DECREASE_FACTOR", "0.8"))
+ADAPTIVE_INCREASE_STEP_SEC = float(os.getenv("ADAPTIVE_INCREASE_STEP_SEC", "2.0"))
+ADAPTIVE_MAX_INTERVAL_SEC = float(os.getenv("ADAPTIVE_MAX_INTERVAL_SEC", "60.0"))
 MAX_WAIT_SEC = float(os.getenv("MAX_WAIT_SEC", "35.0"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "0"))  # 0 = keep retrying transient errors
 BACKOFF_BASE_SEC = float(os.getenv("BACKOFF_BASE_SEC", "2.0"))
@@ -109,6 +133,102 @@ provider_stats: dict[str, dict[str, Any]] = {
     name: {"total_requests": 0, "total_success": 0, "total_429": 0, "model_cooldowns": {}}
     for name in PROVIDERS
 }
+
+# Per-provider adaptive spacing state. ``current_interval_sec`` is None until
+# adaptation moves away from the configured base/floor; spacing state is per
+# provider so TokenRouter throttling never slows OpenRouter/Groq.
+PROVIDER_ADAPTIVE_STATE: dict[str, dict[str, Any]] = {
+    name: {"current_interval_sec": None, "consecutive_successes": 0}
+    for name in PROVIDERS
+}
+
+
+def _interval_state(provider: str) -> dict[str, Any]:
+    state = PROVIDER_ADAPTIVE_STATE.get(provider)
+    if state is None:
+        state = {"current_interval_sec": None, "consecutive_successes": 0}
+        PROVIDER_ADAPTIVE_STATE[provider] = state
+    return state
+
+
+def provider_base_interval_sec(provider: str) -> float:
+    """Configured base/floor spacing for a provider (override, else legacy)."""
+    override = PROVIDER_MIN_INTERVAL_SEC.get(provider)
+    base = override if override is not None else MIN_INTERVAL_SEC
+    try:
+        return max(0.0, float(base))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def provider_max_interval_sec(provider: str) -> float:
+    """Upper ceiling for adaptive spacing (never below the provider floor)."""
+    base = provider_base_interval_sec(provider)
+    try:
+        ceiling = max(0.0, float(ADAPTIVE_MAX_INTERVAL_SEC))
+    except (TypeError, ValueError):
+        ceiling = base
+    return max(base, ceiling)
+
+
+def current_interval_sec(provider: str) -> float:
+    """Effective spacing currently applied to this provider's requests."""
+    base = provider_base_interval_sec(provider)
+    if base <= 0.0:
+        return 0.0
+    ceiling = provider_max_interval_sec(provider)
+    value = _interval_state(provider).get("current_interval_sec")
+    if value is None:
+        return base
+    try:
+        current = float(value)
+    except (TypeError, ValueError):
+        return base
+    return max(base, min(ceiling, current))
+
+
+def record_provider_success(provider: str) -> float:
+    """Multiplicatively relax spacing after consecutive provider successes."""
+    base = provider_base_interval_sec(provider)
+    state = _interval_state(provider)
+    if base <= 0.0:
+        state["current_interval_sec"] = None
+        state["consecutive_successes"] = 0
+        return 0.0
+    streak = int(state.get("consecutive_successes") or 0) + 1
+    threshold = max(1, int(ADAPTIVE_SUCCESS_STREAK))
+    current = current_interval_sec(provider)
+    if streak >= threshold:
+        streak = 0
+        factor = max(0.0, min(1.0, float(ADAPTIVE_DECREASE_FACTOR)))
+        current = max(base, current * factor)
+        state["current_interval_sec"] = current
+    state["consecutive_successes"] = streak
+    return current
+
+
+def record_provider_rate_limit(provider: str, retry_after: str | None = None) -> float:
+    """Additively tighten spacing on 429 (honoring Retry-After), bounded."""
+    base = provider_base_interval_sec(provider)
+    state = _interval_state(provider)
+    state["consecutive_successes"] = 0
+    if base <= 0.0:
+        state["current_interval_sec"] = None
+        return 0.0
+    ceiling = provider_max_interval_sec(provider)
+    current = current_interval_sec(provider)
+    step = max(0.0, float(ADAPTIVE_INCREASE_STEP_SEC))
+    updated = min(ceiling, current + step)
+    if retry_after:
+        try:
+            hint: float | None = max(1.0, float(retry_after))
+        except ValueError:
+            hint = None
+        if hint is not None:
+            updated = max(updated, min(ceiling, hint))
+    updated = max(base, min(ceiling, updated))
+    state["current_interval_sec"] = updated
+    return updated
 
 # Per-account key pool state: one asyncio.Lock + spacing/cooldown/counters per
 # key. A single-key pool behaves exactly like the old global lock; a multi-key
@@ -698,6 +818,12 @@ async def health():
             "keys": keys_health,
             "upstream": pcfg["upstream"],
             "fail_fast_429": pcfg["fail_fast_429"],
+            "min_interval_sec": round(provider_base_interval_sec(name), 3),
+            "current_interval_sec": round(current_interval_sec(name), 3),
+            "max_interval_sec": round(provider_max_interval_sec(name), 3),
+            "consecutive_successes": int(
+                _interval_state(name).get("consecutive_successes") or 0
+            ),
             "cooldown_remaining_sec": round(_provider_cooldown_remaining(pstats), 1),
             "model_cooldowns": model_cooldowns,
             "total_requests": pstats["total_requests"],
@@ -709,6 +835,16 @@ async def health():
             "ok": True,
             "upstream": TOKENROUTER_UPSTREAM_BASE,
             "min_interval_sec": MIN_INTERVAL_SEC,
+            "provider_min_interval_sec": {
+                name: round(provider_base_interval_sec(name), 3) for name in PROVIDERS
+            },
+            "provider_current_interval_sec": {
+                name: round(current_interval_sec(name), 3) for name in PROVIDERS
+            },
+            "adaptive_success_streak": ADAPTIVE_SUCCESS_STREAK,
+            "adaptive_decrease_factor": ADAPTIVE_DECREASE_FACTOR,
+            "adaptive_increase_step_sec": ADAPTIVE_INCREASE_STEP_SEC,
+            "adaptive_max_interval_sec": ADAPTIVE_MAX_INTERVAL_SEC,
             "max_wait_sec": MAX_WAIT_SEC,
             "max_attempts": MAX_ATTEMPTS,
             "backoff_base_sec": BACKOFF_BASE_SEC,
@@ -834,9 +970,10 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 stats["in_flight"] += 1
                 ks["requests"] += 1
                 headers["Authorization"] = f"Bearer {ks['key']}"
+                interval = current_interval_sec(provider)
                 elapsed = time.monotonic() - ks["last_request_at"]
-                if elapsed < MIN_INTERVAL_SEC:
-                    await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
+                if elapsed < interval:
+                    await asyncio.sleep(interval - elapsed)
                 ks["last_request_at"] = time.monotonic()
                 print(
                     f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
@@ -858,6 +995,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             ks["success"] += 1
                             stats["consecutive_retries"] = 0
                             stats["last_error"] = None
+                            record_provider_success(provider)
                         else:
                             err_body = await resp.aread()
                             stats["last_error"] = err_body[:300].decode("utf-8", errors="replace")
@@ -938,6 +1076,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                         pstats["total_429"] += 1
                         attempt_had_429 = True
                         ks["rate_limited"] += 1
+                        record_provider_rate_limit(provider, retry_after)
                         if pcfg["fail_fast_429"]:
                             exhausted = fail_fast_429_response(
                                 provider,
@@ -967,6 +1106,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                             ks["success"] += 1
                             stats["consecutive_retries"] = 0
                             stats["last_error"] = None
+                            record_provider_success(provider)
                             parsed_usage: dict[str, int] | None = None
                             parsed_keys: list[str] | None = None
                             if "json" in resp.headers.get("content-type", "").lower():
@@ -1000,6 +1140,7 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                         pstats["total_429"] += 1
                         attempt_had_429 = True
                         ks["rate_limited"] += 1
+                        record_provider_rate_limit(provider, retry_after)
                         if pcfg["fail_fast_429"]:
                             exhausted = fail_fast_429_response(
                                 provider,
