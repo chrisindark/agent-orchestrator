@@ -2915,6 +2915,190 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self.assertEqual(queued2[0]["status"], "pending")
         self.assertEqual(queued2[0]["last_error"], "reviewer_failed")
 
+    def _assert_unhandled_cycle_cleanup(
+        self, state: dict[str, object], task_id: str, error_substr: str
+    ) -> None:
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate.get("active_task"))
+        self.assertNotIn("branch_switch", pstate)
+        self.assertIn("unhandled_error", str(pstate.get("last_status")))
+        self.assertIn(error_substr, str(pstate.get("last_error")))
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        self.assertFalse(runner.git_is_dirty(self.repo))
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertIn(error_substr, queued[0]["last_error"])
+        self.assertNotEqual(runner.git_branch(self.repo), "feature/err-task")
+        history_lines = runner.HISTORY_PATH.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(history_lines)
+        entry = json.loads(history_lines[-1])
+        self.assertEqual(entry["project"], "demo")
+        self.assertEqual(entry["task_id"], task_id)
+        self.assertEqual(entry["outcome"], "retry_later")
+        self.assertIn(error_substr, entry["error"])
+        saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+        saved_pstate = saved["projects"]["demo"]
+        self.assertIsNone(saved_pstate.get("active_task"))
+        self.assertIn("unhandled_error", str(saved_pstate.get("last_status")))
+        self.assertIn(error_substr, str(saved_pstate.get("last_error")))
+
+    def test_unhandled_coder_exception_cleans_queue_repo_branch_and_state(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-coder",
+                    "title": "Coder crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+            raise RuntimeError("coder exploded")
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-coder", "coder exploded")
+        self.assertEqual(runner.git_is_dirty(self.repo), False)
+
+    def test_unhandled_test_gate_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-gate",
+                    "title": "Gate crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+            return True, "", "model"
+
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+            if isinstance(cmd, str):
+                raise RuntimeError("gate exploded")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        with (
+            mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd="true"), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-gate", "gate exploded")
+
+    def test_unhandled_reviewer_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-reviewer",
+                    "title": "Reviewer crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            if agent == "ao-coder":
+                (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return True, "", "model"
+            raise RuntimeError("reviewer exploded")
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-reviewer", "reviewer exploded")
+
+    def test_unhandled_git_guard_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-guard",
+                    "title": "Guard crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: guard"})
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            if agent == "ao-coder":
+                (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return True, "", "model"
+            return True, approved, "model"
+
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                raise RuntimeError("guard exploded")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        with (
+            mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-guard", "guard exploded")
+
+    def test_unhandled_step_log_write_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-step-log",
+                    "title": "Step log crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+        orig_run_cmd = runner.run_cmd
+        orig_write_text = pathlib.Path.write_text
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+            if cmd and str(cmd[0]) == str(runner.OPENCODE_BIN):
+                (pathlib.Path(cwd) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "done\n", "")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+
+        def fake_write_text(self_path, data, *args, **kwargs):
+            if self_path.name == "demo-repo-coder-err-step-log-r1.log":
+                raise RuntimeError("step log exploded")
+            return orig_write_text(self_path, data, *args, **kwargs)
+
+        cfg = self._cfg(
+            primary_model="tokenrouter-local/demo-free",
+            max_opencode_free_calls_per_day=30,
+        )
+        with (
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(pathlib.Path, "write_text", fake_write_text),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), cfg, state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-step-log", "step log exploded")
+
     def test_architecture_tier_threaded_to_invocations_and_pauses_on_failure(self) -> None:
         self._write_queue(
             [{"task_id": "arch-task", "title": "Refactor core", "tier": "architecture"}]
@@ -4379,6 +4563,127 @@ class TestParallelRepoWorkers(unittest.TestCase):
         self.assertEqual(max_active, 1)
         self.assertEqual(order, ["task-1", "task-2", "task-3"])
         self.assertEqual(outcomes, ["done", "done", "done"])
+
+    def test_repo_worker_restarts_after_fatal_exception_with_backoff(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+            "worker_restart_max_backoff_sec": 0.04,
+            "worker_max_restarts": 3,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        coordinator = runner.RunCoordinator(["demo"], max_concurrency=1)
+        delays: list[float] = []
+
+        def fake_wait(delay: float) -> bool:
+            delays.append(delay)
+            return False
+
+        def fake_loop(proj, cfg, state, **kwargs):
+            if fake_loop.calls == 0:
+                fake_loop.calls += 1
+                raise RuntimeError("worker crashed once")
+            fake_loop.calls += 1
+            return ["done"]
+
+        fake_loop.calls = 0
+        with (
+            mock.patch.object(runner, "_run_repo_worker_loop", side_effect=fake_loop),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            outcomes = runner.run_repo_worker(
+                proj,
+                cfg,
+                state,
+                coordinator=coordinator,
+                guard_paths=[self.tmp],
+                watch_queues=False,
+            )
+        self.assertEqual(outcomes, ["done"])
+        self.assertEqual(fake_loop.calls, 2)
+        self.assertEqual(delays, [0.01])
+
+    def test_repo_worker_bounded_backoff_then_propagates_fatal_error(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+            "worker_restart_max_backoff_sec": 0.025,
+            "worker_max_restarts": 2,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        delays: list[float] = []
+
+        def fake_wait(delay: float) -> bool:
+            delays.append(delay)
+            return False
+
+        with (
+            mock.patch.object(
+                runner, "_run_repo_worker_loop", side_effect=RuntimeError("persistent crash")
+            ),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner.run_repo_worker(
+                    proj,
+                    cfg,
+                    state,
+                    guard_paths=[self.tmp],
+                    watch_queues=False,
+                )
+        self.assertEqual(delays, [0.01, 0.02])
+
+    def test_worker_stop_during_backoff_exits_cleanly(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+
+        def fake_wait(delay: float) -> bool:
+            return True
+
+        with (
+            mock.patch.object(runner, "_run_repo_worker_loop", side_effect=RuntimeError("crash")),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            outcomes = runner.run_repo_worker(
+                proj,
+                cfg,
+                state,
+                guard_paths=[self.tmp],
+                watch_queues=False,
+            )
+        self.assertEqual(outcomes, [])
+
+    def test_parallel_worker_fatal_error_exits_runner_nonzero_for_watchdog(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha"), self._project("beta")],
+            max_parallel_repos=2,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(
+                runner, "run_repo_worker", side_effect=RuntimeError("worker thread died")
+            ),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 1)
 
     def test_stop_wakes_all_idle_workers_concurrently(self) -> None:
         cfg = {

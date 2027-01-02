@@ -86,6 +86,9 @@ _QUEUE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
 _FALLBACK_POLL_SEC = 1.0
 _STOP_POLL_SEC = 0.25
+_WORKER_RESTART_INITIAL_BACKOFF_SEC = 0.5
+_WORKER_RESTART_MAX_BACKOFF_SEC = 30.0
+_WORKER_MAX_RESTARTS = 3
 EXIT_MAX_TASKS = 10
 _LAST_LOGGED_SKIP: dict[str, str] = {}
 
@@ -133,6 +136,16 @@ def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
         return default if value is None else int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _cfg_float(cfg: dict[str, Any], key: str, default: float) -> float:
+    value = cfg.get(key)
+    if value is None or value == "":
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def resolve_max_parallel_repos(
@@ -2819,12 +2832,16 @@ def stash_worktree_changes(repo: pathlib.Path, task_id: str, prefix: str = "bloc
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     name = f"{repo.name}-{prefix}-{task_id}-{stamp}.patch" if prefix != "blocked" else f"{repo.name}-blocked-{task_id}.patch"
     patch_file = LOGS_DIR / name
-    diff = run_cmd(["git", "diff"], repo, 30).stdout
-    if diff:
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        patch_file.write_text(diff, encoding="utf-8")
+    patch_note = f"patch saved at {patch_file.name}"
+    try:
+        diff = run_cmd(["git", "diff"], repo, 30).stdout
+        if diff:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            patch_file.write_text(diff, encoding="utf-8")
+    except Exception as exc:
+        patch_note = f"patch save failed: {type(exc).__name__}: {exc}"
     r = run_cmd(["git", "stash", "push", "-u", "-m", f"ao-{prefix}-{task_id}"], repo, 30)
-    log(f"[{repo.name}] stashed {prefix} changes for {task_id} (rc={r.returncode}); patch saved at {patch_file.name}")
+    log(f"[{repo.name}] stashed {prefix} changes for {task_id} (rc={r.returncode}); {patch_note}")
 
 
 def stash_blocked_changes(repo: pathlib.Path, task_id: str) -> None:
@@ -3018,6 +3035,146 @@ def recover_interrupted_state(
         save_state(state)
 
 
+def _cleanup_failed_cycle(
+    proj: dict[str, Any],
+    state: dict[str, Any],
+    cycle_ctx: dict[str, Any],
+    exc: BaseException,
+    allow_dirty: bool,
+) -> None:
+    """Best-effort cleanup after an unhandled exception inside a project cycle.
+
+    Every step is isolated so one cleanup failure (for example a read-only
+    logs directory) still lets the remaining steps restore a safe state.
+    """
+    name = proj["name"]
+    repo = pathlib.Path(proj["path"])
+    expected_branch = proj.get("branch", "staging")
+    task_id = str(
+        cycle_ctx.get("task_id")
+        or cycle_ctx.get("history_task_id")
+        or cycle_ctx.get("queue_task_id")
+        or ""
+    )
+
+    def _safe_log(message: str) -> None:
+        try:
+            log(message)
+        except Exception:
+            pass
+
+    error_text = f"unhandled_exception: {type(exc).__name__}: {exc}"
+    _safe_log(f"[{name}] UNHANDLED ERROR during task '{task_id or '?'}': {type(exc).__name__}: {exc}")
+
+    pstate_ctx = cycle_ctx.get("pstate")
+    has_task_context = bool(
+        cycle_ctx.get("claimed")
+        or cycle_ctx.get("active_task_set")
+        or (isinstance(pstate_ctx, dict) and pstate_ctx.get("active_task"))
+    )
+
+    if repo.exists():
+        try:
+            dirty = git_is_dirty(repo)
+            started_dirty = bool(cycle_ctx.get("started_dirty"))
+            if dirty and (not allow_dirty or not started_dirty):
+                stash_worktree_changes(repo, task_id or "task", prefix="interrupted")
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to stash dirty worktree for "
+                f"'{task_id or '?'}': {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+        try:
+            current_branch = git_branch(repo)
+            if current_branch != expected_branch and is_recoverable_task_branch(
+                current_branch, expected_branch
+            ):
+                restore_default_branch(repo, expected_branch, name)
+            if git_branch(repo) == expected_branch:
+                pstate_for_marker = cycle_ctx.get("pstate")
+                if isinstance(pstate_for_marker, dict):
+                    with _STATE_MEM_LOCK:
+                        cycle_ctx["branch_marker_cleared"] = (
+                            pstate_for_marker.pop("branch_switch", None) is not None
+                        )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to restore default branch "
+                f"'{expected_branch}': {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+    qpath = cycle_ctx.get("qpath")
+    queue_task_id = cycle_ctx.get("queue_task_id")
+    if (
+        has_task_context
+        and isinstance(qpath, pathlib.Path)
+        and queue_task_id
+        and cycle_ctx.get("claimed")
+    ):
+        try:
+            update_queue_item_status(
+                qpath,
+                str(queue_task_id),
+                proj,
+                "pending",
+                {
+                    "last_error": error_text[:300],
+                    "branch": cycle_ctx.get("target_branch") or expected_branch,
+                },
+            )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to reset queue task "
+                f"'{queue_task_id}' to pending: {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+    pstate = cycle_ctx.get("pstate")
+    if has_task_context and isinstance(pstate, dict):
+        with _STATE_MEM_LOCK:
+            pstate["active_task"] = None
+            pstate["last_status"] = (
+                f"unhandled_error:{task_id}" if task_id else "unhandled_error"
+            )
+            pstate["last_error"] = error_text[:500]
+        try:
+            save_state(state, project_name=name)
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to save state after unhandled error: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+        try:
+            append_run_history(
+                {
+                    "timestamp": now_iso(),
+                    "project": name,
+                    "task_id": task_id,
+                    "source": str(cycle_ctx.get("history_source") or "roadmap"),
+                    "branch": str(
+                        cycle_ctx.get("target_branch")
+                        or cycle_ctx.get("history_branch")
+                        or expected_branch
+                    ),
+                    "outcome": "retry_later",
+                    "rounds": int(cycle_ctx.get("history_rounds") or 0),
+                    "duration_sec": round(
+                        time.monotonic() - float(cycle_ctx.get("cycle_start") or time.monotonic()),
+                        3,
+                    ),
+                    "models_used": list(cycle_ctx.get("history_models") or []),
+                    "error": error_text[:500],
+                    "commit_msg": "",
+                    "pushed": False,
+                }
+            )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to append history after unhandled error: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+
 def run_project_cycle(
     proj: dict[str, Any],
     cfg: dict[str, Any],
@@ -3027,17 +3184,71 @@ def run_project_cycle(
     allow_dirty: bool,
     force_orchestrator: bool = False,
 ) -> str:
+    """Run one project cycle, cleaning up state/repo if it fails unexpectedly."""
+    cycle_ctx: dict[str, Any] = {
+        "pstate": None,
+        "qpath": None,
+        "queue_task_id": None,
+        "claimed": False,
+        "active_task_set": False,
+        "task_id": "",
+        "target_branch": "",
+        "switched_branch": False,
+        "started_dirty": False,
+        "history_source": "roadmap",
+        "history_branch": proj.get("branch", "staging"),
+        "history_rounds": 0,
+        "history_models": [],
+        "cycle_start": time.monotonic(),
+    }
+    try:
+        return _run_project_cycle_impl(
+            proj,
+            cfg,
+            state,
+            dry_run,
+            no_push,
+            allow_dirty,
+            force_orchestrator,
+            cycle_ctx,
+        )
+    except Exception as exc:
+        try:
+            _cleanup_failed_cycle(proj, state, cycle_ctx, exc, allow_dirty)
+        except Exception as cleanup_exc:
+            try:
+                log(
+                    f"[{proj.get('name', '?')}] CLEANUP ERROR: "
+                    f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
+            except Exception:
+                pass
+        return "error"
+
+
+def _run_project_cycle_impl(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    dry_run: bool,
+    no_push: bool,
+    allow_dirty: bool,
+    force_orchestrator: bool,
+    cycle_ctx: dict[str, Any],
+) -> str:
     name = proj["name"]
     repo = pathlib.Path(proj["path"])
     expected_branch = proj.get("branch", "staging")
     pstate = _get_project_state(state, name)
+    cycle_ctx["pstate"] = pstate
 
-    cycle_start = time.monotonic()
+    cycle_start = float(cycle_ctx.get("cycle_start") or time.monotonic())
+    cycle_ctx["cycle_start"] = cycle_start
     history_task_id = ""
     history_source = "roadmap"
     history_branch = expected_branch
     history_rounds = 0
-    history_models: list[str] = []
+    history_models = cycle_ctx.setdefault("history_models", [])
 
     def remember_history_model(model: Any) -> None:
         if isinstance(model, str) and model and model not in history_models:
@@ -3064,6 +3275,11 @@ def run_project_cycle(
             "commit_msg": commit_msg,
             "pushed": pushed,
         }
+        cycle_ctx["history_task_id"] = history_task_id
+        cycle_ctx["history_source"] = history_source
+        cycle_ctx["history_branch"] = history_branch
+        cycle_ctx["history_rounds"] = history_rounds
+        cycle_ctx["last_history_outcome"] = outcome
         try:
             append_run_history(entry)
         except Exception as exc:
@@ -3090,7 +3306,9 @@ def run_project_cycle(
             log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
         return "skip"
 
-    if not allow_dirty and git_is_dirty(repo):
+    dirty_at_start = git_is_dirty(repo)
+    cycle_ctx["started_dirty"] = dirty_at_start
+    if not allow_dirty and dirty_at_start:
         status = "dirty_worktree"
         if not dry_run:
             if _record_skip_status(pstate, name, status):
@@ -3105,7 +3323,12 @@ def run_project_cycle(
             pstate["last_run"] = now_iso()
 
     qpath = resolve_queue_path(proj, cfg)
+    cycle_ctx["qpath"] = qpath
     queued = pop_next_queued_task(qpath, proj, pstate, claim=not dry_run)
+    if queued and not dry_run and queued[1].get("status") == "in_progress":
+        cycle_ctx["claimed"] = True
+        cycle_ctx["queue_task_id"] = str(queued[1].get("task_id") or "")
+        cycle_ctx["task_id"] = slugify_task_id(cycle_ctx["queue_task_id"] or "task")
     queue_only = is_queue_only(proj, cfg)
 
     if dry_run:
@@ -3176,6 +3399,9 @@ def run_project_cycle(
         queue_task_id = str(plan.get("task_id") or "")
         source = "queue"
         history_source = "queue"
+        cycle_ctx["queue_task_id"] = queue_task_id
+        cycle_ctx["history_source"] = "queue"
+        cycle_ctx["task_id"] = slugify_task_id(queue_task_id or "task")
         queued_marker = plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
         if queued_marker is not None:
             due, due_raw = push_pending_is_due(queued_marker)
@@ -3260,6 +3486,7 @@ def run_project_cycle(
         plan = state_pending_plan
         source = "push_pending"
         history_source = source
+        cycle_ctx["history_source"] = "push_pending"
         log(
             f"[{name}] RETRYING PUSH task '{plan['task_id']}' on branch "
             f"'{plan.get('branch') or expected_branch}' without invoking ao-coder"
@@ -3282,6 +3509,10 @@ def run_project_cycle(
             base_branch = marker_base
     history_task_id = task_id
     history_branch = target_branch
+    cycle_ctx["task_id"] = task_id
+    cycle_ctx["history_task_id"] = task_id
+    cycle_ctx["history_branch"] = target_branch
+    cycle_ctx["target_branch"] = target_branch
     switched_branch = False
 
     valid_br, br_err = validate_task_branch(target_branch, expected_branch)
@@ -3330,6 +3561,7 @@ def run_project_cycle(
             save_state(state, project_name=name)
             record_history("blocked", error=co_err)
             return "blocked"
+        cycle_ctx["switched_branch"] = bool(switched_branch)
         log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
 
     max_rounds = max(1, _cfg_int(cfg, "max_review_rounds", 3))
@@ -3358,6 +3590,7 @@ def run_project_cycle(
         pstate["last_status"] = (
             f"push_pending_retry:{task_id}" if push_pending_marker is not None else f"coding:{task_id}"
         )
+        cycle_ctx["active_task_set"] = True
     save_state(state, project_name=name)
 
     def restore_default_branch_if_switched() -> None:
@@ -3909,6 +4142,7 @@ def run_project_cycle(
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
         history_rounds = rnd
+        cycle_ctx["history_rounds"] = rnd
         with _STATE_MEM_LOCK:
             active_task = pstate.get("active_task")
             if isinstance(active_task, dict):
@@ -4257,6 +4491,7 @@ class RunCoordinator:
         self._limit_reached = False
         self._dispatch_stopped = False
         self._statuses: dict[str, str] = {name: "starting" for name in self.project_names}
+        self._worker_failures: list[str] = []
 
     @property
     def tasks_processed(self) -> int:
@@ -4267,6 +4502,19 @@ class RunCoordinator:
     def limit_reached(self) -> bool:
         with self._cond:
             return self._limit_reached
+
+    @property
+    def worker_failures(self) -> list[str]:
+        with self._cond:
+            return list(self._worker_failures)
+
+    def report_worker_failure(self, name: str, detail: str) -> None:
+        with self._cond:
+            self._worker_failures.append(f"{name}: {detail}")
+            self._statuses[name] = "failed"
+            self._dispatch_stopped = True
+            self.stop_event.set()
+            self._cond.notify_all()
 
     def should_stop(self) -> bool:
         return self.stop_event.is_set() or stop_requested() or self.limit_reached
@@ -4352,6 +4600,19 @@ class RunCoordinator:
         return True
 
 
+def _worker_wait_or_stop(delay_sec: float) -> bool:
+    """Sleep up to delay_sec for worker restart backoff, returning True on stop."""
+    deadline = time.monotonic() + max(0.0, float(delay_sec))
+    while True:
+        if stop_requested():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _STOP_EVENT.wait(timeout=min(remaining, 0.2)):
+            return True
+
+
 def run_repo_worker(
     proj: dict[str, Any],
     cfg: dict[str, Any],
@@ -4368,27 +4629,76 @@ def run_repo_worker(
     watch_queues: bool = True,
     idle_log_interval_sec: int | None = None,
 ) -> list[str]:
-    """Run one repo worker loop, isolating unexpected failures to this project."""
+    """Run one repo worker loop and supervise fatal worker failures.
+
+    Unexpected exceptions are logged and the worker is restarted with bounded
+    exponential backoff (configurable via ``worker_restart_backoff_sec`` /
+    ``worker_restart_max_backoff_sec``). After ``worker_max_restarts``
+    consecutive failures the exception is re-raised so the runner can exit
+    nonzero for the watchdog to restart. Graceful stop and KeyboardInterrupt
+    are never retried.
+    """
     name = proj["name"]
-    try:
-        return _run_repo_worker_loop(
-            proj,
-            cfg,
-            state,
-            dry_run=dry_run,
-            no_push=no_push,
-            allow_dirty=allow_dirty,
-            force_orchestrator=force_orchestrator,
-            once=once,
-            max_tasks_per_run=max_tasks_per_run,
-            coordinator=coordinator,
-            guard_paths=guard_paths,
-            watch_queues=watch_queues,
-            idle_log_interval_sec=idle_log_interval_sec,
+    if coordinator is None:
+        coordinator = RunCoordinator(
+            [name], max_tasks_per_run=max_tasks_per_run, max_concurrency=1
         )
-    except Exception as exc:
-        log(f"[{name}] WORKER ERROR: {type(exc).__name__}: {exc}")
-        return []
+    initial_backoff = max(
+        0.01, _cfg_float(cfg, "worker_restart_backoff_sec", _WORKER_RESTART_INITIAL_BACKOFF_SEC)
+    )
+    max_backoff = max(
+        initial_backoff,
+        _cfg_float(cfg, "worker_restart_max_backoff_sec", _WORKER_RESTART_MAX_BACKOFF_SEC),
+    )
+    max_restarts = max(1, _cfg_int(cfg, "worker_max_restarts", _WORKER_MAX_RESTARTS))
+    outcomes: list[str] = []
+    restarts = 0
+    delay = initial_backoff
+    while True:
+        try:
+            outcomes.extend(
+                _run_repo_worker_loop(
+                    proj,
+                    cfg,
+                    state,
+                    dry_run=dry_run,
+                    no_push=no_push,
+                    allow_dirty=allow_dirty,
+                    force_orchestrator=force_orchestrator,
+                    once=once,
+                    max_tasks_per_run=max_tasks_per_run,
+                    coordinator=coordinator,
+                    guard_paths=guard_paths,
+                    watch_queues=watch_queues,
+                    idle_log_interval_sec=idle_log_interval_sec,
+                )
+            )
+            return outcomes
+        except Exception as exc:
+            log(f"[{name}] WORKER ERROR ({type(exc).__name__}): {exc}")
+            if stop_requested() or coordinator.should_stop():
+                log(f"[{name}] Graceful stop requested; not restarting crashed worker.")
+                return outcomes
+            if once:
+                coordinator.set_status(name, "failed")
+                raise
+            restarts += 1
+            if restarts > max_restarts:
+                coordinator.set_status(name, "failed")
+                log(
+                    f"[{name}] WORKER FATAL: {restarts - 1}/{max_restarts} restarts exhausted; "
+                    "propagating error so the runner exits nonzero for watchdog restart."
+                )
+                raise
+            coordinator.set_status(name, "restarting")
+            log(
+                f"[{name}] restarting worker in {delay:.2f}s "
+                f"(restart {restarts}/{max_restarts} after {type(exc).__name__}: {exc})"
+            )
+            if _worker_wait_or_stop(delay):
+                log(f"[{name}] Graceful stop requested during worker restart backoff; exiting cleanly.")
+                return outcomes
+            delay = min(delay * 2.0, max_backoff)
 
 
 def _run_repo_worker_loop(
@@ -4760,11 +5070,16 @@ def main() -> int:
             idle_log_interval_sec=idle_log_interval_sec,
         )
         if args.once:
+            once_failures: list[str] = []
+            once_failures_lock = threading.Lock()
+
             def _run_once(proj: dict[str, Any]) -> list[str]:
                 try:
                     return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
-                except BaseException as exc:
+                except Exception as exc:
                     log(f"[{proj['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    with once_failures_lock:
+                        once_failures.append(f"{proj['name']}: {type(exc).__name__}: {exc}")
                     return []
 
             with ThreadPoolExecutor(max_workers=effective_parallel) as pool:
@@ -4772,11 +5087,19 @@ def main() -> int:
                 for fut in futures:
                     try:
                         fut.result()
-                    except BaseException as exc:
+                    except Exception as exc:
                         log(f"Parallel --once worker error: {type(exc).__name__}: {exc}")
+                        with once_failures_lock:
+                            once_failures.append(f"{type(exc).__name__}: {exc}")
             if coordinator.limit_reached:
                 log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
                 return EXIT_MAX_TASKS
+            if once_failures:
+                log(
+                    "Parallel --once worker failure(s); exiting nonzero for watchdog restart: "
+                    + "; ".join(once_failures)
+                )
+                return 1
             return 0
 
         worker_threads: list[threading.Thread] = []
@@ -4785,7 +5108,11 @@ def main() -> int:
                 try:
                     run_repo_worker(p, cfg, state, once=False, **worker_kwargs)
                 except BaseException as exc:
-                    log(f"[{p['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    detail = f"{type(exc).__name__}: {exc}"
+                    log(f"[{p['name']}] WORKER ERROR: {detail}")
+                    coordinator.report_worker_failure(str(p["name"]), detail)
+                    # Wake any idle workers so main can exit nonzero promptly.
+                    _STOP_EVENT.set()
 
             th = threading.Thread(target=_run_worker, name=f"repo-worker-{proj['name']}")
             worker_threads.append(th)
@@ -4796,6 +5123,13 @@ def main() -> int:
         if coordinator.limit_reached:
             log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
             return EXIT_MAX_TASKS
+        failures = coordinator.worker_failures
+        if failures:
+            log(
+                "Worker failure(s) detected; exiting nonzero for watchdog restart: "
+                + "; ".join(failures)
+            )
+            return 1
         return 0
 
     tasks_processed = 0
