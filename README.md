@@ -76,7 +76,9 @@ cp queues/_template.json queues/my-project.json
 
 # Lifecycle
 ./start.sh                    # start proxy + watchdog loop (passes extra args to runner.py)
-./status.sh                   # proxy /health, PIDs, state summary, recent logs
+./status.sh                   # concise status: proxy summary, PIDs, guard/workers, queue counts/conflicts, warnings
+./status.sh --brief           # same concise view (explicit default)
+./status.sh --json            # machine-readable report (same sections + raw proxy /health)
 ./stop.sh                     # graceful stop (finish active task, keep proxy running)
 ./stop.sh --force             # immediate stop (next start auto-recovers & stashes WIP)
 ./stop.sh --all               # graceful stop + stop proxy

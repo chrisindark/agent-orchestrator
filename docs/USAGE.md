@@ -158,6 +158,26 @@ Exit status is `0` when clean (or after a successful `--apply`) and `1` when dry
 
 `preview.py` (and `./status.sh`'s reconcile section) show these queue-versus-state conflicts explicitly under `conflicts:` instead of silently filtering conflicting queue entries out of view.
 
+### `status.sh` — Concise status, conflict warnings, and JSON report
+
+`./status.sh` defaults to a concise `--brief` view (no arguments needed) and also accepts `--json` for a machine-readable report. Existing useful sections are retained: proxy health summary, process state (PID files validated against command lines, plus `pgrep` discovery), repo hygiene, queue/state reconcile, and recent runner log.
+
+```bash
+./status.sh                 # Concise default/brief view
+./status.sh --brief         # Explicit brief view
+./status.sh --json          # JSON report (same sections plus raw proxy /health)
+```
+
+The brief/default output shows:
+
+- **Proxy health summary** instead of dumping full `/health` JSON: `total_requests`, `total_success`, `total_429`, `total_retries`, retry sleep seconds, in-flight/queued counts, per-provider cooldowns, active key cooldown seconds, and per-model cooldowns.
+- **Process state** for watchdog/proxy/runner and **active guard/worker status** (pre-flight guard reason when paused, plus per-project busy/idle/disabled worker state).
+- **Per-project queue counts** (`pending`/`in_progress`/`blocked`/`done`, plus total) and **queue/state conflicts** from the same reconcile logic as `runner.py --reconcile`. Pending tasks remain counted even when state still marks them `blocked`, and the conflict is listed under `conflicts:`.
+- **Enabled-project warnings**: notes that still say `Disabled` while `enabled=true`, dirty worktrees, wrong branches, or missing repo paths.
+- Daily usage, repo hygiene, reconcile summary (with the `./runner.sh --reconcile --apply` fix command when drifting), and the last 15 lines of `logs/runner.log`.
+
+`--json` emits one JSON object with `proxy` (summary + raw health), `processes`, `guard`, `workers`, `projects` (queue counts, state, worktree, conflicts, warnings), `reconcile`, `warnings`, `hygiene`, `daily_usage`, and `recent_runner_log`.
+
 ### Maintenance & Disk Cleanup
 
 `runner.py` rotates all core logs automatically at 5 MB × 3 backups: `logs/runner.log` via rename under `logs/runner.log.lock`, and `logs/proxy.log`/`logs/watchdog.log` via copy-truncate in place under their own `.log.lock` files so uvicorn/watchdog append handles remain valid. It also prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting.
@@ -201,7 +221,9 @@ du -sh ~/.local/share/opencode/*
 ./start.sh --max-tasks 5                   # One bounded batch; watchdog exits when runner exits 10
 ./start.sh --once --no-push                # One-shot foreground pass; no watchdog is started/looped
 ./start.sh --stats                         # One-shot stats print (also --dry-run/--prune-logs/--requeue/--reconcile)
-./status.sh                                # Show proxy /health, PID status, state.json summary, repo hygiene, queue/state reconcile, recent runner log
+./status.sh                                # Concise default status: proxy summary, PIDs, guard/workers, queue counts/conflicts, config warnings, hygiene, recent log
+./status.sh --brief                        # Same concise view (default)
+./status.sh --json                         # Machine-readable JSON report (same sections + raw proxy /health)
 ./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
 ./stop.sh --no-wait                        # Request graceful stop and return immediately
 ./stop.sh --force                          # Kill watchdog + runner + child opencode tree (next start auto-recovers)
