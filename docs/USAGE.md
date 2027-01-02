@@ -118,6 +118,10 @@ Thin bash wrapper around `runner.py` (uses `.venv/bin/python` when present); all
 ./runner.sh --force-orchestrator --once --no-push     # Bypass idle_none cache (only when queue_only=false)
 ```
 
+**Pre-flight guards:** before each pass (and between projects), `runner.py` pauses for: low free disk (`min_free_disk_pct`, default `15`), battery (`pause_on_battery`, default `false`; pauses only while on battery below `pause_on_battery_pct`, default `20`, so a high-charge laptop keeps working; `pause_on_battery: false` disables it), or the daily call budget (`max_calls_per_day`, default `0` unlimited).
+
+Battery charge is read from macOS `pmset -g batt` and Linux sysfs `power_supply` (`capacity`, or `energy_now`/`energy_full` and `charge_now`/`charge_full`). AC power or a charging battery never pauses. If the battery state or charge percent is unavailable (or with `pause_on_battery_pct: 0` for legacy behavior), the guard falls back safely: an unknown power source (`None`) never pauses, while a confirmed on-battery state with no readable percent pauses as before. Guard pauses re-check every 60s, log the reason (`low_disk:...`, `on_battery:15%<20%`, `daily_call_cap:...`), and honor `--once` by exiting `1` without running tasks.
+
 ### `logs.sh` — Live logs in one place
 
 Tails `logs/runner.log`, `logs/proxy.log`, and `logs/watchdog.log` together (with

@@ -1361,7 +1361,7 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertTrue(reason.startswith("low_disk:"))
             with mock.patch.object(runner, "disk_free_percent", return_value=50.0), mock.patch.object(
-                runner, "is_on_battery", return_value=True
+                runner, "battery_status", return_value=runner.BatteryStatus(True, None, False)
             ):
                 ok, reason = runner.check_preflight_guards({"pause_on_battery": True}, {}, p)
                 self.assertEqual((ok, reason), (False, "on_battery"))
@@ -1664,6 +1664,73 @@ class TestRunnerHelpers(unittest.TestCase):
                 runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "err")
             ):
                 self.assertIsNone(runner.is_on_battery())
+            with mock.patch.object(runner.subprocess, "run", side_effect=OSError("no pmset")):
+                self.assertIsNone(runner.is_on_battery())
+
+    def test_parse_pmset_battery_percent_and_charging(self) -> None:
+        discharging = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1234)\t14%; discharging; 2:05 remaining present: true\n"
+        )
+        status = runner.parse_pmset_battery(discharging)
+        self.assertEqual(status, runner.BatteryStatus(True, 14, False))
+
+        high = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1234)\t82%; discharging; 4:30 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(high), runner.BatteryStatus(True, 82, False))
+
+        ac_charged = (
+            "Now drawing from 'AC Power'\n"
+            " -InternalBattery-0 (id=1234)\t100%; charged; 0:00 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(ac_charged), runner.BatteryStatus(False, 100, False))
+
+        ac_charging = (
+            "Now drawing from 'AC Power'\n"
+            " -InternalBattery-0 (id=1234)\t41%; charging; 0:45 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(ac_charging), runner.BatteryStatus(False, 41, True))
+
+        self.assertEqual(
+            runner.parse_pmset_battery("unknown output"), runner.BatteryStatus(None, None, None)
+        )
+        self.assertEqual(runner.parse_pmset_battery(""), runner.BatteryStatus(None, None, None))
+
+    def test_battery_status_returns_percent_from_mocked_macos_and_linux(self) -> None:
+        mac_out = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1)\t35%; discharging; 3:10 remaining present: true\n"
+        )
+        with mock.patch.object(runner.sys, "platform", "darwin"), mock.patch.object(
+            runner.shutil, "which", return_value="/usr/bin/pmset"
+        ), mock.patch.object(
+            runner.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, mac_out, ""),
+        ):
+            self.assertEqual(runner.battery_status(), runner.BatteryStatus(True, 35, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp) / "power_supply"
+            ps.mkdir()
+            bat = ps / "BAT0"
+            bat.mkdir()
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "capacity").write_text("64\n", encoding="utf-8")
+            (ps / "AC").mkdir()
+            (ps / "AC" / "type").write_text("Mains\n", encoding="utf-8")
+            (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
+            with mock.patch.object(runner.sys, "platform", "linux"), mock.patch.object(
+                runner,
+                "_linux_power_supply_status",
+                return_value=runner._linux_power_supply_status(ps),
+            ) as spy:
+                status = runner.battery_status()
+            self.assertEqual(status, runner.BatteryStatus(True, 64, False))
+            spy.assert_called_once_with(pathlib.Path("/sys/class/power_supply"))
 
     def test_linux_power_supply_battery_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1677,16 +1744,26 @@ class TestRunnerHelpers(unittest.TestCase):
                 for key, value in attrs.items():
                     (d / key).write_text(value + "\n", encoding="utf-8")
 
-            add_supply("BAT0", "Battery", status="Discharging")
+            add_supply("BAT0", "Battery", status="Discharging", capacity="13")
             add_supply("AC", "Mains", online="0")
             self.assertIs(runner._linux_power_supply_on_battery(ps), True)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 13, False)
+            )
 
             (ps / "AC" / "online").write_text("1\n", encoding="utf-8")
             self.assertIs(runner._linux_power_supply_on_battery(ps), False)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(False, 13, False)
+            )
 
             (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
             (ps / "BAT0" / "status").write_text("Charging\n", encoding="utf-8")
+            (ps / "BAT0" / "capacity").write_text("77\n", encoding="utf-8")
             self.assertIs(runner._linux_power_supply_on_battery(ps), False)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(False, 77, True)
+            )
 
             # USB-C/Wireless supply counts as external power even without a "Mains" node.
             (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
@@ -1696,6 +1773,152 @@ class TestRunnerHelpers(unittest.TestCase):
 
             empty = pathlib.Path(tmp) / "missing"
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
+            self.assertEqual(
+                runner._linux_power_supply_status(empty), runner.BatteryStatus(None, None, None)
+            )
+
+    def test_linux_power_supply_percent_from_energy_and_charge_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp) / "power_supply"
+            bat = ps / "BAT0"
+            bat.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "energy_now").write_text("2500\n", encoding="utf-8")
+            (bat / "energy_full").write_text("10000\n", encoding="utf-8")
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 25, False)
+            )
+
+            (bat / "energy_now").unlink()
+            (bat / "energy_full").unlink()
+            (bat / "charge_now").write_text("4500\n", encoding="utf-8")
+            (bat / "charge_full").write_text("5000\n", encoding="utf-8")
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 90, False)
+            )
+
+    def test_check_preflight_battery_threshold_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            with mock.patch.object(runner, "disk_free_percent", return_value=50.0):
+
+                def guard(cfg: dict, status: runner.BatteryStatus) -> tuple[bool, str]:
+                    with mock.patch.object(runner, "battery_status", return_value=status):
+                        return runner.check_preflight_guards(cfg, {}, p)
+
+                # Default threshold is 20: low pauses, high keeps working, 20 is not below.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 15, False)),
+                    (False, "on_battery:15%<20%"),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 20, False)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 80, False)),
+                    (True, ""),
+                )
+                # Custom threshold.
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 50},
+                        runner.BatteryStatus(True, 40, False),
+                    ),
+                    (False, "on_battery:40%<50%"),
+                )
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 50},
+                        runner.BatteryStatus(True, 60, False),
+                    ),
+                    (True, ""),
+                )
+                # Legacy/explicit any-battery threshold when percent unavailable or disabled.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, None, False)),
+                    (False, "on_battery"),
+                )
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 0},
+                        runner.BatteryStatus(True, 90, False),
+                    ),
+                    (False, "on_battery"),
+                )
+                # AC and charging never pause.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(False, 5, False)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(False, 5, True)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 5, True)),
+                    (True, ""),
+                )
+                # false disables even with a low battery and configured threshold.
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": False, "pause_on_battery_pct": 95},
+                        runner.BatteryStatus(True, 5, False),
+                    ),
+                    (True, ""),
+                )
+                # Unavailable detection never pauses.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(None, None, None)),
+                    (True, ""),
+                )
+                # guard reason deduplication uses the same "on_battery" key.
+                self.assertEqual(
+                    runner.guard_reason_key("on_battery:15%<20%"), runner.guard_reason_key("on_battery")
+                )
+
+    def test_resolve_battery_guard_config_precedence_and_defaults(self) -> None:
+        self.assertEqual(runner.resolve_battery_guard_config({}), (False, 0.0))
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery_pct": 50}), (False, 0.0)
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": False, "pause_on_battery_pct": 50}),
+            (False, 0.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": True}), (True, 20.0)
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": "true", "pause_on_battery_pct": "35"}
+            ),
+            (True, 35.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": "not-a-number"}
+            ),
+            (True, 20.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": 150}
+            ),
+            (True, 100.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": -5}
+            ),
+            (True, 0.0),
+        )
+        # Explicit false wins over a truthy string value on pause_on_battery_pct.
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": "no", "pause_on_battery_pct": 80}),
+            (False, 0.0),
+        )
 
 
 class TestPrCiHelpers(unittest.TestCase):

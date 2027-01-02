@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "projects.json"
@@ -64,6 +64,7 @@ _PROXY_MODEL_COOLDOWNS_KEY = "_proxy_model_cooldowns"
 _PROXY_HEALTH_CACHE: dict[str, dict[str, Any]] = {}
 _PROXY_HEALTH_CACHE_LOCK = threading.Lock()
 DEFAULT_ROLE_TIMEOUT_SEC = {"coder": 900, "reviewer": 300, "orchestrator": 300}
+DEFAULT_PAUSE_ON_BATTERY_PCT = 20.0
 _EARLY_ABORT_RATE_LIMIT_HITS = 3
 _EARLY_ABORT_POLL_SEC = 0.1
 _PROCESS_GROUP_TERM_GRACE_SEC = 0.5
@@ -755,14 +756,95 @@ def disk_free_percent(path: pathlib.Path) -> float:
     return (usage.free / usage.total) * 100.0
 
 
-def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
-    """Inspect Linux sysfs power_supply entries; returns None when undetermined."""
-    if not ps_dir.is_dir():
+class BatteryStatus(NamedTuple):
+    """Battery/power snapshot: power source, charge percent, and charging state."""
+
+    on_battery: bool | None
+    percent: int | None = None
+    charging: bool | None = None
+
+
+_PMSET_PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def _clamp_battery_percent(value: float | int | None) -> int | None:
+    if value is None:
         return None
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pct != pct:  # NaN
+        return None
+    return int(max(0, min(100, round(pct))))
+
+
+def parse_pmset_battery(output: str) -> BatteryStatus:
+    """Parse macOS ``pmset -g batt`` output into a :class:`BatteryStatus`."""
+    text = output or ""
+    percent: int | None = None
+    match = _PMSET_PERCENT_RE.search(text)
+    if match:
+        try:
+            percent = _clamp_battery_percent(float(match.group(1)))
+        except ValueError:
+            percent = None
+    lower = text.lower()
+    charging = False
+    if re.search(r"\bdischarging\b", lower) or re.search(r"\bnot charging\b", lower):
+        charging = False
+    elif re.search(r"\bcharging\b", lower):
+        charging = True
+    if "battery power" in lower:
+        return BatteryStatus(True, percent, charging)
+    if "ac power" in lower:
+        return BatteryStatus(False, percent, charging)
+    if re.search(r"\bdischarging\b", lower):
+        return BatteryStatus(True, percent, False)
+    if charging:
+        return BatteryStatus(False, percent, True)
+    if re.search(r"\bcharged\b", lower):
+        return BatteryStatus(False, percent, False)
+    return BatteryStatus(None, percent, None)
+
+
+def _read_battery_percent(dev: pathlib.Path) -> int | None:
+    cap_file = dev / "capacity"
+    if cap_file.is_file():
+        try:
+            raw = cap_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                return _clamp_battery_percent(float(raw))
+        except (OSError, ValueError):
+            pass
+    for now_name, full_name in (
+        ("energy_now", "energy_full"),
+        ("charge_now", "charge_full"),
+    ):
+        now_file = dev / now_name
+        full_file = dev / full_name
+        if not (now_file.is_file() and full_file.is_file()):
+            continue
+        try:
+            now = float(now_file.read_text(encoding="utf-8", errors="ignore").strip())
+            full = float(full_file.read_text(encoding="utf-8", errors="ignore").strip())
+        except (OSError, ValueError):
+            continue
+        if full > 0:
+            return _clamp_battery_percent((now / full) * 100.0)
+    return None
+
+
+def _linux_power_supply_status(ps_dir: pathlib.Path) -> BatteryStatus:
+    """Inspect Linux sysfs power_supply entries; returns None fields when undetermined."""
+    if not ps_dir.is_dir():
+        return BatteryStatus(None, None, None)
     saw_battery = False
     external_online = False
     battery_charging = False
-    for dev in ps_dir.iterdir():
+    battery_charging_state = False
+    percents: list[int] = []
+    for dev in sorted(ps_dir.iterdir()):
         dtype = dev / "type"
         if not dtype.is_file():
             continue
@@ -775,37 +857,71 @@ def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
                     status = status_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
                     if status in {"charging", "full"}:
                         battery_charging = True
+                    if status == "charging":
+                        battery_charging_state = True
+                pct = _read_battery_percent(dev)
+                if pct is not None:
+                    percents.append(pct)
             else:
                 online_file = dev / "online"
                 if online_file.is_file() and online_file.read_text(encoding="utf-8", errors="ignore").strip() == "1":
                     external_online = True
         except OSError:
             continue
+    percent = int(round(sum(percents) / len(percents))) if percents else None
+    charging: bool | None = battery_charging_state if saw_battery else None
     if external_online or battery_charging:
-        return False
+        return BatteryStatus(False, percent, charging)
     if saw_battery:
-        return True
-    return None
+        return BatteryStatus(True, percent, charging)
+    return BatteryStatus(None, percent, charging)
 
 
-def is_on_battery() -> bool | None:
-    """Return True if running on battery power, False on AC, or None if unknown."""
+def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
+    """Inspect Linux sysfs power_supply entries; returns None when undetermined."""
+    return _linux_power_supply_status(ps_dir).on_battery
+
+
+def battery_status() -> BatteryStatus:
+    """Return battery/power status, with ``None`` fields when detection is unavailable."""
     try:
         if sys.platform == "darwin" and shutil.which("pmset"):
             r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
-                out = r.stdout
-                if "Battery Power" in out:
-                    return True
-                if "AC Power" in out:
-                    return False
+                return parse_pmset_battery(r.stdout)
         elif sys.platform.startswith("linux"):
-            result = _linux_power_supply_on_battery(pathlib.Path("/sys/class/power_supply"))
-            if result is not None:
-                return result
+            return _linux_power_supply_status(pathlib.Path("/sys/class/power_supply"))
     except (OSError, subprocess.SubprocessError):
-        return None
-    return None
+        return BatteryStatus(None, None, None)
+    return BatteryStatus(None, None, None)
+
+
+def is_on_battery() -> bool | None:
+    """Return True if running on battery power, False on AC, or None if unknown."""
+    return battery_status().on_battery
+
+
+def resolve_battery_guard_config(cfg: dict[str, Any]) -> tuple[bool, float]:
+    """Resolve ``(enabled, threshold_pct)`` for the battery pre-flight guard.
+
+    ``pause_on_battery`` is the master switch (legacy default ``false``): when
+    false/unset it disables the guard even if ``pause_on_battery_pct`` is set.
+    When enabled, ``pause_on_battery_pct`` defaults to 20 and is clamped to
+    0..100; thresholds ``<= 0`` preserve legacy pause-on-any-battery behavior.
+    """
+    if not _cfg_bool(cfg, "pause_on_battery", False):
+        return False, 0.0
+    raw = cfg.get("pause_on_battery_pct")
+    if raw is None or raw == "":
+        threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    else:
+        try:
+            threshold = float(raw)
+        except (TypeError, ValueError):
+            threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    if threshold != threshold:  # NaN
+        threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    return True, max(0.0, min(100.0, threshold))
 
 
 def guard_reason_key(reason: str) -> str:
@@ -836,9 +952,15 @@ def check_preflight_guards(
             if free_pct < min_free_pct:
                 return False, f"low_disk:{free_pct:.1f}%<{min_free_pct:.1f}%"
 
-    if bool(cfg.get("pause_on_battery", False)):
-        if is_on_battery() is True:
-            return False, "on_battery"
+    battery_guard_enabled, pause_below_pct = resolve_battery_guard_config(cfg)
+    if battery_guard_enabled:
+        battery = battery_status()
+        if battery.on_battery is True and battery.charging is not True:
+            if pause_below_pct <= 0 or battery.percent is None:
+                # Legacy/explicit pause-any-battery or unknown charge level.
+                return False, "on_battery"
+            if battery.percent < pause_below_pct:
+                return False, f"on_battery:{battery.percent}%<{pause_below_pct:g}%"
 
     try:
         max_calls = int(cfg.get("max_calls_per_day", 0) or 0)

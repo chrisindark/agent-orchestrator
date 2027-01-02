@@ -20,6 +20,7 @@
   "log_retention_days": 14,
   "min_free_disk_pct": 15,
   "pause_on_battery": false,
+  "pause_on_battery_pct": 20,
   "max_tasks_per_run": 0,
   "max_calls_per_day": 300,
   "queue_only": true,
