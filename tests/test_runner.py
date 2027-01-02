@@ -2103,16 +2103,18 @@ class TestRoleModelRouting(unittest.TestCase):
             self.assertEqual(run_mock.call_count, 2)
             self.assertGreater(state["model_cooldowns"]["groq-reviewer-m"], time.time())
 
-    def test_pick_models_demotes_cooled_primary_behind_fallbacks(self) -> None:
+    def test_pick_models_skips_cooled_primary_when_healthy_fallbacks_exist(self) -> None:
         cfg = {"primary_model": "m-primary", "fallback_models": ["m-fb1", "m-fb2"]}
         state = {
             "projects": {},
             "daily_usage": {},
             "model_cooldowns": {"m-primary": time.time() + 600},
         }
-        self.assertEqual(
-            runner.pick_models(cfg, state), ["m-fb1", "m-fb2", "m-primary"]
-        )
+        self.assertEqual(runner.pick_models(cfg, state), ["m-fb1", "m-fb2"])
+        # With no healthy alternative the chain is empty so invoke_opencode()
+        # waits for the cooldown instead of calling the cooling primary.
+        only_primary = {"primary_model": "m-primary", "fallback_models": []}
+        self.assertEqual(runner.pick_models(only_primary, state), [])
 
     def test_pick_models_quota_exhausted_primary_in_both_maps_not_reinserted(self) -> None:
         cfg = {
@@ -2146,19 +2148,30 @@ class TestRoleModelRouting(unittest.TestCase):
             state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
             rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
             ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+            waits: list[float] = []
+
+            def expire_cooldowns(seconds: float) -> bool:
+                waits.append(seconds)
+                # Simulate the cooldown window elapsing while we sleep.
+                for key in list(state.get("model_cooldowns", {})):
+                    state["model_cooldowns"][key] = 0
+                return False
+
             with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", side_effect=[rate_limited, rate_limited, ok_proc]
-            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
+            ) as run_mock, mock.patch.object(
+                runner, "sleep_or_stop", side_effect=expire_cooldowns
+            ), mock.patch.object(runner, "check_proxy_health", return_value=None):
                 ok, _, used_model = runner.invoke_opencode(
                     repo, "ao-coder", "prompt", cfg, state, "label-wait-retry"
                 )
             self.assertTrue(ok)
             self.assertEqual(used_model, "m-primary")
             self.assertEqual(run_mock.call_count, 3)
-            sleep_mock.assert_called_once()
-            waited = sleep_mock.call_args.args[0]
+            self.assertEqual(len(waits), 1)
+            waited = waits[0]
             self.assertGreater(waited, 0)
             self.assertLessEqual(waited, 301)  # cooldown timestamps round to 0.1s
 
@@ -2272,6 +2285,270 @@ class TestRoleModelRouting(unittest.TestCase):
             sleep_mock.assert_called_once()
             self.assertLessEqual(sleep_mock.call_args.args[0], 121)
             self.assertIn("429", out)
+
+
+class TestProxyCooldownSync(unittest.TestCase):
+    def setUp(self) -> None:
+        runner._reset_proxy_health_cache()
+        self.addCleanup(runner._reset_proxy_health_cache)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "demo-repo"
+        (self.tmp / "logs").mkdir(parents=True, exist_ok=True)
+        self._orig = (runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH)
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = self.tmp / "state" / "state.json"
+        runner.STATE_LOCK_PATH = self.tmp / "state" / "state.lock"
+        self.addCleanup(self._restore_paths)
+
+    def _restore_paths(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = self._orig
+
+    def _state(self) -> dict:
+        return {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+
+    def test_sync_merges_active_proxy_model_cooldowns(self) -> None:
+        primary = "openrouter-local/nvidia/nemotron-3.5-lightning:free"
+        fallback = "groq-local/openai/gpt-oss-120b"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": [fallback],
+            "proxy_url": "http://proxy.test",
+        }
+        health = {
+            "ok": True,
+            "providers": {
+                "openrouter": {
+                    "model_cooldowns": {"nvidia/nemotron-3.5-lightning:free": 120.0},
+                    "keys": [],
+                },
+                "groq": {"model_cooldowns": {}, "keys": [{"cooldown_remaining_sec": 0.0}]},
+            },
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock:
+            merged = runner.sync_proxy_model_cooldowns(cfg, state)
+        health_mock.assert_called_once()
+        self.assertEqual(list(merged), [primary])
+        deadline = state["model_cooldowns"][primary]
+        self.assertGreaterEqual(deadline, before + 118)
+        self.assertLessEqual(deadline, time.time() + 122)
+        # The cooled proxy primary is skipped in favor of the healthy fallback.
+        self.assertEqual(runner.pick_models(cfg, state), [fallback])
+
+    def test_sync_treats_all_keys_cooling_as_provider_wide_cooldown(self) -> None:
+        model = "groq-local/openai/gpt-oss-120b"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": [],
+            "proxy_url": "http://keys.test",
+            "proxy_health_cache_sec": 0,
+        }
+        all_cooling = {
+            "providers": {
+                "groq": {
+                    "model_cooldowns": {},
+                    "keys": [
+                        {"cooldown_remaining_sec": 45.0},
+                        {"cooldown_remaining_sec": 30.0},
+                    ],
+                }
+            }
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(runner, "check_proxy_health", return_value=all_cooling):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertGreaterEqual(state["model_cooldowns"][model], before + 28)
+        self.assertEqual(runner.pick_models(cfg, state), [])
+
+        # One healthy key means the pool can serve the provider again.
+        one_ready = {
+            "providers": {
+                "groq": {
+                    "model_cooldowns": {},
+                    "keys": [
+                        {"cooldown_remaining_sec": 45.0},
+                        {"cooldown_remaining_sec": 0.0},
+                    ],
+                }
+            }
+        }
+        with mock.patch.object(runner, "check_proxy_health", return_value=one_ready):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertNotIn(model, state["model_cooldowns"])
+        self.assertEqual(runner.pick_models(cfg, state), [model])
+
+    def test_fresh_health_clears_proxy_cooldown_but_keeps_longer_runner_one(self) -> None:
+        model = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": ["tokenrouter-local/m-fb"],
+            "proxy_url": "http://stale.test",
+            "proxy_health_cache_sec": 0,
+        }
+        cooled = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 100.0},
+                    "keys": [],
+                }
+            }
+        }
+        healthy = {
+            "providers": {
+                "tokenrouter": {"model_cooldowns": {}, "keys": []}
+            }
+        }
+        state = self._state()
+        with mock.patch.object(runner, "check_proxy_health", return_value=cooled):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertIn(model, state["model_cooldowns"])
+
+        # A fresh /health snapshot without the model clears the proxy-sourced
+        # cooldown so a healthy model is not throttled by stale data.
+        with mock.patch.object(runner, "check_proxy_health", return_value=healthy):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertNotIn(model, state["model_cooldowns"])
+        self.assertEqual(runner.pick_models(cfg, state)[0], model)
+
+        # A runner-recorded cooldown extending beyond the proxy deadline wins.
+        state = self._state()
+        with mock.patch.object(runner, "check_proxy_health", return_value=cooled):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        shorter_marker = state["_proxy_model_cooldowns"][model]
+        state["model_cooldowns"][model] = max(
+            shorter_marker, time.time() + 900
+        )
+        with mock.patch.object(runner, "check_proxy_health", return_value=healthy):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertGreater(state["model_cooldowns"][model], time.time() + 800)
+
+    def test_health_cache_shares_fetch_and_ages_deadline(self) -> None:
+        model = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": [],
+            "proxy_url": "http://cache.test",
+        }
+        health = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 120.0},
+                    "keys": [],
+                }
+            }
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock:
+            runner.sync_proxy_model_cooldowns(cfg, state)
+            first_deadline = state["model_cooldowns"][model]
+            runner.sync_proxy_model_cooldowns(cfg, state)
+            second_deadline = state["model_cooldowns"][model]
+        # Cached snapshot served both calls without re-fetching or extending.
+        health_mock.assert_called_once()
+        self.assertGreaterEqual(first_deadline, before + 118)
+        self.assertLessEqual(second_deadline, first_deadline + 0.2)
+
+        # Cache can be disabled when callers need a fresh fetch each time.
+        runner._reset_proxy_health_cache()
+        cfg_fresh = dict(cfg, proxy_health_cache_sec=0)
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as fresh_mock:
+            runner.sync_proxy_model_cooldowns(cfg_fresh, self._state())
+            runner.sync_proxy_model_cooldowns(cfg_fresh, self._state())
+        self.assertEqual(fresh_mock.call_count, 2)
+
+    def test_proxy_unavailability_falls_back_to_runner_state(self) -> None:
+        primary = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": ["tokenrouter-local/m-fb"],
+            "opencode_timeout_sec": 5,
+            "proxy_url": "http://unavailable.test",
+        }
+        state = self._state()
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=None
+        ), mock.patch.object(runner, "run_cmd", return_value=ok_proc) as run_mock:
+            ok, _, used_model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, "label-proxy-down"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(used_model, primary)
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertNotIn(primary, state["model_cooldowns"])
+
+    def test_check_proxy_health_returns_none_on_timeout(self) -> None:
+        with mock.patch.object(
+            runner.urllib.request, "urlopen", side_effect=TimeoutError("timed out")
+        ):
+            self.assertIsNone(
+                runner.check_proxy_health("http://127.0.0.1:1", timeout=0.05)
+            )
+
+    def test_parallel_workers_avoid_proxy_cooled_primary(self) -> None:
+        primary = "tokenrouter-local/m-primary"
+        fallback = "tokenrouter-local/m-fb"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": [fallback],
+            "opencode_timeout_sec": 5,
+            "proxy_url": "http://parallel.test",
+        }
+        health = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 300.0},
+                    "keys": [],
+                }
+            }
+        }
+        state = self._state()
+        invoked: list[str] = []
+        invoked_lock = threading.Lock()
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        barrier = threading.Barrier(3)
+        results: dict[int, tuple[bool, str]] = {}
+
+        def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            with invoked_lock:
+                invoked.append(cmd[cmd.index("-m") + 1])
+            return ok_proc
+
+        def worker(index: int) -> None:
+            barrier.wait(timeout=5)
+            ok, _, model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, f"parallel-{index}"
+            )
+            results[index] = (ok, model)
+
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock, mock.patch.object(runner, "run_cmd", side_effect=fake_run):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 3)
+        for ok, model in results.values():
+            self.assertTrue(ok)
+            self.assertEqual(model, fallback)
+        self.assertEqual(invoked, [fallback, fallback, fallback])
+        health_mock.assert_called_once()
+        self.assertGreater(state["model_cooldowns"][primary], time.time())
 
 
 class TestRunnerProjectCycle(unittest.TestCase):

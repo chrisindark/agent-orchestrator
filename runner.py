@@ -57,6 +57,12 @@ DEFAULT_PUSH_RETRY_MAX_ATTEMPTS = 3
 DEFAULT_PUSH_RETRY_BACKOFF_SEC = 30
 DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC = 900
 DEFAULT_OPENCODE_TIMEOUT_SEC = 1800
+DEFAULT_PROXY_URL = "http://127.0.0.1:47821"
+DEFAULT_PROXY_HEALTH_TIMEOUT_SEC = 1.0
+DEFAULT_PROXY_HEALTH_CACHE_SEC = 5.0
+_PROXY_MODEL_COOLDOWNS_KEY = "_proxy_model_cooldowns"
+_PROXY_HEALTH_CACHE: dict[str, dict[str, Any]] = {}
+_PROXY_HEALTH_CACHE_LOCK = threading.Lock()
 DEFAULT_ROLE_TIMEOUT_SEC = {"coder": 900, "reviewer": 300, "orchestrator": 300}
 _EARLY_ABORT_RATE_LIMIT_HITS = 3
 _EARLY_ABORT_POLL_SEC = 0.1
@@ -698,6 +704,7 @@ def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
                 target_names = [project_name]
             payload = dict(state)
             payload.pop(_PROGRESS_BASELINE_KEY, None)
+            payload.pop(_PROXY_MODEL_COOLDOWNS_KEY, None)
             payload["projects"] = _merge_projects_for_save(
                 mem_projects, disk_projects, project_name, baseline
             )
@@ -851,12 +858,64 @@ def check_preflight_guards(
     return True, ""
 
 
-def check_proxy_health(proxy_url: str) -> dict[str, Any] | None:
+def check_proxy_health(proxy_url: str, timeout: float = 5.0) -> dict[str, Any] | None:
     try:
-        with urllib.request.urlopen(f"{proxy_url.rstrip('/')}/health", timeout=5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(
+            f"{proxy_url.rstrip('/')}/health", timeout=timeout
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return None
+
+
+def _reset_proxy_health_cache() -> None:
+    """Clear the cached /health snapshots (used by tests and after config reloads)."""
+    with _PROXY_HEALTH_CACHE_LOCK:
+        _PROXY_HEALTH_CACHE.clear()
+
+
+def _fetch_proxy_health_cached(
+    proxy_url: str, cfg: dict[str, Any]
+) -> tuple[dict[str, Any] | None, float]:
+    """Return (health_or_None, cache_age_sec) using a short shared cache.
+
+    The cache key includes the current ``check_proxy_health`` callable identity so
+    replacing it (for example with a test double) never serves stale entries.
+    Failed fetches are cached for the same short TTL to avoid paying the timeout
+    on every worker invocation when the proxy is unavailable.
+    """
+    url_key = str(proxy_url or DEFAULT_PROXY_URL).rstrip("/")
+    ttl = max(0.0, _cfg_float(cfg, "proxy_health_cache_sec", DEFAULT_PROXY_HEALTH_CACHE_SEC))
+    timeout = max(
+        0.05, _cfg_float(cfg, "proxy_health_timeout_sec", DEFAULT_PROXY_HEALTH_TIMEOUT_SEC)
+    )
+    fetcher = check_proxy_health
+    now_mono = time.monotonic()
+    with _PROXY_HEALTH_CACHE_LOCK:
+        entry = _PROXY_HEALTH_CACHE.get(url_key)
+        if ttl > 0 and entry is not None and entry.get("fetcher") is fetcher:
+            age = max(0.0, now_mono - float(entry.get("fetched_mono") or now_mono))
+            if age < ttl:
+                cached = entry.get("health")
+                return (cached if isinstance(cached, dict) else None), age
+        try:
+            health = fetcher(proxy_url, timeout=timeout)
+        except TypeError:
+            try:
+                health = fetcher(proxy_url)
+            except Exception:
+                health = None
+        except Exception:
+            health = None
+        if not isinstance(health, dict):
+            health = None
+        _PROXY_HEALTH_CACHE[url_key] = {
+            "fetcher": fetcher,
+            "health": health,
+            "fetched_mono": now_mono,
+        }
+        return health, 0.0
 
 
 def wait_for_proxy(proxy_url: str, max_wait_sec: int = 30) -> bool:
@@ -2746,12 +2805,12 @@ def pick_models(
         if _cooldown_active_until(quota_cooldowns, primary, now_ts):
             models = [m for m in models if m != primary]
 
-        # A rate-limited primary should not head every new invocation while its
-        # cooldown is active; try healthy fallbacks first, primary last. Only
-        # move primary when it is still in the chain (a quota-exhausted primary
-        # was removed above and must stay out).
-        if primary_cooled and primary in models and len(models) > 1:
-            models = [m for m in models if m != primary] + [primary]
+        # A rate-limited primary is skipped just like a cooling fallback while
+        # its cooldown is active; if no healthy candidate remains, the chain is
+        # empty and invoke_opencode() waits for the earliest cooldown to expire
+        # instead of invoking a model that is still cooling down.
+        if primary_cooled:
+            models = [m for m in models if m != primary]
 
         # Architecture-tier tasks must never spill over to smaller models:
         # restrict to the allowlist (role order first, then any allowlisted
@@ -2775,6 +2834,166 @@ def pick_models(
                     continue
                 models.append(m)
     return models
+
+
+def _all_configured_models(cfg: dict[str, Any]) -> list[str]:
+    """Every configured runner model across roles, tiers, and project overrides."""
+    models: list[str] = []
+
+    def add(items: list[str]) -> None:
+        for item in items:
+            if isinstance(item, str) and item and item not in models:
+                models.append(item)
+
+    for role in (None,) + ROLE_NAMES:
+        add(_candidate_models(cfg, role=role))
+    add(_architecture_tier_models(cfg))
+    projects = cfg.get("projects")
+    if isinstance(projects, list):
+        for proj in projects:
+            if not isinstance(proj, dict):
+                continue
+            for role in (None,) + ROLE_NAMES:
+                add(_candidate_models(cfg, role=role, proj=proj))
+    return models
+
+
+def _proxy_model_ref(
+    model: str, provider_names: set[str]
+) -> tuple[str | None, str]:
+    """Map a runner model id to (proxy provider name, raw proxy model id).
+
+    Runner ids are prefixed with the OpenCode provider name (for example
+    ``tokenrouter-local/deepseek/...-free`` or ``groq-local/openai/gpt-oss-120b``);
+    the proxy sees only the model id after the first slash and groups cooldowns
+    by provider name (``tokenrouter``, ``openrouter``, ``groq``).
+    """
+    text = str(model or "").strip()
+    if "/" not in text:
+        return None, text
+    prefix, raw_model = text.split("/", 1)
+    low = prefix.lower()
+    match: str | None = None
+    for name in provider_names:
+        norm = str(name).lower()
+        if low == norm or low.startswith(norm + "-") or low.startswith(norm + "_"):
+            if match is None or len(norm) > len(match):
+                match = name
+    if match is None:
+        return None, raw_model
+    return match, raw_model
+
+
+def _proxy_cooldown_remaining_for_model(
+    health: dict[str, Any], model: str
+) -> float:
+    """Active proxy cooldown seconds for a runner model (model or all-keys pool)."""
+    providers = health.get("providers")
+    if not isinstance(providers, dict):
+        return 0.0
+    provider_name, raw_model = _proxy_model_ref(model, set(providers.keys()))
+    if not provider_name:
+        return 0.0
+    phealth = providers.get(provider_name)
+    if not isinstance(phealth, dict):
+        return 0.0
+    remaining = 0.0
+    model_cooldowns = phealth.get("model_cooldowns")
+    if isinstance(model_cooldowns, dict):
+        for key in (raw_model, model):
+            try:
+                remaining = max(remaining, float(model_cooldowns.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                continue
+    keys = phealth.get("keys")
+    if isinstance(keys, list) and keys:
+        key_remaining: list[float] = []
+        for key in keys:
+            if not isinstance(key, dict):
+                key_remaining = []
+                break
+            try:
+                key_remaining.append(float(key.get("cooldown_remaining_sec", 0) or 0))
+            except (TypeError, ValueError):
+                key_remaining.append(0.0)
+        if key_remaining and all(value > 0 for value in key_remaining):
+            remaining = max(remaining, min(key_remaining))
+    return max(0.0, remaining)
+
+
+def sync_proxy_model_cooldowns(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    models: list[str] | None = None,
+) -> dict[str, float]:
+    """Merge active proxy ``/health`` model/key cooldowns into runner state.
+
+    Uses the cached ``/health`` snapshot (short TTL, short timeout) so parallel
+    workers share one fetch and never pay a per-call network round-trip. Cached
+    remaining cooldowns are aged by the cache age so a stale snapshot cannot
+    extend a deadline, and a fresh snapshot that no longer reports a previously
+    proxy-sourced cooldown clears that entry (a runner-recorded cooldown that
+    extends past the proxy deadline is preserved). When the proxy is unavailable
+    this is a no-op: existing runner cooldowns stay intact and tasks proceed.
+
+    Returns the mapping of runner model -> new proxy-derived deadline (epoch s).
+    """
+    proxy_url = str(cfg.get("proxy_url") or DEFAULT_PROXY_URL)
+    health, age = _fetch_proxy_health_cached(proxy_url, cfg)
+    if not isinstance(health, dict):
+        return {}
+    targets: list[str] = []
+    with _STATE_MEM_LOCK:
+        marker = state.get(_PROXY_MODEL_COOLDOWNS_KEY)
+        marker_map = dict(marker) if isinstance(marker, dict) else {}
+    candidates = list(models if models is not None else _all_configured_models(cfg))
+    candidates.extend(marker_map.keys())
+    for model in candidates:
+        if isinstance(model, str) and model and model not in targets:
+            targets.append(model)
+    now_ts = time.time()
+    merged: dict[str, float] = {}
+    with _STATE_MEM_LOCK:
+        cooldowns = state.get("model_cooldowns")
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+            state["model_cooldowns"] = cooldowns
+        new_marker: dict[str, float] = {}
+        for model in targets:
+            try:
+                current_until = float(cooldowns.get(model, 0) or 0)
+            except (TypeError, ValueError):
+                current_until = 0.0
+            try:
+                old_proxy_until = float(marker_map.get(model, 0) or 0)
+            except (TypeError, ValueError):
+                old_proxy_until = 0.0
+            base_until = (
+                0.0
+                if old_proxy_until > 0 and current_until <= old_proxy_until + 0.05
+                else current_until
+            )
+            remaining = _proxy_cooldown_remaining_for_model(health, model)
+            if remaining > 0:
+                remaining = max(0.0, remaining - max(0.0, age))
+            proxy_until = round(now_ts + remaining, 1) if remaining > 0 else 0.0
+            final_until = max(base_until, proxy_until)
+            if final_until > now_ts:
+                cooldowns[model] = final_until
+            else:
+                cooldowns.pop(model, None)
+            if proxy_until > now_ts:
+                new_marker[model] = proxy_until
+                merged[model] = proxy_until
+            elif old_proxy_until > now_ts:
+                # Keep the marker as a tombstone while it is active so a stale
+                # disk merge cannot resurrect a proxy cooldown the proxy cleared.
+                new_marker[model] = old_proxy_until
+        if new_marker:
+            state[_PROXY_MODEL_COOLDOWNS_KEY] = new_marker
+        else:
+            state.pop(_PROXY_MODEL_COOLDOWNS_KEY, None)
+    return merged
 
 
 def record_model_cooldown(
@@ -2879,6 +3098,11 @@ def invoke_opencode(
     models: list[str] = []
     wait_round = 0
     while True:
+        sync_proxy_model_cooldowns(
+            cfg,
+            state,
+            _candidate_models(cfg, role=role, proj=proj, tier=tier_norm),
+        )
         models = pick_models(cfg, state, role=role, proj=proj, tier=tier_norm)
         # Empty chain: wait-and-retry only when candidate models are cooling
         # down from 429s. Quota or daily-cap exhaustion must not enter a 429
@@ -2887,7 +3111,7 @@ def invoke_opencode(
         if not models:
             candidates = _candidate_models(cfg, role=role, proj=proj, tier=tier_norm)
             if _earliest_cooldown_wait_sec(state, candidates) > 0:
-                last_out = "429 rate-limit: no available models (all tier-architecture models cooling down)"
+                last_out = "429 rate-limit: no available models (all candidate models cooling down)"
                 rate_limited = True
             else:
                 last_out = "no available models (quota-exhausted or daily cap reached)"
@@ -5419,7 +5643,7 @@ def main() -> int:
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
     seed_state_progress_baseline(state)
-    proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
+    proxy_url = cfg.get("proxy_url", DEFAULT_PROXY_URL)
     watch_queues = bool(cfg.get("watch_queues", True))
     max_tasks_per_run = (
         max(0, args.max_tasks)
