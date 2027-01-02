@@ -1,7 +1,7 @@
 # ADR 0001: Local Serialized Queue & Retry Proxy
 
 ## Status
-Accepted (2026-12-31)
+Accepted (2026-12-31). Amended by ADR 0004 (per-model fail-fast cooldowns, finite retry default) and ADR 0005 (per-account key pools replace the single global lock; per-provider adaptive spacing added in the proxy internals).
 
 ## Context
 Automated multi-step agent loops (`orchestrator` → `coder` → `reviewer`) generate bursts of OpenAI-compatible chat-completion requests against rate-limited upstream free-tier endpoints (e.g., TokenRouter). Without centralization:

@@ -33,9 +33,12 @@ just because the strong models are busy.
    proxy returns `503` (`proxy_max_attempts`) so the runner can rotate models
    instead of one request consuming the whole invocation timeout in-proxy.
    `MAX_ATTEMPTS=0` remains available for single-provider setups.
-3. **Cooled-primary demotion + wait-and-retry in `runner.py`.** A primary inside
-   its cooldown is demoted behind healthy fallbacks in `pick_models()`. When
-   every candidate for an invocation fails with a rate-limit error,
+3. **Cooled-primary skip + wait-and-retry in `runner.py`.** A primary inside
+   its cooldown is skipped like any other cooling candidate in `pick_models()`
+   (healthy fallbacks run first; an all-cooled chain is empty). `runner.py`
+   also merges active proxy `/health` model/key cooldowns into its state using
+   a short cached fetch before selection. When every candidate for an
+   invocation fails with a rate-limit error,
    `invoke_opencode()` sleeps until the earliest candidate cooldown expires
    (capped per wait by `rate_limit_wait_max_sec`, default 900s) and retries the
    chain, up to `rate_limit_retries` (default 3) rounds, before failing.

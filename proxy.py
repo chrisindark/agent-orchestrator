@@ -6,7 +6,9 @@ Features:
   account its own asyncio.Lock, spacing, and 429 cooldown, so N accounts allow
   up to N concurrent upstream calls (one per rate-limit bucket); a single key
   preserves the original fully serialized behavior
-- Minimum inter-request spacing (MIN_INTERVAL_SEC) per key reduces 429 bursts
+- Per-provider adaptive minimum inter-request spacing: <PREFIX>_MIN_INTERVAL_SEC
+  overrides MIN_INTERVAL_SEC (legacy fallback) per key; spacing relaxes after
+  consecutive successes and tightens on 429/Retry-After (bounded floor/ceiling)
 - Infinite (or capped) exponential backoff + jitter honoring Retry-After
 - Fails fast on non-retryable client/auth errors (400, 401, 403, 404, 422)
 - Optional ENFORCE_FREE_ONLY=1 guard refuses non-"-free" model IDs
@@ -17,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import os
@@ -68,8 +71,30 @@ def _configured_keys(provider: str, pcfg: dict[str, Any]) -> list[str]:
         if extra and extra not in keys:
             keys.append(extra)
     return keys
+def _parse_float_env(name: str) -> float | None:
+    """Parse a non-negative float env var; empty/invalid values mean unset."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
 PROVIDER_COOLDOWN_SEC = float(os.getenv("PROVIDER_COOLDOWN_SEC", "300.0"))
+# Legacy/global fallback spacing. Per-provider <PREFIX>_MIN_INTERVAL_SEC values
+# override it when set; the configured value is also the adaptive floor.
 MIN_INTERVAL_SEC = float(os.getenv("MIN_INTERVAL_SEC", "2.0"))
+PROVIDER_MIN_INTERVAL_SEC: dict[str, float | None] = {
+    provider: _parse_float_env(f"{prefix}_MIN_INTERVAL_SEC")
+    for provider, prefix in PROVIDER_ENV_PREFIX.items()
+}
+# Adaptive spacing (AIMD): relax after consecutive successes, tighten on 429.
+ADAPTIVE_SUCCESS_STREAK = int(os.getenv("ADAPTIVE_SUCCESS_STREAK", "3"))
+ADAPTIVE_DECREASE_FACTOR = float(os.getenv("ADAPTIVE_DECREASE_FACTOR", "0.8"))
+ADAPTIVE_INCREASE_STEP_SEC = float(os.getenv("ADAPTIVE_INCREASE_STEP_SEC", "2.0"))
+ADAPTIVE_MAX_INTERVAL_SEC = float(os.getenv("ADAPTIVE_MAX_INTERVAL_SEC", "60.0"))
 MAX_WAIT_SEC = float(os.getenv("MAX_WAIT_SEC", "35.0"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "0"))  # 0 = keep retrying transient errors
 BACKOFF_BASE_SEC = float(os.getenv("BACKOFF_BASE_SEC", "2.0"))
@@ -109,6 +134,102 @@ provider_stats: dict[str, dict[str, Any]] = {
     for name in PROVIDERS
 }
 
+# Per-provider adaptive spacing state. ``current_interval_sec`` is None until
+# adaptation moves away from the configured base/floor; spacing state is per
+# provider so TokenRouter throttling never slows OpenRouter/Groq.
+PROVIDER_ADAPTIVE_STATE: dict[str, dict[str, Any]] = {
+    name: {"current_interval_sec": None, "consecutive_successes": 0}
+    for name in PROVIDERS
+}
+
+
+def _interval_state(provider: str) -> dict[str, Any]:
+    state = PROVIDER_ADAPTIVE_STATE.get(provider)
+    if state is None:
+        state = {"current_interval_sec": None, "consecutive_successes": 0}
+        PROVIDER_ADAPTIVE_STATE[provider] = state
+    return state
+
+
+def provider_base_interval_sec(provider: str) -> float:
+    """Configured base/floor spacing for a provider (override, else legacy)."""
+    override = PROVIDER_MIN_INTERVAL_SEC.get(provider)
+    base = override if override is not None else MIN_INTERVAL_SEC
+    try:
+        return max(0.0, float(base))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def provider_max_interval_sec(provider: str) -> float:
+    """Upper ceiling for adaptive spacing (never below the provider floor)."""
+    base = provider_base_interval_sec(provider)
+    try:
+        ceiling = max(0.0, float(ADAPTIVE_MAX_INTERVAL_SEC))
+    except (TypeError, ValueError):
+        ceiling = base
+    return max(base, ceiling)
+
+
+def current_interval_sec(provider: str) -> float:
+    """Effective spacing currently applied to this provider's requests."""
+    base = provider_base_interval_sec(provider)
+    if base <= 0.0:
+        return 0.0
+    ceiling = provider_max_interval_sec(provider)
+    value = _interval_state(provider).get("current_interval_sec")
+    if value is None:
+        return base
+    try:
+        current = float(value)
+    except (TypeError, ValueError):
+        return base
+    return max(base, min(ceiling, current))
+
+
+def record_provider_success(provider: str) -> float:
+    """Multiplicatively relax spacing after consecutive provider successes."""
+    base = provider_base_interval_sec(provider)
+    state = _interval_state(provider)
+    if base <= 0.0:
+        state["current_interval_sec"] = None
+        state["consecutive_successes"] = 0
+        return 0.0
+    streak = int(state.get("consecutive_successes") or 0) + 1
+    threshold = max(1, int(ADAPTIVE_SUCCESS_STREAK))
+    current = current_interval_sec(provider)
+    if streak >= threshold:
+        streak = 0
+        factor = max(0.0, min(1.0, float(ADAPTIVE_DECREASE_FACTOR)))
+        current = max(base, current * factor)
+        state["current_interval_sec"] = current
+    state["consecutive_successes"] = streak
+    return current
+
+
+def record_provider_rate_limit(provider: str, retry_after: str | None = None) -> float:
+    """Additively tighten spacing on 429 (honoring Retry-After), bounded."""
+    base = provider_base_interval_sec(provider)
+    state = _interval_state(provider)
+    state["consecutive_successes"] = 0
+    if base <= 0.0:
+        state["current_interval_sec"] = None
+        return 0.0
+    ceiling = provider_max_interval_sec(provider)
+    current = current_interval_sec(provider)
+    step = max(0.0, float(ADAPTIVE_INCREASE_STEP_SEC))
+    updated = min(ceiling, current + step)
+    if retry_after:
+        try:
+            hint: float | None = max(1.0, float(retry_after))
+        except ValueError:
+            hint = None
+        if hint is not None:
+            updated = max(updated, min(ceiling, hint))
+    updated = max(base, min(ceiling, updated))
+    state["current_interval_sec"] = updated
+    return updated
+
 # Per-account key pool state: one asyncio.Lock + spacing/cooldown/counters per
 # key. A single-key pool behaves exactly like the old global lock; a multi-key
 # pool lets one request run per account concurrently (doubling free-tier buckets
@@ -147,12 +268,25 @@ def extract_task_id(body: bytes) -> str | None:
     return match.group(1).decode("ascii", errors="ignore") if match else None
 
 
+def _key_eligible_at(st: dict[str, Any], now: float) -> bool:
+    try:
+        return float(st.get("cooldown_until") or 0.0) <= now
+    except (TypeError, ValueError):
+        return True
+
+
 async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, Any] | None:
     """Pick the next usable account key for an attempt.
 
-    Round-robin prefers an unlocked, non-cooling key; if every key is cooling
-    we wait for the earliest cooldown. The returned state's lock serializes
-    requests for that one account; different keys run concurrently.
+    Never returns a key whose ``cooldown_until`` is still in the future. A
+    round-robin scan prefers an unlocked, non-cooling key; if only locked
+    non-cooling keys remain, one is returned so the caller waits on its lock.
+    When every key is cooling, fail-fast providers return ``None`` immediately
+    (the caller emits the cooldown 429), while patient providers wait for the
+    earliest cooldown only when it expires within ``MAX_WAIT_SEC`` and otherwise
+    return ``None`` so the caller emits a deterministic cooldown/503 response.
+    The returned state's lock serializes requests for that one account; different
+    keys run concurrently.
     """
     keys = _configured_keys(provider, pcfg)
     if not keys:
@@ -174,27 +308,49 @@ async def acquire_key_state(provider: str, pcfg: dict[str, Any]) -> dict[str, An
             pool[key] = st
         states.append(st)
 
-    if len(states) == 1:
-        return states[0]
-
     n = len(states)
-    now = time.monotonic()
-    for _ in range(n):
-        idx = _KEY_CURSORS.get(provider, 0) % n
-        _KEY_CURSORS[provider] = (idx + 1) % n
-        st = states[idx]
-        if st["cooldown_until"] <= now and not st["lock"].locked():
-            return st
 
-    earliest = min(st["cooldown_until"] for st in states)
-    if earliest > now:
-        await asyncio.sleep(min(max(0.1, earliest - now), MAX_WAIT_SEC))
+    def _pick(now: float) -> dict[str, Any] | None:
+        # Prefer an unlocked, non-cooling key via round-robin.
+        for _ in range(n):
+            idx = _KEY_CURSORS.get(provider, 0) % n
+            _KEY_CURSORS[provider] = (idx + 1) % n
+            st = states[idx]
+            if _key_eligible_at(st, now) and not st["lock"].locked():
+                return st
+        # All eligible keys are busy; return one so the caller waits on its
+        # lock (never dispatch a cooling key).
+        for _ in range(n):
+            idx = _KEY_CURSORS.get(provider, 0) % n
+            _KEY_CURSORS[provider] = (idx + 1) % n
+            st = states[idx]
+            if _key_eligible_at(st, now):
+                return st
+        return None
 
     now = time.monotonic()
-    for st in states:
-        if st["cooldown_until"] <= now and not st["lock"].locked():
-            return st
-    return states[_KEY_CURSORS.get(provider, 0) % n]
+    picked = _pick(now)
+    if picked is not None:
+        return picked
+
+    # Every configured key is cooling down (single- and multi-key pools alike).
+    earliest = min(states, key=lambda s: float(s.get("cooldown_until") or 0.0))
+    try:
+        remaining = float(earliest.get("cooldown_until") or 0.0) - now
+    except (TypeError, ValueError):
+        remaining = 0.0
+    if remaining <= 0:
+        return _pick(time.monotonic())
+    if pcfg.get("fail_fast_429") or remaining > MAX_WAIT_SEC:
+        return None
+
+    # Patient provider: wait exactly until the earliest key is eligible again,
+    # then clear its deadline so the selection below cannot return a cooling key
+    # even if the wall clock did not visibly advance (e.g. mocked sleep).
+    await asyncio.sleep(remaining)
+    earliest["cooldown_until"] = 0.0
+    picked = _pick(time.monotonic())
+    return picked if picked is not None else earliest
 
 
 def healthy_alternate_key(
@@ -215,6 +371,68 @@ def healthy_alternate_key(
         if st["cooldown_until"] <= now:
             return st
     return None
+
+
+def pool_cooldown_remaining(provider: str, pcfg: dict[str, Any]) -> float:
+    """Seconds until the earliest configured key leaves cooldown (0 if ready)."""
+    pool = KEY_POOLS.get(provider, {})
+    now = time.monotonic()
+    remainings: list[float] = []
+    for key in _configured_keys(provider, pcfg):
+        st = pool.get(key)
+        try:
+            until = float(st.get("cooldown_until") or 0.0) if st else 0.0
+        except (TypeError, ValueError):
+            until = 0.0
+        remainings.append(max(0.0, until - now))
+    return min(remainings) if remainings else 0.0
+
+
+def keypool_cooldown_response(
+    provider: str,
+    pcfg: dict[str, Any],
+    pstats: dict[str, Any],
+    model: str | None,
+    remaining: float,
+    task_ctx: str = "",
+) -> JSONResponse:
+    """Deterministic response when every pool key is still cooling down.
+
+    Fail-fast providers (OpenRouter/Groq) keep their immediate 429 + per-model
+    cooldown policy; patient providers return 503 so callers wait/fall back
+    instead of sending a request guaranteed to hit 429.
+    """
+    cooldown = max(1.0, remaining)
+    retry_s = max(1, int(round(cooldown)))
+    fail_fast = bool(pcfg.get("fail_fast_429"))
+    if fail_fast:
+        pstats.setdefault("model_cooldowns", {})[model or ""] = time.monotonic() + cooldown
+        status_code = 429
+    else:
+        status_code = 503
+    stats["last_error"] = (
+        f"{provider} key pool cooling down ({cooldown:.0f}s remaining)"
+    )[:300]
+    print(
+        f"[proxy] {now_iso()} COOLDOWN {provider} {model or '-'} "
+        f"{task_ctx}all configured account keys cooling; {cooldown:.0f}s remaining",
+        flush=True,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        headers={"Retry-After": str(retry_s)},
+        content={
+            "error": {
+                "message": (
+                    f"Provider '{provider}'"
+                    + (f" model '{model}'" if model else "")
+                    + f" has every configured account key in cooldown "
+                    f"({cooldown:.0f}s remaining)."
+                ),
+                "type": "proxy_provider_cooldown",
+            }
+        },
+    )
 
 
 def fail_fast_429_response(
@@ -327,6 +545,113 @@ stats: dict[str, Any] = {
     "in_flight": 0,
     "queued": 0,
 }
+
+
+class KeyLease:
+    """Owning handle for an acquired per-account key lock.
+
+    Pairs the serialization lock with the proxy-wide ``in_flight`` counter.
+    Streaming responses own this lease for the full response lifecycle so the
+    key stays reserved (and counted in-flight) until the stream finishes,
+    errors, is aborted before its first chunk, or the client disconnects.
+    ``release`` is idempotent for exactly-once cleanup.
+    """
+
+    def __init__(self, ks: dict[str, Any]) -> None:
+        self.ks = ks
+        self.released = False
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        stats["in_flight"] -= 1
+        self.ks["lock"].release()
+
+
+class _FinalizeOnCloseStream:
+    """Async iterator wrapper that runs a finalizer on exhaustion/close.
+
+    Wraps the body generator so closing an unstarted iterator (or one retired
+    before its first chunk) still triggers finalization, unlike a generator's
+    own ``finally`` which only runs once its body has been entered.
+    """
+
+    def __init__(self, inner: Any, finalize: Any) -> None:
+        self._inner = inner
+        self._finalize = finalize
+
+    def __aiter__(self) -> "_FinalizeOnCloseStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            return await self._inner.__anext__()
+        except StopAsyncIteration:
+            await self._finalize()
+            raise
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._finalize()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            aclose = getattr(self._inner, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        finally:
+            await self._finalize()
+
+
+class LeasedStreamingResponse(StreamingResponse):
+    """StreamingResponse that owns a key lease for the full body lifecycle.
+
+    Guarantees the lease, upstream connection close, and usage accounting are
+    finalized exactly once whether the stream completes, fails upstream, is
+    cancelled mid-body, aborts before headers/first chunk, or is closed while
+    unstarted. That makes the response wrapper, not the body generator, the
+    single owner of cleanup.
+    """
+
+    def __init__(
+        self,
+        content: Any,
+        *,
+        lease: KeyLease,
+        on_finalize: Any,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        self._lease = lease
+        self._on_finalize = on_finalize
+        self._finalized = False
+        self._stream = _FinalizeOnCloseStream(content, self.finalize)
+        super().__init__(
+            self._stream,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+
+    async def finalize(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        try:
+            await self._on_finalize()
+        finally:
+            self._lease.release()
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.aclose()
 
 
 def now_iso() -> str:
@@ -493,6 +818,12 @@ async def health():
             "keys": keys_health,
             "upstream": pcfg["upstream"],
             "fail_fast_429": pcfg["fail_fast_429"],
+            "min_interval_sec": round(provider_base_interval_sec(name), 3),
+            "current_interval_sec": round(current_interval_sec(name), 3),
+            "max_interval_sec": round(provider_max_interval_sec(name), 3),
+            "consecutive_successes": int(
+                _interval_state(name).get("consecutive_successes") or 0
+            ),
             "cooldown_remaining_sec": round(_provider_cooldown_remaining(pstats), 1),
             "model_cooldowns": model_cooldowns,
             "total_requests": pstats["total_requests"],
@@ -504,6 +835,16 @@ async def health():
             "ok": True,
             "upstream": TOKENROUTER_UPSTREAM_BASE,
             "min_interval_sec": MIN_INTERVAL_SEC,
+            "provider_min_interval_sec": {
+                name: round(provider_base_interval_sec(name), 3) for name in PROVIDERS
+            },
+            "provider_current_interval_sec": {
+                name: round(current_interval_sec(name), 3) for name in PROVIDERS
+            },
+            "adaptive_success_streak": ADAPTIVE_SUCCESS_STREAK,
+            "adaptive_decrease_factor": ADAPTIVE_DECREASE_FACTOR,
+            "adaptive_increase_step_sec": ADAPTIVE_INCREASE_STEP_SEC,
+            "adaptive_max_interval_sec": ADAPTIVE_MAX_INTERVAL_SEC,
             "max_wait_sec": MAX_WAIT_SEC,
             "max_attempts": MAX_ATTEMPTS,
             "backoff_base_sec": BACKOFF_BASE_SEC,
@@ -595,204 +936,230 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         attempt_had_429 = False
         ks = await acquire_key_state(provider, pcfg)
         if ks is None:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"Provider '{provider}' has no usable API key.",
-                        "type": "provider_unconfigured",
-                    }
-                },
+            if not _configured_keys(provider, pcfg):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "message": f"Provider '{provider}' has no usable API key.",
+                            "type": "provider_unconfigured",
+                        }
+                    },
+                )
+            # Every configured key is cooling down; never dispatch to one.
+            task_ctx = f"task={task_id} " if task_id else ""
+            return keypool_cooldown_response(
+                provider,
+                pcfg,
+                pstats,
+                model,
+                pool_cooldown_remaining(provider, pcfg),
+                task_ctx,
             )
         key_tag = key_tag_for(provider, pcfg, ks["key"])
         task_ctx = f"task={task_id} " if task_id else ""
         stats["queued"] += 1
         dequeued = False
+        lease_handed_off = False
         try:
-            async with ks["lock"]:
+            await ks["lock"].acquire()
+            lease = KeyLease(ks)
+            try:
                 stats["queued"] -= 1
                 dequeued = True
                 stats["in_flight"] += 1
                 ks["requests"] += 1
                 headers["Authorization"] = f"Bearer {ks['key']}"
-                try:
-                    elapsed = time.monotonic() - ks["last_request_at"]
-                    if elapsed < MIN_INTERVAL_SEC:
-                        await asyncio.sleep(MIN_INTERVAL_SEC - elapsed)
-                    ks["last_request_at"] = time.monotonic()
-                    print(
-                        f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
-                        f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
-                        flush=True,
+                interval = current_interval_sec(provider)
+                elapsed = time.monotonic() - ks["last_request_at"]
+                if elapsed < interval:
+                    await asyncio.sleep(interval - elapsed)
+                ks["last_request_at"] = time.monotonic()
+                print(
+                    f"[proxy] {now_iso()} REQUEST {provider} {model or '-'} "
+                    f"{task_ctx}{key_tag} stream={is_stream} attempt={attempt + 1}",
+                    flush=True,
+                )
+
+                if is_stream:
+                    req = client.build_request(
+                        request.method, url, headers=headers, content=body
                     )
+                    resp = await client.send(req, stream=True)
+                    stats["last_status"] = resp.status_code
 
-                    if is_stream:
-                        req = client.build_request(
-                            request.method, url, headers=headers, content=body
-                        )
-                        resp = await client.send(req, stream=True)
-                        stats["last_status"] = resp.status_code
-
-                        if resp.status_code not in RETRYABLE_STATUS:
-                            if 200 <= resp.status_code < 300:
-                                stats["total_success"] += 1
-                                pstats["total_success"] += 1
-                                ks["success"] += 1
-                                stats["consecutive_retries"] = 0
-                                stats["last_error"] = None
-                            else:
-                                err_body = await resp.aread()
-                                stats["last_error"] = err_body[:300].decode("utf-8", errors="replace")
-                                resp_headers = clean_headers(resp.headers)
-                                media = resp.headers.get("content-type", "application/json")
-                                status_code = resp.status_code
-                                await resp.aclose()
-                                return Response(content=err_body, status_code=status_code, headers=resp_headers, media_type=media)
-
+                    if resp.status_code not in RETRYABLE_STATUS:
+                        if 200 <= resp.status_code < 300:
+                            stats["total_success"] += 1
+                            pstats["total_success"] += 1
+                            ks["success"] += 1
+                            stats["consecutive_retries"] = 0
+                            stats["last_error"] = None
+                            record_provider_success(provider)
+                        else:
+                            err_body = await resp.aread()
+                            stats["last_error"] = err_body[:300].decode("utf-8", errors="replace")
                             resp_headers = clean_headers(resp.headers)
-                            media = resp.headers.get("content-type", "text/event-stream")
+                            media = resp.headers.get("content-type", "application/json")
                             status_code = resp.status_code
+                            await resp.aclose()
+                            return Response(content=err_body, status_code=status_code, headers=resp_headers, media_type=media)
 
-                            async def gen():
-                                pending = b""
-                                last_usage: dict[str, int] | None = None
-                                last_usage_keys: list[str] | None = None
-                                try:
-                                    async for chunk in resp.aiter_bytes():
-                                        if chunk:
-                                            pending += chunk
-                                            while b"\n" in pending:
-                                                line, pending = pending.split(b"\n", 1)
-                                                line = line.strip()
-                                                if line.startswith(b"data:") and b'"usage"' in line:
-                                                    raw = line[5:].strip()
-                                                    if raw and raw != b"[DONE]":
-                                                        try:
-                                                            parsed, keys = extract_usage(json.loads(raw))
-                                                            if parsed:
-                                                                last_usage, last_usage_keys = parsed, keys
-                                                        except Exception:
-                                                            pass
-                                        yield chunk
-                                    if pending.strip().startswith(b"data:") and b'"usage"' in pending:
-                                        raw = pending.strip()[5:].strip()
-                                        if raw and raw != b"[DONE]":
-                                            try:
-                                                parsed, keys = extract_usage(json.loads(raw))
-                                                if parsed:
-                                                    last_usage, last_usage_keys = parsed, keys
-                                            except Exception:
-                                                pass
-                                finally:
-                                    await resp.aclose()
-                                    record_usage(
-                                        model,
-                                        f"{provider}/{path}" if provider != "tokenrouter" else path,
-                                        status_code,
-                                        True,
-                                        time.monotonic() - req_started,
-                                        last_usage,
-                                        last_usage_keys,
-                                        key_tag=key_tag,
-                                        task_id=task_id,
-                                    )
-
-                            return StreamingResponse(
-                                gen(),
-                                status_code=status_code,
-                                headers=resp_headers,
-                                media_type=media,
-                            )
-
-                        err_bytes = await resp.aread()
-                        err_preview = err_bytes[:300].decode("utf-8", errors="replace")
-                        retry_after = resp.headers.get("retry-after")
+                        resp_headers = clean_headers(resp.headers)
+                        media = resp.headers.get("content-type", "text/event-stream")
                         status_code = resp.status_code
-                        await resp.aclose()
-                        if status_code == 429:
-                            pstats["total_429"] += 1
-                            attempt_had_429 = True
-                            ks["rate_limited"] += 1
-                            if pcfg["fail_fast_429"]:
-                                exhausted = fail_fast_429_response(
-                                    provider,
-                                    pcfg,
-                                    pstats,
-                                    model,
-                                    ks,
-                                    retry_after,
-                                    err_preview,
-                                    task_ctx,
-                                    key_tag,
-                                )
-                                if exhausted is not None:
-                                    return exhausted
-                        wait = compute_wait(attempt, retry_after)
-                        status_note = f"HTTP {status_code}: {err_preview}"
-                    else:
-                        resp = await client.request(
-                            request.method, url, headers=headers, content=body
-                        )
-                        stats["last_status"] = resp.status_code
+                        stream_state: dict[str, Any] = {"usage": None, "usage_keys": None}
 
-                        if resp.status_code not in RETRYABLE_STATUS:
-                            if 200 <= resp.status_code < 300:
-                                stats["total_success"] += 1
-                                pstats["total_success"] += 1
-                                ks["success"] += 1
-                                stats["consecutive_retries"] = 0
-                                stats["last_error"] = None
-                                parsed_usage: dict[str, int] | None = None
-                                parsed_keys: list[str] | None = None
-                                if "json" in resp.headers.get("content-type", "").lower():
+                        async def gen():
+                            pending = b""
+                            async for chunk in resp.aiter_bytes():
+                                if chunk:
+                                    pending += chunk
+                                    while b"\n" in pending:
+                                        line, pending = pending.split(b"\n", 1)
+                                        line = line.strip()
+                                        if line.startswith(b"data:") and b'"usage"' in line:
+                                            raw = line[5:].strip()
+                                            if raw and raw != b"[DONE]":
+                                                try:
+                                                    parsed, keys = extract_usage(json.loads(raw))
+                                                    if parsed:
+                                                        stream_state["usage"] = parsed
+                                                        stream_state["usage_keys"] = keys
+                                                except Exception:
+                                                    pass
+                                yield chunk
+                            if pending.strip().startswith(b"data:") and b'"usage"' in pending:
+                                raw = pending.strip()[5:].strip()
+                                if raw and raw != b"[DONE]":
                                     try:
-                                        parsed_usage, parsed_keys = extract_usage(resp.json())
+                                        parsed, keys = extract_usage(json.loads(raw))
+                                        if parsed:
+                                            stream_state["usage"] = parsed
+                                            stream_state["usage_keys"] = keys
                                     except Exception:
-                                        parsed_usage, parsed_keys = None, None
+                                        pass
+
+                        async def finalize_stream() -> None:
+                            try:
+                                await resp.aclose()
+                            finally:
                                 record_usage(
                                     model,
                                     f"{provider}/{path}" if provider != "tokenrouter" else path,
-                                    resp.status_code,
-                                    False,
+                                    status_code,
+                                    True,
                                     time.monotonic() - req_started,
-                                    parsed_usage,
-                                    parsed_keys,
+                                    stream_state["usage"],
+                                    stream_state["usage_keys"],
                                     key_tag=key_tag,
                                     task_id=task_id,
                                 )
-                            else:
-                                stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
-                            return Response(
-                                content=resp.content,
-                                status_code=resp.status_code,
-                                headers=clean_headers(resp.headers),
-                                media_type=resp.headers.get("content-type"),
-                            )
 
-                        err_preview = resp.content[:300].decode("utf-8", errors="replace")
-                        retry_after = resp.headers.get("retry-after")
-                        if resp.status_code == 429:
-                            pstats["total_429"] += 1
-                            attempt_had_429 = True
-                            ks["rate_limited"] += 1
-                            if pcfg["fail_fast_429"]:
-                                exhausted = fail_fast_429_response(
-                                    provider,
-                                    pcfg,
-                                    pstats,
-                                    model,
-                                    ks,
-                                    retry_after,
-                                    err_preview,
-                                    task_ctx,
-                                    key_tag,
-                                )
-                                if exhausted is not None:
-                                    return exhausted
-                        wait = compute_wait(attempt, retry_after)
-                        status_note = f"HTTP {resp.status_code}: {err_preview}"
-                finally:
-                    stats["in_flight"] -= 1
+                        response = LeasedStreamingResponse(
+                            gen(),
+                            lease=lease,
+                            on_finalize=finalize_stream,
+                            status_code=status_code,
+                            headers=resp_headers,
+                            media_type=media,
+                        )
+                        lease_handed_off = True
+                        return response
+
+                    err_bytes = await resp.aread()
+                    err_preview = err_bytes[:300].decode("utf-8", errors="replace")
+                    retry_after = resp.headers.get("retry-after")
+                    status_code = resp.status_code
+                    await resp.aclose()
+                    if status_code == 429:
+                        pstats["total_429"] += 1
+                        attempt_had_429 = True
+                        ks["rate_limited"] += 1
+                        record_provider_rate_limit(provider, retry_after)
+                        if pcfg["fail_fast_429"]:
+                            exhausted = fail_fast_429_response(
+                                provider,
+                                pcfg,
+                                pstats,
+                                model,
+                                ks,
+                                retry_after,
+                                err_preview,
+                                task_ctx,
+                                key_tag,
+                            )
+                            if exhausted is not None:
+                                return exhausted
+                    wait = compute_wait(attempt, retry_after)
+                    status_note = f"HTTP {status_code}: {err_preview}"
+                else:
+                    resp = await client.request(
+                        request.method, url, headers=headers, content=body
+                    )
+                    stats["last_status"] = resp.status_code
+
+                    if resp.status_code not in RETRYABLE_STATUS:
+                        if 200 <= resp.status_code < 300:
+                            stats["total_success"] += 1
+                            pstats["total_success"] += 1
+                            ks["success"] += 1
+                            stats["consecutive_retries"] = 0
+                            stats["last_error"] = None
+                            record_provider_success(provider)
+                            parsed_usage: dict[str, int] | None = None
+                            parsed_keys: list[str] | None = None
+                            if "json" in resp.headers.get("content-type", "").lower():
+                                try:
+                                    parsed_usage, parsed_keys = extract_usage(resp.json())
+                                except Exception:
+                                    parsed_usage, parsed_keys = None, None
+                            record_usage(
+                                model,
+                                f"{provider}/{path}" if provider != "tokenrouter" else path,
+                                resp.status_code,
+                                False,
+                                time.monotonic() - req_started,
+                                parsed_usage,
+                                parsed_keys,
+                                key_tag=key_tag,
+                                task_id=task_id,
+                            )
+                        else:
+                            stats["last_error"] = resp.content[:300].decode("utf-8", errors="replace")
+                        return Response(
+                            content=resp.content,
+                            status_code=resp.status_code,
+                            headers=clean_headers(resp.headers),
+                            media_type=resp.headers.get("content-type"),
+                        )
+
+                    err_preview = resp.content[:300].decode("utf-8", errors="replace")
+                    retry_after = resp.headers.get("retry-after")
+                    if resp.status_code == 429:
+                        pstats["total_429"] += 1
+                        attempt_had_429 = True
+                        ks["rate_limited"] += 1
+                        record_provider_rate_limit(provider, retry_after)
+                        if pcfg["fail_fast_429"]:
+                            exhausted = fail_fast_429_response(
+                                provider,
+                                pcfg,
+                                pstats,
+                                model,
+                                ks,
+                                retry_after,
+                                err_preview,
+                                task_ctx,
+                                key_tag,
+                            )
+                            if exhausted is not None:
+                                return exhausted
+                    wait = compute_wait(attempt, retry_after)
+                    status_note = f"HTTP {resp.status_code}: {err_preview}"
+            finally:
+                if not lease_handed_off:
+                    lease.release()
         except httpx.HTTPError as exc:
             wait = compute_wait(attempt, None)
             status_note = f"{type(exc).__name__}: {exc}"
@@ -807,6 +1174,17 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
         stats["last_error"] = status_note[:300]
         stats["last_retry_wait_sec"] = round(wait, 1)
 
+        # Record account-level key cooldown for any 429 before a possible
+        # MAX_ATTEMPTS 503 return so the next request does not dispatch to the
+        # rejected key. The fail-fast path already set a (longer) deadline via
+        # fail_fast_429_response; keep the max.
+        if attempt_had_429 and ks is not None:
+            try:
+                existing = float(ks.get("cooldown_until") or 0.0)
+            except (TypeError, ValueError):
+                existing = 0.0
+            ks["cooldown_until"] = max(existing, time.monotonic() + wait)
+
         if MAX_ATTEMPTS and attempt >= MAX_ATTEMPTS:
             return JSONResponse(
                 status_code=503,
@@ -818,11 +1196,8 @@ async def _forward_to_provider(provider: str, path: str, request: Request):
                 },
             )
 
-        # Account-level key cooldown (patient TokenRouter path): avoid this
-        # key on the next attempt. If another pool key is healthy, rotate to it
-        # almost immediately instead of sleeping the full same-account backoff.
-        if attempt_had_429 and ks is not None and not pcfg["fail_fast_429"]:
-            ks["cooldown_until"] = time.monotonic() + wait
+        # If another pool key is healthy, rotate to it almost immediately
+        # instead of sleeping the full same-account backoff.
         alternate = healthy_alternate_key(provider, ks, pcfg) if attempt_had_429 else None
         if alternate is not None:
             sleep_for = min(wait, 0.5)

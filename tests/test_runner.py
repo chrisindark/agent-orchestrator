@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -72,6 +73,32 @@ class TestRunnerHelpers(unittest.TestCase):
         self.assertEqual(runner.slugify_task_id("foo_bar  baz"), "foo_bar-baz")
         self.assertEqual(runner.slugify_task_id("a" * 60), "a" * 48)
         self.assertEqual(runner.slugify_task_id("---"), "task")
+
+    def test_git_guard_output_helpers(self) -> None:
+        ansi = "\x1b[31mruff-format\x1b[0m would reformat\n\x1b[1mFAILED\x1b[0m"
+        self.assertEqual(runner.strip_ansi(ansi), "ruff-format would reformat\nFAILED")
+        formatted = runner.format_git_guard_output(ansi + "\n" + "a" * 2000, limit=100)
+        self.assertNotIn("\x1b", formatted)
+        self.assertIn("ruff-format", formatted)
+        self.assertLessEqual(len(formatted), 100)
+        self.assertTrue(formatted.endswith("... (truncated)"))
+        self.assertEqual(runner.classify_git_guard_failure(ansi), "hook_failure")
+        self.assertEqual(
+            runner.classify_git_guard_failure("REFUSING COMMIT: sensitive or local-tool files"),
+            "hard_refusal",
+        )
+        self.assertEqual(
+            runner.classify_git_guard_failure("[git-guard] REFUSING PUSH: no 'origin' remote"),
+            "hard_refusal",
+        )
+        self.assertEqual(
+            runner.resolve_git_guard_timeout(
+                {"git_guard_timeout_sec": 12}, {"git_guard_timeout_sec": 34}, {"git_guard_timeout_sec": 56}
+            ),
+            12,
+        )
+        self.assertEqual(runner.resolve_git_guard_timeout({}, {}, {}), runner.GIT_GUARD_DEFAULT_TIMEOUT_SEC)
+        self.assertEqual(runner.resolve_git_guard_timeout({}, {"git_guard_timeout_sec": 0}, {}), 1)
 
     def test_normalize_task_string_shorthand_and_defaults(self) -> None:
         proj = {"name": "demo", "branch": "develop", "test_cmd": "make test"}
@@ -252,13 +279,50 @@ class TestRunnerHelpers(unittest.TestCase):
             "rate limit exceeded",
             "RATE_LIMIT hit",
             "provider: proxy_provider_cooldown",
-            "Quota Exceeded for model",
-            "Request too large for model `x` on tokens per minute (TPM): Limit 8000",
+            "tokens per minute limit reached",
         )
         for text in positive:
             self.assertTrue(runner.is_rate_limit_error(text), text)
         for text in ("", "all good", "401 unauthorized"):
             self.assertFalse(runner.is_rate_limit_error(text), text)
+
+        context_error = (
+            "Request too large for model `x` on tokens per minute (TPM): Limit 8000"
+        )
+        self.assertFalse(runner.is_rate_limit_error(context_error))
+        self.assertTrue(runner.is_context_length_error(context_error))
+        self.assertFalse(runner.is_quota_error(context_error))
+        self.assertEqual(runner.count_rate_limit_abort_hits(context_error + "\n" + context_error), 0)
+
+        quota_error = "Quota Exceeded for model"
+        self.assertFalse(runner.is_rate_limit_error(quota_error))
+        self.assertTrue(runner.is_quota_error(quota_error))
+        self.assertFalse(runner.is_context_length_error(quota_error))
+        self.assertFalse(runner.is_rate_limit_error("HTTP 429 quota exceeded"))
+        self.assertEqual(runner.count_rate_limit_abort_hits(quota_error + "\n" + quota_error), 0)
+
+    def test_select_pass_wait_sec_idle_vs_retry_backoff(self) -> None:
+        cfg = {"pause_when_idle_sec": 900, "pause_between_tasks_sec": 15}
+        self.assertEqual(runner.select_pass_wait_sec([], cfg), 900)
+        self.assertEqual(runner.select_pass_wait_sec(["idle", "skip"], cfg), 900)
+        self.assertEqual(runner.select_pass_wait_sec(["retry_later"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["error"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["idle", "retry_later"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["idle"], {"pause_when_idle_sec": 5}), 60)
+
+        cfg_backoff = {
+            "pause_when_idle_sec": 900,
+            "pause_between_tasks_sec": 15,
+            "retry_backoff_sec": 5,
+            "retry_backoff_max_sec": 20,
+        }
+        self.assertEqual(runner.select_pass_wait_sec(["retry_later"], cfg_backoff), 5)
+        self.assertEqual(
+            runner.select_pass_wait_sec(["error"], {**cfg_backoff, "retry_backoff_sec": 60}), 20
+        )
+        self.assertEqual(
+            runner.select_pass_wait_sec(["error"], {**cfg_backoff, "retry_backoff_sec": 0}), 1
+        )
 
     def test_stash_find_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -427,6 +491,185 @@ class TestRunnerHelpers(unittest.TestCase):
                     orig_lock,
                 )
 
+    def test_recover_restores_clean_task_branch_without_active_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/clean"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                            "branch_switch": {
+                                "branch": "feature/clean",
+                                "base_branch": "staging",
+                                "task_id": "crashed-task",
+                                "recorded_at": "2026-01-01T00:00:00Z",
+                            },
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertNotIn("branch_switch", state["projects"]["demo"])
+                saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+                self.assertNotIn("branch_switch", saved["projects"]["demo"])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_restores_clean_task_branch_with_active_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/clean"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": {
+                                "task_id": "clean-active",
+                                "title": "Clean Active",
+                                "branch": "feature/clean",
+                            },
+                            "last_status": "coding:clean-active",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertIsNone(state["projects"]["demo"]["active_task"])
+                self.assertEqual(
+                    state["projects"]["demo"]["last_status"], "recovered:clean-active"
+                )
+                patches = list(runner.LOGS_DIR.glob("demo-repo-interrupted-clean-active-*.patch"))
+                self.assertEqual(patches, [])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_stashes_dirty_active_task_branch_then_restores_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/dirty"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            (repo / "base.txt").write_text("dirty-wip\n", encoding="utf-8")
+            (repo / "untracked.txt").write_text("new-wip\n", encoding="utf-8")
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": {
+                                "task_id": "dirty-task",
+                                "title": "Dirty Task",
+                                "branch": "feature/dirty",
+                            },
+                            "last_status": "coding:dirty-task",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                runner.recover_interrupted_state(
+                    projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                )
+                self.assertEqual(runner.git_branch(repo), "staging")
+                self.assertFalse(runner.git_is_dirty(repo))
+                self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "v1\n")
+                patches = list(runner.LOGS_DIR.glob("demo-repo-interrupted-dirty-task-*.patch"))
+                self.assertEqual(len(patches), 1)
+                self.assertIsNotNone(runner.find_task_stash(repo, "dirty-task"))
+                self.assertIsNone(state["projects"]["demo"]["active_task"])
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
+    def test_recover_dirty_without_active_task_warns_and_keeps_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            repo = t / "demo-repo"
+            _init_repo(repo)
+            subprocess.run(
+                ["git", "checkout", "-b", "feature/dirty-no-task"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            (repo / "base.txt").write_text("human-wip\n", encoding="utf-8")
+            qdir = t / "queues"
+            qdir.mkdir()
+            orig_logs, orig_state = runner.LOGS_DIR, runner.STATE_PATH
+            runner.LOGS_DIR = t / "logs"
+            runner.STATE_PATH = t / "state" / "state.json"
+            try:
+                state = {
+                    "projects": {
+                        "demo": {
+                            "completed": [],
+                            "blocked": [],
+                            "active_task": None,
+                            "last_status": "idle",
+                        }
+                    }
+                }
+                projects = [{"name": "demo", "path": str(repo), "branch": "staging"}]
+                with mock.patch.object(runner, "log") as log_mock:
+                    runner.recover_interrupted_state(
+                        projects, {"queues_dir": str(qdir)}, state, allow_dirty=False
+                    )
+                self.assertEqual(runner.git_branch(repo), "feature/dirty-no-task")
+                self.assertTrue(runner.git_is_dirty(repo))
+                self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "human-wip\n")
+                logged = " ".join(str(call.args[0]) for call in log_mock.call_args_list)
+                self.assertIn("RECOVERY WARNING", logged)
+                self.assertIn("feature/dirty-no-task", logged)
+                self.assertIn("dirty", logged.lower())
+            finally:
+                runner.LOGS_DIR, runner.STATE_PATH = orig_logs, orig_state
+
     def test_prune_old_logs_preserves_core_and_recent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logs = pathlib.Path(tmp) / "logs"
@@ -474,6 +717,237 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse((logs / "runner.log.4").exists())
             finally:
                 runner.LOGS_DIR = orig_logs
+
+    def test_rotate_core_logs_copytruncate_preserves_active_append_handles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            watchdog = logs / "watchdog.log"
+            proxy_lines = "".join(f"proxy-line-{i:02d}-xxxxxxxxxxxx\n" for i in range(5))
+            watchdog_lines = "".join(
+                f"watchdog-line-{i:02d}-xxxxxxxxxxxx\n" for i in range(5)
+            )
+            proxy.write_text(proxy_lines, encoding="utf-8")
+            watchdog.write_text(watchdog_lines, encoding="utf-8")
+            proxy_inode = proxy.stat().st_ino
+            watchdog_inode = watchdog.stat().st_ino
+            with proxy.open("a", encoding="utf-8") as proxy_handle, watchdog.open(
+                "a", encoding="utf-8"
+            ) as watchdog_handle:
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 40):
+                    self.assertEqual(runner.rotate_core_logs(logs), 2)
+                self.assertEqual(proxy.stat().st_ino, proxy_inode)
+                self.assertEqual(watchdog.stat().st_ino, watchdog_inode)
+                self.assertEqual(
+                    (logs / "proxy.log.1").read_text(encoding="utf-8"), proxy_lines
+                )
+                self.assertEqual(
+                    (logs / "watchdog.log.1").read_text(encoding="utf-8"),
+                    watchdog_lines,
+                )
+                self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+                self.assertEqual(watchdog.read_text(encoding="utf-8"), "")
+                # Handles opened before rotation still append to the active path.
+                proxy_handle.write("proxy-after-rotation\n")
+                proxy_handle.flush()
+                watchdog_handle.write("watchdog-after-rotation\n")
+                watchdog_handle.flush()
+                self.assertEqual(
+                    proxy.read_text(encoding="utf-8"), "proxy-after-rotation\n"
+                )
+                self.assertEqual(
+                    watchdog.read_text(encoding="utf-8"), "watchdog-after-rotation\n"
+                )
+
+    def test_rotate_core_logs_waits_for_complete_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            original = "full-line-xxxxxxxxxxxx\npartial-no-newline"
+            proxy.write_text(original, encoding="utf-8")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 10):
+                self.assertEqual(runner.rotate_core_logs(logs), 0)
+            self.assertEqual(proxy.read_text(encoding="utf-8"), original)
+            self.assertFalse((logs / "proxy.log.1").exists())
+            with proxy.open("a", encoding="utf-8") as fh:
+                fh.write("-completed\n")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 10):
+                self.assertEqual(runner.rotate_core_logs(logs), 1)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"),
+                "full-line-xxxxxxxxxxxx\npartial-no-newline-completed\n",
+            )
+            self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+
+    def test_rotate_core_logs_aborts_on_partial_append_without_touching_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            proxy.write_text("gen-old-0\n", encoding="utf-8")
+            (logs / "proxy.log.1").write_text("prev-1\n", encoding="utf-8")
+            (logs / "proxy.log.2").write_text("prev-2\n", encoding="utf-8")
+            real_open = pathlib.Path.open
+            appended = {"done": False}
+
+            class _MidLineAppendFile:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def __enter__(self) -> "_MidLineAppendFile":
+                    return self
+
+                def __exit__(self, *exc: Any) -> bool:
+                    self._inner.close()
+                    return False
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+                def read(self, *args: Any) -> bytes:
+                    content = self._inner.read(*args)
+                    if not appended["done"] and self._inner.tell() > 0:
+                        appended["done"] = True
+                        with real_open(proxy, "a", encoding="utf-8") as writer:
+                            writer.write("partial-line-without-newline")
+                    return content
+
+            def hooked_open(self: pathlib.Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(self, mode, *args, **kwargs)
+                if self == proxy and "r+" in mode:
+                    return _MidLineAppendFile(fh)
+                return fh
+
+            with mock.patch.object(pathlib.Path, "open", hooked_open), mock.patch.object(
+                runner, "_LOG_MAX_BYTES", 5
+            ):
+                self.assertEqual(runner.rotate_core_logs(logs), 0)
+            self.assertTrue(appended["done"])
+            expected_active = "gen-old-0\npartial-line-without-newline"
+            self.assertEqual(proxy.read_text(encoding="utf-8"), expected_active)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"), "prev-1\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.2").read_text(encoding="utf-8"), "prev-2\n"
+            )
+            self.assertFalse((logs / "proxy.log.3").exists())
+            self.assertEqual(
+                [p.name for p in logs.iterdir() if p.name.endswith(".tmp")], []
+            )
+            # Once the writer completes the line, rotation shifts without loss/dupes.
+            with proxy.open("a", encoding="utf-8") as fh:
+                fh.write("-completed\n")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 5):
+                self.assertEqual(runner.rotate_core_logs(logs), 1)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"),
+                expected_active + "-completed\n",
+            )
+            self.assertEqual(
+                (logs / "proxy.log.2").read_text(encoding="utf-8"), "prev-1\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.3").read_text(encoding="utf-8"), "prev-2\n"
+            )
+            self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+
+    def test_rotate_core_logs_bounded_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            for name in ("proxy.log", "watchdog.log"):
+                path = logs / name
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 1):
+                    for i in range(5):
+                        with path.open("a", encoding="utf-8") as fh:
+                            fh.write(f"{name}-gen-{i}\n")
+                        self.assertEqual(runner.rotate_core_logs(logs), 1)
+                self.assertFalse((logs / f"{name}.4").exists())
+                for idx in range(1, 4):
+                    self.assertTrue((logs / f"{name}.{idx}").exists())
+                self.assertEqual(
+                    (logs / f"{name}.1").read_text(encoding="utf-8").strip(),
+                    f"{name}-gen-4",
+                )
+                self.assertEqual(
+                    (logs / f"{name}.3").read_text(encoding="utf-8").strip(),
+                    f"{name}-gen-2",
+                )
+                self.assertEqual(path.read_text(encoding="utf-8"), "")
+
+    def test_log_triggers_aux_log_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs = runner.LOGS_DIR
+            runner.LOGS_DIR = t / "logs"
+            runner.LOGS_DIR.mkdir()
+            try:
+                (runner.LOGS_DIR / "proxy.log").write_text(
+                    "proxy-line-xxxxxxxxxxxx\n", encoding="utf-8"
+                )
+                (runner.LOGS_DIR / "watchdog.log").write_text(
+                    "watchdog-line-xxxxxxxxxxxx\n", encoding="utf-8"
+                )
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 20), mock.patch.dict(
+                    os.environ, {"AO_NO_STDOUT_LOG": "1"}
+                ):
+                    runner.log("trigger-rotation")
+                self.assertEqual(
+                    (runner.LOGS_DIR / "proxy.log.1").read_text(encoding="utf-8"),
+                    "proxy-line-xxxxxxxxxxxx\n",
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "watchdog.log.1").read_text(encoding="utf-8"),
+                    "watchdog-line-xxxxxxxxxxxx\n",
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "proxy.log").read_text(encoding="utf-8"), ""
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "watchdog.log").read_text(encoding="utf-8"), ""
+                )
+            finally:
+                runner.LOGS_DIR = orig_logs
+
+    def test_rotate_core_logs_runner_rename_and_prune_preserves_core_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "runner.log").write_text("runner-old\n", encoding="utf-8")
+            (logs / "proxy.log").write_text("proxy-old\n", encoding="utf-8")
+            (logs / "watchdog.log").write_text("watchdog-old\n", encoding="utf-8")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 5):
+                self.assertEqual(runner.rotate_core_logs(logs), 3)
+            self.assertFalse((logs / "runner.log").exists())
+            self.assertEqual(
+                (logs / "runner.log.1").read_text(encoding="utf-8"), "runner-old\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"), "proxy-old\n"
+            )
+            self.assertEqual(
+                (logs / "watchdog.log.1").read_text(encoding="utf-8"),
+                "watchdog-old\n",
+            )
+            old_ts = time.time() - (20 * 86400)
+            for path in logs.iterdir():
+                if path.is_file():
+                    os.utime(path, (old_ts, old_ts))
+            removed = runner.prune_old_logs(logs, retention_days=14)
+            self.assertEqual(removed, 0)
+            for name in (
+                "runner.log.1",
+                "proxy.log",
+                "proxy.log.1",
+                "proxy.log.lock",
+                "watchdog.log",
+                "watchdog.log.1",
+                "watchdog.log.lock",
+            ):
+                self.assertTrue((logs / name).exists(), name)
 
     def test_save_json_atomic_concurrent_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -820,7 +1294,7 @@ class TestRunnerHelpers(unittest.TestCase):
                 try:
                     barrier.wait(timeout=5)
                     runner.update_queue_item_status(
-                        qpath, idx, proj, "done", {"last_error": f"err-{idx}"}
+                        qpath, f"task-{idx}", proj, "done", {"last_error": f"err-{idx}"}
                     )
                 except BaseException as exc:
                     errors.append(exc)
@@ -837,6 +1311,145 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertEqual(updated[idx]["task_id"], f"task-{idx}")
                 self.assertEqual(updated[idx]["status"], "done")
                 self.assertEqual(updated[idx]["last_error"], f"err-{idx}")
+
+    def test_update_queue_item_status_targets_task_id_after_reorder_and_preserves_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            proj = {"name": "demo", "branch": "staging"}
+            wrapper = {
+                "schema": 2,
+                "meta": {"owner": "ops", "keep": [1, 2, 3]},
+                "tasks": [
+                    {"task_id": "task-a", "title": "A", "status": "done", "custom_a": True},
+                    {"task_id": "task-b", "title": "B", "status": "in_progress", "custom_b": {"x": 1}},
+                    {"task_id": "task-c", "title": "C", "status": "pending", "custom_c": "keep"},
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+
+            # Simulate cleanup/archiving + reorder shifting task-b from index 1 to 0.
+            with runner.queue_lock(qpath):
+                items, wrapper_doc = runner.load_queue_document(qpath)
+                items = [items[1], items[2]]  # task-a archived/removed, task-b now index 0
+                items[0]["status"] = "pending"
+                runner.save_queue(qpath, items, wrapper_doc)
+
+            # Update by task_id: body must hit task-b, never the shifted index 1 (task-c).
+            runner.update_queue_item_status(
+                qpath, "task-b", proj, "done", {"commit_msg": "done-b", "remove_me": None}
+            )
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["schema"], 2)
+            self.assertEqual(doc["meta"], {"owner": "ops", "keep": [1, 2, 3]})
+            by_id = {i["task_id"]: i for i in doc["tasks"]}
+            self.assertEqual(by_id["task-b"]["status"], "done")
+            self.assertEqual(by_id["task-b"]["commit_msg"], "done-b")
+            self.assertEqual(by_id["task-b"]["custom_b"], {"x": 1})
+            self.assertEqual(by_id["task-c"]["status"], "pending")
+            self.assertEqual(by_id["task-c"]["custom_c"], "keep")
+
+            # Unknown task_id must be a no-op, not touch another item.
+            before = qpath.read_text(encoding="utf-8")
+            runner.update_queue_item_status(qpath, "missing-task", proj, "blocked")
+            self.assertEqual(qpath.read_text(encoding="utf-8"), before)
+
+    def test_update_queue_item_status_concurrent_preserves_wrapper_and_unknown_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            count = 8
+            wrapper = {
+                "format": "v2",
+                "custom_meta": {"trace": "abc"},
+                "tasks": [
+                    {
+                        "task_id": f"task-{idx}",
+                        "title": f"Task {idx}",
+                        "status": "pending",
+                        "unknown_field": f"keep-{idx}",
+                    }
+                    for idx in range(count)
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+            proj = {"name": "demo", "branch": "staging"}
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(count)
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    runner.update_queue_item_status(
+                        qpath, f"task-{idx}", proj, "done", {"last_error": f"err-{idx}"}
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["format"], "v2")
+            self.assertEqual(doc["custom_meta"], {"trace": "abc"})
+            for idx, item in enumerate(doc["tasks"]):
+                self.assertEqual(item["task_id"], f"task-{idx}")
+                self.assertEqual(item["status"], "done")
+                self.assertEqual(item["last_error"], f"err-{idx}")
+                self.assertEqual(item["unknown_field"], f"keep-{idx}")
+
+    def test_pop_claim_is_atomic_under_queue_lock_and_preserves_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            qpath = t / "queue.json"
+            wrapper = {
+                "version": 3,
+                "meta": {"owner": "ops"},
+                "tasks": [
+                    {
+                        "task_id": "only-task",
+                        "title": "Only",
+                        "status": "pending",
+                        "unknown_field": {"keep": True},
+                    }
+                ],
+            }
+            runner.save_json_atomic(qpath, wrapper)
+            proj = {"name": "demo", "branch": "staging"}
+            pstate = {"completed": [], "blocked": []}
+
+            claims: list[str] = []
+            claims_lock = threading.Lock()
+            barrier = threading.Barrier(6)
+
+            def worker() -> None:
+                barrier.wait(timeout=5)
+                popped = runner.pop_next_queued_task(qpath, proj, pstate, claim=True)
+                if popped is not None:
+                    with claims_lock:
+                        claims.append(popped[1]["task_id"])
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(claims, ["only-task"])
+
+            doc = json.loads(qpath.read_text(encoding="utf-8"))
+            self.assertIsInstance(doc, dict)
+            self.assertEqual(doc["version"], 3)
+            self.assertEqual(doc["meta"], {"owner": "ops"})
+            self.assertEqual(doc["tasks"][0]["status"], "in_progress")
+            self.assertEqual(doc["tasks"][0]["unknown_field"], {"keep": True})
+
+            # Already claimed -> no other caller can select it.
+            self.assertIsNone(runner.pop_next_queued_task(qpath, proj, pstate, claim=True))
 
     def test_save_state_merges_daily_usage_and_cooldowns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -980,7 +1593,7 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertTrue(reason.startswith("low_disk:"))
             with mock.patch.object(runner, "disk_free_percent", return_value=50.0), mock.patch.object(
-                runner, "is_on_battery", return_value=True
+                runner, "battery_status", return_value=runner.BatteryStatus(True, None, False)
             ):
                 ok, reason = runner.check_preflight_guards({"pause_on_battery": True}, {}, p)
                 self.assertEqual((ok, reason), (False, "on_battery"))
@@ -1283,6 +1896,73 @@ class TestRunnerHelpers(unittest.TestCase):
                 runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "err")
             ):
                 self.assertIsNone(runner.is_on_battery())
+            with mock.patch.object(runner.subprocess, "run", side_effect=OSError("no pmset")):
+                self.assertIsNone(runner.is_on_battery())
+
+    def test_parse_pmset_battery_percent_and_charging(self) -> None:
+        discharging = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1234)\t14%; discharging; 2:05 remaining present: true\n"
+        )
+        status = runner.parse_pmset_battery(discharging)
+        self.assertEqual(status, runner.BatteryStatus(True, 14, False))
+
+        high = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1234)\t82%; discharging; 4:30 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(high), runner.BatteryStatus(True, 82, False))
+
+        ac_charged = (
+            "Now drawing from 'AC Power'\n"
+            " -InternalBattery-0 (id=1234)\t100%; charged; 0:00 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(ac_charged), runner.BatteryStatus(False, 100, False))
+
+        ac_charging = (
+            "Now drawing from 'AC Power'\n"
+            " -InternalBattery-0 (id=1234)\t41%; charging; 0:45 remaining present: true\n"
+        )
+        self.assertEqual(runner.parse_pmset_battery(ac_charging), runner.BatteryStatus(False, 41, True))
+
+        self.assertEqual(
+            runner.parse_pmset_battery("unknown output"), runner.BatteryStatus(None, None, None)
+        )
+        self.assertEqual(runner.parse_pmset_battery(""), runner.BatteryStatus(None, None, None))
+
+    def test_battery_status_returns_percent_from_mocked_macos_and_linux(self) -> None:
+        mac_out = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=1)\t35%; discharging; 3:10 remaining present: true\n"
+        )
+        with mock.patch.object(runner.sys, "platform", "darwin"), mock.patch.object(
+            runner.shutil, "which", return_value="/usr/bin/pmset"
+        ), mock.patch.object(
+            runner.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, mac_out, ""),
+        ):
+            self.assertEqual(runner.battery_status(), runner.BatteryStatus(True, 35, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp) / "power_supply"
+            ps.mkdir()
+            bat = ps / "BAT0"
+            bat.mkdir()
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "capacity").write_text("64\n", encoding="utf-8")
+            (ps / "AC").mkdir()
+            (ps / "AC" / "type").write_text("Mains\n", encoding="utf-8")
+            (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
+            with mock.patch.object(runner.sys, "platform", "linux"), mock.patch.object(
+                runner,
+                "_linux_power_supply_status",
+                return_value=runner._linux_power_supply_status(ps),
+            ) as spy:
+                status = runner.battery_status()
+            self.assertEqual(status, runner.BatteryStatus(True, 64, False))
+            spy.assert_called_once_with(pathlib.Path("/sys/class/power_supply"))
 
     def test_linux_power_supply_battery_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1296,16 +1976,26 @@ class TestRunnerHelpers(unittest.TestCase):
                 for key, value in attrs.items():
                     (d / key).write_text(value + "\n", encoding="utf-8")
 
-            add_supply("BAT0", "Battery", status="Discharging")
+            add_supply("BAT0", "Battery", status="Discharging", capacity="13")
             add_supply("AC", "Mains", online="0")
             self.assertIs(runner._linux_power_supply_on_battery(ps), True)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 13, False)
+            )
 
             (ps / "AC" / "online").write_text("1\n", encoding="utf-8")
             self.assertIs(runner._linux_power_supply_on_battery(ps), False)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(False, 13, False)
+            )
 
             (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
             (ps / "BAT0" / "status").write_text("Charging\n", encoding="utf-8")
+            (ps / "BAT0" / "capacity").write_text("77\n", encoding="utf-8")
             self.assertIs(runner._linux_power_supply_on_battery(ps), False)
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(False, 77, True)
+            )
 
             # USB-C/Wireless supply counts as external power even without a "Mains" node.
             (ps / "AC" / "online").write_text("0\n", encoding="utf-8")
@@ -1315,6 +2005,152 @@ class TestRunnerHelpers(unittest.TestCase):
 
             empty = pathlib.Path(tmp) / "missing"
             self.assertIsNone(runner._linux_power_supply_on_battery(empty))
+            self.assertEqual(
+                runner._linux_power_supply_status(empty), runner.BatteryStatus(None, None, None)
+            )
+
+    def test_linux_power_supply_percent_from_energy_and_charge_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = pathlib.Path(tmp) / "power_supply"
+            bat = ps / "BAT0"
+            bat.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "energy_now").write_text("2500\n", encoding="utf-8")
+            (bat / "energy_full").write_text("10000\n", encoding="utf-8")
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 25, False)
+            )
+
+            (bat / "energy_now").unlink()
+            (bat / "energy_full").unlink()
+            (bat / "charge_now").write_text("4500\n", encoding="utf-8")
+            (bat / "charge_full").write_text("5000\n", encoding="utf-8")
+            self.assertEqual(
+                runner._linux_power_supply_status(ps), runner.BatteryStatus(True, 90, False)
+            )
+
+    def test_check_preflight_battery_threshold_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            with mock.patch.object(runner, "disk_free_percent", return_value=50.0):
+
+                def guard(cfg: dict, status: runner.BatteryStatus) -> tuple[bool, str]:
+                    with mock.patch.object(runner, "battery_status", return_value=status):
+                        return runner.check_preflight_guards(cfg, {}, p)
+
+                # Default threshold is 20: low pauses, high keeps working, 20 is not below.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 15, False)),
+                    (False, "on_battery:15%<20%"),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 20, False)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 80, False)),
+                    (True, ""),
+                )
+                # Custom threshold.
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 50},
+                        runner.BatteryStatus(True, 40, False),
+                    ),
+                    (False, "on_battery:40%<50%"),
+                )
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 50},
+                        runner.BatteryStatus(True, 60, False),
+                    ),
+                    (True, ""),
+                )
+                # Legacy/explicit any-battery threshold when percent unavailable or disabled.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, None, False)),
+                    (False, "on_battery"),
+                )
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": True, "pause_on_battery_pct": 0},
+                        runner.BatteryStatus(True, 90, False),
+                    ),
+                    (False, "on_battery"),
+                )
+                # AC and charging never pause.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(False, 5, False)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(False, 5, True)),
+                    (True, ""),
+                )
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(True, 5, True)),
+                    (True, ""),
+                )
+                # false disables even with a low battery and configured threshold.
+                self.assertEqual(
+                    guard(
+                        {"pause_on_battery": False, "pause_on_battery_pct": 95},
+                        runner.BatteryStatus(True, 5, False),
+                    ),
+                    (True, ""),
+                )
+                # Unavailable detection never pauses.
+                self.assertEqual(
+                    guard({"pause_on_battery": True}, runner.BatteryStatus(None, None, None)),
+                    (True, ""),
+                )
+                # guard reason deduplication uses the same "on_battery" key.
+                self.assertEqual(
+                    runner.guard_reason_key("on_battery:15%<20%"), runner.guard_reason_key("on_battery")
+                )
+
+    def test_resolve_battery_guard_config_precedence_and_defaults(self) -> None:
+        self.assertEqual(runner.resolve_battery_guard_config({}), (False, 0.0))
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery_pct": 50}), (False, 0.0)
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": False, "pause_on_battery_pct": 50}),
+            (False, 0.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": True}), (True, 20.0)
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": "true", "pause_on_battery_pct": "35"}
+            ),
+            (True, 35.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": "not-a-number"}
+            ),
+            (True, 20.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": 150}
+            ),
+            (True, 100.0),
+        )
+        self.assertEqual(
+            runner.resolve_battery_guard_config(
+                {"pause_on_battery": True, "pause_on_battery_pct": -5}
+            ),
+            (True, 0.0),
+        )
+        # Explicit false wins over a truthy string value on pause_on_battery_pct.
+        self.assertEqual(
+            runner.resolve_battery_guard_config({"pause_on_battery": "no", "pause_on_battery_pct": 80}),
+            (False, 0.0),
+        )
 
 
 class TestPrCiHelpers(unittest.TestCase):
@@ -1722,16 +2558,34 @@ class TestRoleModelRouting(unittest.TestCase):
             self.assertEqual(run_mock.call_count, 2)
             self.assertGreater(state["model_cooldowns"]["groq-reviewer-m"], time.time())
 
-    def test_pick_models_demotes_cooled_primary_behind_fallbacks(self) -> None:
+    def test_pick_models_skips_cooled_primary_when_healthy_fallbacks_exist(self) -> None:
         cfg = {"primary_model": "m-primary", "fallback_models": ["m-fb1", "m-fb2"]}
         state = {
             "projects": {},
             "daily_usage": {},
             "model_cooldowns": {"m-primary": time.time() + 600},
         }
-        self.assertEqual(
-            runner.pick_models(cfg, state), ["m-fb1", "m-fb2", "m-primary"]
-        )
+        self.assertEqual(runner.pick_models(cfg, state), ["m-fb1", "m-fb2"])
+        # With no healthy alternative the chain is empty so invoke_opencode()
+        # waits for the cooldown instead of calling the cooling primary.
+        only_primary = {"primary_model": "m-primary", "fallback_models": []}
+        self.assertEqual(runner.pick_models(only_primary, state), [])
+
+    def test_pick_models_quota_exhausted_primary_in_both_maps_not_reinserted(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fb1", "m-fb2"],
+        }
+        future = time.time() + 600
+        state = {
+            "projects": {},
+            "daily_usage": {},
+            "model_cooldowns": {"m-primary": future},
+            "model_quota_cooldowns": {"m-primary": future},
+        }
+        # Quota-exhausted primary must be skipped entirely, and the 429 reorder
+        # must not drop m-fb1 or re-append the removed primary.
+        self.assertEqual(runner.pick_models(cfg, state), ["m-fb1", "m-fb2"])
 
     def test_invoke_waits_for_cooldown_then_retries_chain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1749,19 +2603,30 @@ class TestRoleModelRouting(unittest.TestCase):
             state = {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
             rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
             ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+            waits: list[float] = []
+
+            def expire_cooldowns(seconds: float) -> bool:
+                waits.append(seconds)
+                # Simulate the cooldown window elapsing while we sleep.
+                for key in list(state.get("model_cooldowns", {})):
+                    state["model_cooldowns"][key] = 0
+                return False
+
             with mock.patch.object(runner, "LOGS_DIR", t / "logs"), mock.patch.object(
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", side_effect=[rate_limited, rate_limited, ok_proc]
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(
+                runner, "sleep_or_stop", side_effect=expire_cooldowns
+            ), mock.patch.object(runner, "check_proxy_health", return_value=None):
                 ok, _, used_model = runner.invoke_opencode(
                     repo, "ao-coder", "prompt", cfg, state, "label-wait-retry"
                 )
             self.assertTrue(ok)
             self.assertEqual(used_model, "m-primary")
             self.assertEqual(run_mock.call_count, 3)
-            sleep_mock.assert_called_once()
-            waited = sleep_mock.call_args.args[0]
+            self.assertEqual(len(waits), 1)
+            waited = waits[0]
             self.assertGreater(waited, 0)
             self.assertLessEqual(waited, 301)  # cooldown timestamps round to 0.1s
 
@@ -1783,7 +2648,7 @@ class TestRoleModelRouting(unittest.TestCase):
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", return_value=boom
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
                 ok, _, _used = runner.invoke_opencode(
                     repo, "ao-coder", "prompt", cfg, state, "label-no-wait"
                 )
@@ -1860,7 +2725,7 @@ class TestRoleModelRouting(unittest.TestCase):
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", return_value=ok_proc
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
                 ok, out, _used = runner.invoke_opencode(
                     repo,
                     "ao-coder",
@@ -1875,6 +2740,270 @@ class TestRoleModelRouting(unittest.TestCase):
             sleep_mock.assert_called_once()
             self.assertLessEqual(sleep_mock.call_args.args[0], 121)
             self.assertIn("429", out)
+
+
+class TestProxyCooldownSync(unittest.TestCase):
+    def setUp(self) -> None:
+        runner._reset_proxy_health_cache()
+        self.addCleanup(runner._reset_proxy_health_cache)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "demo-repo"
+        (self.tmp / "logs").mkdir(parents=True, exist_ok=True)
+        self._orig = (runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH)
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = self.tmp / "state" / "state.json"
+        runner.STATE_LOCK_PATH = self.tmp / "state" / "state.lock"
+        self.addCleanup(self._restore_paths)
+
+    def _restore_paths(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH = self._orig
+
+    def _state(self) -> dict:
+        return {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+
+    def test_sync_merges_active_proxy_model_cooldowns(self) -> None:
+        primary = "openrouter-local/nvidia/nemotron-3.5-lightning:free"
+        fallback = "groq-local/openai/gpt-oss-120b"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": [fallback],
+            "proxy_url": "http://proxy.test",
+        }
+        health = {
+            "ok": True,
+            "providers": {
+                "openrouter": {
+                    "model_cooldowns": {"nvidia/nemotron-3.5-lightning:free": 120.0},
+                    "keys": [],
+                },
+                "groq": {"model_cooldowns": {}, "keys": [{"cooldown_remaining_sec": 0.0}]},
+            },
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock:
+            merged = runner.sync_proxy_model_cooldowns(cfg, state)
+        health_mock.assert_called_once()
+        self.assertEqual(list(merged), [primary])
+        deadline = state["model_cooldowns"][primary]
+        self.assertGreaterEqual(deadline, before + 118)
+        self.assertLessEqual(deadline, time.time() + 122)
+        # The cooled proxy primary is skipped in favor of the healthy fallback.
+        self.assertEqual(runner.pick_models(cfg, state), [fallback])
+
+    def test_sync_treats_all_keys_cooling_as_provider_wide_cooldown(self) -> None:
+        model = "groq-local/openai/gpt-oss-120b"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": [],
+            "proxy_url": "http://keys.test",
+            "proxy_health_cache_sec": 0,
+        }
+        all_cooling = {
+            "providers": {
+                "groq": {
+                    "model_cooldowns": {},
+                    "keys": [
+                        {"cooldown_remaining_sec": 45.0},
+                        {"cooldown_remaining_sec": 30.0},
+                    ],
+                }
+            }
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(runner, "check_proxy_health", return_value=all_cooling):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertGreaterEqual(state["model_cooldowns"][model], before + 28)
+        self.assertEqual(runner.pick_models(cfg, state), [])
+
+        # One healthy key means the pool can serve the provider again.
+        one_ready = {
+            "providers": {
+                "groq": {
+                    "model_cooldowns": {},
+                    "keys": [
+                        {"cooldown_remaining_sec": 45.0},
+                        {"cooldown_remaining_sec": 0.0},
+                    ],
+                }
+            }
+        }
+        with mock.patch.object(runner, "check_proxy_health", return_value=one_ready):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertNotIn(model, state["model_cooldowns"])
+        self.assertEqual(runner.pick_models(cfg, state), [model])
+
+    def test_fresh_health_clears_proxy_cooldown_but_keeps_longer_runner_one(self) -> None:
+        model = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": ["tokenrouter-local/m-fb"],
+            "proxy_url": "http://stale.test",
+            "proxy_health_cache_sec": 0,
+        }
+        cooled = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 100.0},
+                    "keys": [],
+                }
+            }
+        }
+        healthy = {
+            "providers": {
+                "tokenrouter": {"model_cooldowns": {}, "keys": []}
+            }
+        }
+        state = self._state()
+        with mock.patch.object(runner, "check_proxy_health", return_value=cooled):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertIn(model, state["model_cooldowns"])
+
+        # A fresh /health snapshot without the model clears the proxy-sourced
+        # cooldown so a healthy model is not throttled by stale data.
+        with mock.patch.object(runner, "check_proxy_health", return_value=healthy):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertNotIn(model, state["model_cooldowns"])
+        self.assertEqual(runner.pick_models(cfg, state)[0], model)
+
+        # A runner-recorded cooldown extending beyond the proxy deadline wins.
+        state = self._state()
+        with mock.patch.object(runner, "check_proxy_health", return_value=cooled):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        shorter_marker = state["_proxy_model_cooldowns"][model]
+        state["model_cooldowns"][model] = max(
+            shorter_marker, time.time() + 900
+        )
+        with mock.patch.object(runner, "check_proxy_health", return_value=healthy):
+            runner.sync_proxy_model_cooldowns(cfg, state)
+        self.assertGreater(state["model_cooldowns"][model], time.time() + 800)
+
+    def test_health_cache_shares_fetch_and_ages_deadline(self) -> None:
+        model = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": model,
+            "fallback_models": [],
+            "proxy_url": "http://cache.test",
+        }
+        health = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 120.0},
+                    "keys": [],
+                }
+            }
+        }
+        state = self._state()
+        before = time.time()
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock:
+            runner.sync_proxy_model_cooldowns(cfg, state)
+            first_deadline = state["model_cooldowns"][model]
+            runner.sync_proxy_model_cooldowns(cfg, state)
+            second_deadline = state["model_cooldowns"][model]
+        # Cached snapshot served both calls without re-fetching or extending.
+        health_mock.assert_called_once()
+        self.assertGreaterEqual(first_deadline, before + 118)
+        self.assertLessEqual(second_deadline, first_deadline + 0.2)
+
+        # Cache can be disabled when callers need a fresh fetch each time.
+        runner._reset_proxy_health_cache()
+        cfg_fresh = dict(cfg, proxy_health_cache_sec=0)
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as fresh_mock:
+            runner.sync_proxy_model_cooldowns(cfg_fresh, self._state())
+            runner.sync_proxy_model_cooldowns(cfg_fresh, self._state())
+        self.assertEqual(fresh_mock.call_count, 2)
+
+    def test_proxy_unavailability_falls_back_to_runner_state(self) -> None:
+        primary = "tokenrouter-local/m-primary"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": ["tokenrouter-local/m-fb"],
+            "opencode_timeout_sec": 5,
+            "proxy_url": "http://unavailable.test",
+        }
+        state = self._state()
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=None
+        ), mock.patch.object(runner, "run_cmd", return_value=ok_proc) as run_mock:
+            ok, _, used_model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, "label-proxy-down"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(used_model, primary)
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertNotIn(primary, state["model_cooldowns"])
+
+    def test_check_proxy_health_returns_none_on_timeout(self) -> None:
+        with mock.patch.object(
+            runner.urllib.request, "urlopen", side_effect=TimeoutError("timed out")
+        ):
+            self.assertIsNone(
+                runner.check_proxy_health("http://127.0.0.1:1", timeout=0.05)
+            )
+
+    def test_parallel_workers_avoid_proxy_cooled_primary(self) -> None:
+        primary = "tokenrouter-local/m-primary"
+        fallback = "tokenrouter-local/m-fb"
+        cfg = {
+            "primary_model": primary,
+            "fallback_models": [fallback],
+            "opencode_timeout_sec": 5,
+            "proxy_url": "http://parallel.test",
+        }
+        health = {
+            "providers": {
+                "tokenrouter": {
+                    "model_cooldowns": {"m-primary": 300.0},
+                    "keys": [],
+                }
+            }
+        }
+        state = self._state()
+        invoked: list[str] = []
+        invoked_lock = threading.Lock()
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        barrier = threading.Barrier(3)
+        results: dict[int, tuple[bool, str]] = {}
+
+        def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            with invoked_lock:
+                invoked.append(cmd[cmd.index("-m") + 1])
+            return ok_proc
+
+        def worker(index: int) -> None:
+            barrier.wait(timeout=5)
+            ok, _, model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, f"parallel-{index}"
+            )
+            results[index] = (ok, model)
+
+        with mock.patch.object(
+            runner, "check_proxy_health", return_value=health
+        ) as health_mock, mock.patch.object(runner, "run_cmd", side_effect=fake_run):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 3)
+        for ok, model in results.values():
+            self.assertTrue(ok)
+            self.assertEqual(model, fallback)
+        self.assertEqual(invoked, [fallback, fallback, fallback])
+        health_mock.assert_called_once()
+        self.assertGreater(state["model_cooldowns"][primary], time.time())
 
 
 class TestRunnerProjectCycle(unittest.TestCase):
@@ -1934,7 +3063,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
         self,
         *,
         test_codes: list[int] | None = None,
-        guard_results: list[tuple[int, str]] | None = None,
+        guard_results: list[tuple[int, str] | BaseException] | None = None,
     ) -> mock.Mock:
         orig_run_cmd = runner.run_cmd
         test_codes = list(test_codes or [0])
@@ -1945,16 +3074,325 @@ class TestRunnerProjectCycle(unittest.TestCase):
             cwd: pathlib.Path,
             timeout: int,
             shell: bool = False,
+            **kwargs: object,
         ) -> subprocess.CompletedProcess[str]:
             if isinstance(cmd, str):
                 rc = test_codes.pop(0) if len(test_codes) > 1 else test_codes[0]
                 return subprocess.CompletedProcess([cmd], rc, f"test rc={rc}\n", "")
             if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
-                rc, out = guard_results.pop(0) if len(guard_results) > 1 else guard_results[0]
+                entry = guard_results.pop(0) if len(guard_results) > 1 else guard_results[0]
+                if isinstance(entry, BaseException):
+                    raise entry
+                rc, out = entry
                 return subprocess.CompletedProcess(cmd, rc, out, "")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd)
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def _commit_task_change(self, filename: str, message: str) -> str:
+        (self.repo / filename).write_text("task change\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-m", message)
+        return runner.git_head(self.repo)
+
+    def _guard_sequence_patch(
+        self,
+        *,
+        initial_rc: int,
+        retry_rc: int,
+        retry_error: str,
+        commit_file: str = "feature.txt",
+        commit_message: str = "feat: push retry",
+    ):
+        """Mock GIT_GUARD: create a real local commit then return structured rc/rc."""
+        orig_run_cmd = runner.run_cmd
+        record: dict[str, object] = {
+            "guard_calls": [],
+            "internal_cmd": None,
+            "initial_commit": "",
+        }
+
+        def fake_run_cmd(
+            cmd: list[str] | str,
+            cwd: pathlib.Path,
+            timeout: int,
+            shell: bool = False,
+            **kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, str):
+                return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                record["guard_calls"].append(list(cmd))
+                if "--push-only" in cmd:
+                    if retry_rc == 0:
+                        return subprocess.CompletedProcess(cmd, 0, "pushed\n", "")
+                    status = (
+                        "rebase_conflict"
+                        if retry_rc == runner.GIT_GUARD_REBASE_CONFLICT_EXIT
+                        else "push_pending"
+                    )
+                    payload = {
+                        "status": status,
+                        "branch": cmd[-1],
+                        "commit": record["initial_commit"],
+                        "error": retry_error,
+                    }
+                    out = (
+                        "[git-guard] ERROR: simulated retry failure\n"
+                        f"[git-guard] RESULT: {json.dumps(payload)}\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, retry_rc, out, "")
+                record["internal_cmd"] = list(cmd)
+                sha = self._commit_task_change(commit_file, commit_message)
+                record["initial_commit"] = sha
+                status = (
+                    "rebase_conflict"
+                    if initial_rc == runner.GIT_GUARD_REBASE_CONFLICT_EXIT
+                    else "push_pending"
+                )
+                payload = {
+                    "status": status,
+                    "branch": cmd[-1],
+                    "commit": sha,
+                    "error": "fatal: unable to access origin",
+                }
+                out = (
+                    "[git-guard] ERROR: simulated post-commit failure\n"
+                    f"[git-guard] RESULT: {json.dumps(payload)}\n"
+                )
+                return subprocess.CompletedProcess(cmd, initial_rc, out, "")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
+
+        return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd), record
+
+    def test_git_guard_hook_failures_retry_with_sanitized_output(self) -> None:
+        hook_cases = [
+            (
+                "ruff-format",
+                "\x1b[31mruff-format\x1b[0m would reformat runner.py\n" + "x" * 2000,
+            ),
+            (
+                "prettier",
+                "\x1b[33m[prettier]\x1b[0m src/app.ts needs formatting\n" + "y" * 2000,
+            ),
+            (
+                "build error",
+                "\x1b[1mbuild failed\x1b[0m: npm run build exited 1\n" + "z" * 2000,
+            ),
+        ]
+        for label, hook_output in hook_cases:
+            with self.subTest(hook=label):
+                if self.queue_path.exists():
+                    self.queue_path.unlink()
+                self._write_queue([{"task_id": "hook-task", "title": "Hook Task"}])
+                log_path = self.tmp / "logs" / "runner.log"
+                if log_path.exists():
+                    log_path.unlink()
+                state = self._state()
+                cfg = self._cfg(max_review_rounds=2)
+                approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: hook fix"})
+                invoke = mock.Mock(
+                    side_effect=[
+                        (True, "", "model"),
+                        (True, approved, "model"),
+                        (True, "", "model"),
+                        (True, approved, "model"),
+                    ]
+                )
+                with (
+                    self._run_cmd_patch(guard_results=[(1, hook_output), (0, "pushed")]),
+                    mock.patch.object(runner, "invoke_opencode", invoke),
+                ):
+                    outcome = runner.run_project_cycle(
+                        self._proj(), cfg, state, False, False, True
+                    )
+                self.assertEqual(outcome, "done")
+                self.assertEqual(invoke.call_count, 4)
+                rework_prompt = invoke.call_args_list[2].args[2]
+                self.assertIn("PREVIOUS REVIEW / TEST ISSUES TO FIX", rework_prompt)
+                if "ruff" in hook_output:
+                    self.assertIn("ruff-format", rework_prompt)
+                elif "prettier" in hook_output:
+                    self.assertIn("prettier", rework_prompt)
+                else:
+                    self.assertIn("build failed", rework_prompt)
+                self.assertNotIn("\x1b", rework_prompt)
+                self.assertNotIn("x" * 1000, rework_prompt)
+                self.assertNotIn("y" * 1000, rework_prompt)
+                self.assertNotIn("z" * 1000, rework_prompt)
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertNotIn("\x1b", log_text)
+                self.assertIn("retrying after git-guard hook failure on round 1/2", log_text)
+                self.assertIn("(truncated)", log_text)
+                self.assertEqual(state["projects"]["demo"]["last_status"], "pushed:hook-task")
+                queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+                self.assertEqual(queued[0]["status"], "done")
+
+    def test_git_guard_timeout_blocks_cleanly_with_configurable_timeout(self) -> None:
+        self._write_queue([{"task_id": "timeout-task", "title": "Timeout Task"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=3, git_guard_timeout_sec=7)
+        seen_guard_timeouts: list[int] = []
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: timeout"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(
+            cmd: list[str] | str,
+            cwd: pathlib.Path,
+            timeout: int,
+            shell: bool = False,
+            **kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            if isinstance(cmd, str):
+                return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                seen_guard_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
+
+        with (
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(seen_guard_timeouts, [7])
+        self.assertEqual(invoke.call_count, 2)  # timeout is blocking, not a coder retry
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:timeout-task")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "timeout-task")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["guard_failure"], "timeout")
+        self.assertIn("timed out after 7s", blocked["issues"][0])
+        self.assertIs(blocked["pushed"], False)
+        self.assertEqual(blocked["round"], 1)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "git_push_failed")
+        self.assertEqual(queued[0]["guard_failure"], "timeout")
+        self.assertIn("timed out after 7s", queued[0]["issues"][0])
+        self.assertIs(queued[0]["pushed"], False)
+        self.assertFalse(runner.git_is_dirty(self.repo))
+
+    def test_git_guard_oserror_blocks_cleanly(self) -> None:
+        self._write_queue([{"task_id": "oserror-task", "title": "OSError Task"}])
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: oserror"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        with (
+            self._run_cmd_patch(guard_results=[OSError("spawn failed")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=2), state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:oserror-task")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["guard_failure"], "os_error")
+        self.assertIn("failed to launch", blocked["issues"][0])
+        self.assertIn("spawn failed", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "os_error")
+
+    def test_git_guard_last_round_hook_failure_blocks_with_details(self) -> None:
+        self._write_queue([{"task_id": "last-round", "title": "Last Round"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=2)
+        hook_output = "\x1b[31mruff-format\x1b[0m would reformat runner.py\n" + "q" * 2000
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: last round"})
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, approved, "model"),
+                (True, "", "model"),
+                (True, approved, "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(guard_results=[(1, hook_output), (1, hook_output)]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(invoke.call_count, 4)
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:last-round")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "last-round")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["guard_failure"], "hook_failure")
+        self.assertEqual(blocked["round"], 2)
+        self.assertIs(blocked["pushed"], False)
+        self.assertEqual(blocked["commit_msg"], "feat: last round")
+        self.assertTrue(blocked["issues"][0].startswith("Hook failed (rc=1):"))
+        self.assertIn("ruff-format", blocked["issues"][0])
+        self.assertNotIn("\x1b", blocked["issues"][0])
+        self.assertNotIn("q" * 1000, blocked["issues"][0])
+        self.assertIn("(truncated)", blocked["guard_output"])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "git_push_failed")
+        self.assertEqual(queued[0]["guard_failure"], "hook_failure")
+        self.assertEqual(queued[0]["round"], 2)
+        self.assertTrue(queued[0]["issues"][0].startswith("Hook failed (rc=1):"))
+        self.assertNotIn("\x1b", queued[0]["issues"][0])
+
+    def test_git_guard_hard_refusals_block_even_with_rounds_remaining(self) -> None:
+        cases = [
+            ("wrong_branch", "[git-guard] REFUSING PUSH: branch is 'feature', expected 'staging'"),
+            ("missing_remote", "[git-guard] REFUSING PUSH: no 'origin' remote configured"),
+            (
+                "sensitive_files",
+                "[git-guard] REFUSING COMMIT: sensitive or local-tool files detected:\n.env\n",
+            ),
+            ("secret_token", "[git-guard] REFUSING COMMIT: potential secret token detected in staged diff"),
+            ("rebase_conflict", "[git-guard] ERROR: rebase conflict against origin/staging; commit kept locally"),
+        ]
+        for label, guard_output in cases:
+            with self.subTest(refusal=label):
+                if self.queue_path.exists():
+                    self.queue_path.unlink()
+                self._write_queue([{"task_id": "guard-task", "title": "Guard Task"}])
+                state = self._state()
+                approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: guard"})
+                invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+                with (
+                    self._run_cmd_patch(guard_results=[(1, guard_output)]),
+                    mock.patch.object(runner, "invoke_opencode", invoke),
+                ):
+                    outcome = runner.run_project_cycle(
+                        self._proj(), self._cfg(max_review_rounds=3), state, False, False, True
+                    )
+                self.assertEqual(outcome, "blocked")
+                self.assertEqual(invoke.call_count, 2)
+                blocked = state["projects"]["demo"]["blocked"][0]
+                self.assertEqual(blocked["guard_failure"], "hard_refusal")
+                self.assertTrue(blocked["issues"][0].startswith("Guard refused (rc=1):"))
+                self.assertIn(guard_output.splitlines()[0].replace("[git-guard] ", ""), blocked["issues"][0])
+                self.assertEqual(
+                    blocked["issues"][0],
+                    f"Guard refused (rc=1): {runner.format_git_guard_output(guard_output)}",
+                )
+                queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+                self.assertEqual(queued[0]["status"], "blocked")
+                self.assertEqual(queued[0]["guard_failure"], "hard_refusal")
 
     def test_cycle_dry_run_and_skip_preconditions(self) -> None:
         state = self._state()
@@ -2192,6 +3630,49 @@ class TestRunnerProjectCycle(unittest.TestCase):
         invoke.assert_not_called()
         self.assertIn("checkout boom", state2["projects"]["demo"]["blocked"][0]["issues"][0])
 
+    def test_startup_recovery_restores_task_branch_then_cycle_runs_without_wrong_branch_skip(self) -> None:
+        self._git("checkout", "-b", "feature/crash")
+        self._write_queue([{"task_id": "after-recovery", "title": "After recovery"}])
+        state = {
+            "projects": {
+                "demo": {
+                    "completed": [],
+                    "blocked": [],
+                    "active_task": None,
+                    "last_status": "idle",
+                    "branch_switch": {
+                        "branch": "feature/crash",
+                        "base_branch": "staging",
+                        "task_id": "crashed-task",
+                        "recorded_at": "2026-01-01T00:00:00Z",
+                    },
+                }
+            },
+            "daily_usage": {},
+            "idle_notified": False,
+        }
+        runner.recover_interrupted_state(
+            [self._proj()], self._cfg(), state, allow_dirty=False
+        )
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        self.assertNotIn("branch_switch", state["projects"]["demo"])
+
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: after recovery"}), "model"),
+            ]
+        )
+        with mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, True, True
+            )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(
+            state["projects"]["demo"]["last_status"], "approved_no_push:after-recovery"
+        )
+        self.assertNotIn("wrong_branch", str(state["projects"]["demo"]["last_status"]))
+
     def test_coder_and_reviewer_failures_reset_queue_to_pending(self) -> None:
         self._write_queue([{"task_id": "coder-fail", "title": "Coder fail"}])
         state = self._state()
@@ -2221,6 +3702,190 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued2[0]["status"], "pending")
         self.assertEqual(queued2[0]["last_error"], "reviewer_failed")
+
+    def _assert_unhandled_cycle_cleanup(
+        self, state: dict[str, object], task_id: str, error_substr: str
+    ) -> None:
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate.get("active_task"))
+        self.assertNotIn("branch_switch", pstate)
+        self.assertIn("unhandled_error", str(pstate.get("last_status")))
+        self.assertIn(error_substr, str(pstate.get("last_error")))
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        self.assertFalse(runner.git_is_dirty(self.repo))
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertIn(error_substr, queued[0]["last_error"])
+        self.assertNotEqual(runner.git_branch(self.repo), "feature/err-task")
+        history_lines = runner.HISTORY_PATH.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(history_lines)
+        entry = json.loads(history_lines[-1])
+        self.assertEqual(entry["project"], "demo")
+        self.assertEqual(entry["task_id"], task_id)
+        self.assertEqual(entry["outcome"], "retry_later")
+        self.assertIn(error_substr, entry["error"])
+        saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+        saved_pstate = saved["projects"]["demo"]
+        self.assertIsNone(saved_pstate.get("active_task"))
+        self.assertIn("unhandled_error", str(saved_pstate.get("last_status")))
+        self.assertIn(error_substr, str(saved_pstate.get("last_error")))
+
+    def test_unhandled_coder_exception_cleans_queue_repo_branch_and_state(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-coder",
+                    "title": "Coder crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+            raise RuntimeError("coder exploded")
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-coder", "coder exploded")
+        self.assertEqual(runner.git_is_dirty(self.repo), False)
+
+    def test_unhandled_test_gate_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-gate",
+                    "title": "Gate crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+            return True, "", "model"
+
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
+            if isinstance(cmd, str):
+                raise RuntimeError("gate exploded")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
+
+        with (
+            mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd="true"), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-gate", "gate exploded")
+
+    def test_unhandled_reviewer_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-reviewer",
+                    "title": "Reviewer crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            if agent == "ao-coder":
+                (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return True, "", "model"
+            raise RuntimeError("reviewer exploded")
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-reviewer", "reviewer exploded")
+
+    def test_unhandled_git_guard_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-guard",
+                    "title": "Guard crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: guard"})
+
+        def fake_invoke(repo, agent, prompt, cfg, state, label, **kwargs):
+            if agent == "ao-coder":
+                (pathlib.Path(repo) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return True, "", "model"
+            return True, approved, "model"
+
+        orig_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
+            if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
+                raise RuntimeError("guard exploded")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
+
+        with (
+            mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-guard", "guard exploded")
+
+    def test_unhandled_step_log_write_exception_cleans_up(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "err-step-log",
+                    "title": "Step log crash",
+                    "branch": "feature/err-task",
+                }
+            ]
+        )
+        state = self._state()
+        orig_run_cmd = runner.run_cmd
+        orig_write_text = pathlib.Path.write_text
+
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
+            if cmd and str(cmd[0]) == str(runner.OPENCODE_BIN):
+                (pathlib.Path(cwd) / "wip.txt").write_text("wip\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "done\n", "")
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
+
+        def fake_write_text(self_path, data, *args, **kwargs):
+            if self_path.name == "demo-repo-coder-err-step-log-r1.log":
+                raise RuntimeError("step log exploded")
+            return orig_write_text(self_path, data, *args, **kwargs)
+
+        cfg = self._cfg(
+            primary_model="tokenrouter-local/demo-free",
+            max_opencode_free_calls_per_day=30,
+        )
+        with (
+            mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(pathlib.Path, "write_text", fake_write_text),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(test_cmd=""), cfg, state, False, False, False
+            )
+        self.assertEqual(outcome, "error")
+        self._assert_unhandled_cycle_cleanup(state, "err-step-log", "step log exploded")
 
     def test_architecture_tier_threaded_to_invocations_and_pauses_on_failure(self) -> None:
         self._write_queue(
@@ -2290,6 +3955,384 @@ class TestRunnerProjectCycle(unittest.TestCase):
         queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
         self.assertEqual(queued[0]["status"], "blocked")
         self.assertEqual(queued[0]["last_error"], "git_push_failed")
+
+    def test_git_push_failed_records_consistent_blocked_state_and_queue_metadata(self) -> None:
+        self._write_queue([{"task_id": "push-fail", "title": "Push Fail"}])
+        state = self._state()
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push fail"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        with (
+            self._run_cmd_patch(guard_results=[(1, "REFUSING PUSH: no 'origin' remote configured")]),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(max_review_rounds=2), state, False, False, True
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "git_push_failed:push-fail")
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"]
+        self.assertEqual(len(blocked), 1)
+        entry = blocked[0]
+        self.assertEqual(entry["task_id"], "push-fail")
+        self.assertEqual(entry["last_error"], "git_push_failed")
+        self.assertEqual(entry["guard_failure"], "hard_refusal")
+        self.assertIn("no 'origin' remote configured", entry["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], entry["last_error"])
+        self.assertEqual(queued[0]["issues"], entry["issues"])
+        self.assertEqual(queued[0]["guard_failure"], entry["guard_failure"])
+
+    def test_requeue_during_active_cycle_is_not_overwritten_by_save(self) -> None:
+        self._write_queue(
+            [
+                {
+                    "task_id": "old-blocked",
+                    "title": "Old Blocked",
+                    "status": "blocked",
+                    "last_error": "old failure",
+                    "issues": ["old failure"],
+                },
+                {"task_id": "next-task", "title": "Next Task", "status": "pending"},
+            ]
+        )
+        runner.save_json_atomic(
+            runner.STATE_PATH,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:old-blocked",
+                        "completed": [],
+                        "blocked": [
+                            {
+                                "task_id": "old-blocked",
+                                "title": "Old Blocked",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        state = runner.load_json(runner.STATE_PATH, self._state())
+        runner.seed_state_progress_baseline(state)
+        proj = self._proj(test_cmd="")
+        cfg = self._cfg(max_review_rounds=1)
+        requeued_during_cycle: list[int] = []
+        calls: list[str] = []
+
+        def fake_invoke(
+            repo: pathlib.Path,
+            agent: str,
+            prompt: str,
+            cfg_arg: dict[str, object],
+            state_arg: dict[str, object],
+            step: str,
+            **kwargs: object,
+        ) -> tuple[bool, str, str]:
+            calls.append(agent)
+            if agent == "ao-coder":
+                # Simulate an external `--requeue old-blocked` while the cycle is active.
+                requeued_during_cycle.append(
+                    runner.requeue_task(proj, cfg, "old-blocked")
+                )
+                return True, "", "model"
+            return (
+                True,
+                json.dumps(
+                    {
+                        "verdict": "CHANGES_REQUESTED",
+                        "summary": "still broken",
+                        "issues": ["still broken"],
+                    }
+                ),
+                "model",
+            )
+
+        with mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke):
+            outcome = runner.run_project_cycle(proj, cfg, state, False, True, True)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(requeued_during_cycle, [0])
+        self.assertEqual(calls, ["ao-coder", "ao-reviewer"])
+        saved = json.loads(runner.STATE_PATH.read_text(encoding="utf-8"))
+        blocked_ids = [b.get("task_id") for b in saved["projects"]["demo"]["blocked"]]
+        self.assertNotIn("old-blocked", blocked_ids)
+        self.assertIn("next-task", blocked_ids)
+        new_entry = next(
+            b for b in saved["projects"]["demo"]["blocked"] if b.get("task_id") == "next-task"
+        )
+        self.assertEqual(new_entry["last_error"], "still broken")
+        self.assertEqual(new_entry["issues"], ["still broken"])
+        queued = {t["task_id"]: t for t in json.loads(self.queue_path.read_text(encoding="utf-8"))}
+        self.assertEqual(queued["old-blocked"]["status"], "pending")
+        self.assertEqual(queued["next-task"]["status"], "blocked")
+
+    def test_git_guard_no_changes_blocks_without_done_or_push(self) -> None:
+        self._write_queue([{"task_id": "no-op", "title": "No op"}])
+        state = self._state()
+        invoke = mock.Mock(
+            side_effect=[
+                (True, "", "model"),
+                (True, json.dumps({"verdict": "APPROVED", "commit_message": "feat: x"}), "model"),
+            ]
+        )
+        with (
+            self._run_cmd_patch(
+                guard_results=[(runner.GIT_GUARD_NO_CHANGES_EXIT, "[git-guard] No staged changes to commit (no_changes_to_commit).")]
+            ),
+            mock.patch.object(runner, "invoke_opencode", invoke),
+        ):
+            outcome = runner.run_project_cycle(
+                self._proj(), self._cfg(), state, False, False, False
+            )
+        self.assertEqual(outcome, "blocked")
+        pstate = state["projects"]["demo"]
+        self.assertEqual(pstate["last_status"], "blocked:no-op")
+        self.assertEqual(pstate["completed"], [])
+        self.assertIsNone(pstate["active_task"])
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "no-op")
+        self.assertEqual(blocked["last_error"], "no_changes_to_commit")
+        self.assertEqual(blocked["issues"], ["no_changes_to_commit"])
+        self.assertIs(blocked["pushed"], False)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["last_error"], "no_changes_to_commit")
+        self.assertEqual(queued[0]["issues"], ["no_changes_to_commit"])
+        self.assertIs(queued[0]["pushed"], False)
+        history = [
+            json.loads(line)
+            for line in runner.HISTORY_PATH.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(history[-1]["outcome"], "blocked")
+        self.assertEqual(history[-1]["error"], "no_changes_to_commit")
+        self.assertIs(history[-1]["pushed"], False)
+        self.assertFalse(runner.git_is_dirty(self.repo))
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+
+    def test_push_failure_after_commit_preserves_pending_then_retries_without_coder_and_runs_pr_ci(self) -> None:
+        self._write_queue(
+            [{"task_id": "push-retry", "title": "Push Retry", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(
+            max_review_rounds=1,
+            open_pr=True,
+            wait_for_ci=True,
+            push_retry_backoff_sec=0,
+        )
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push retry"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=0,
+            retry_error="",
+        )
+        with (
+            patch,
+            mock.patch.object(runner, "invoke_opencode", invoke),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/42")
+            ),
+            mock.patch.object(runner, "poll_pr_checks", return_value=("passed", "")),
+        ):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+
+        self.assertEqual(outcome, "retry_later")
+        self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        marker = queued[0]["push_pending"]
+        self.assertEqual(marker["task_id"], "push-retry")
+        self.assertEqual(marker["branch"], "feature")
+        self.assertEqual(marker["commit"], record["initial_commit"])
+        self.assertIn("unable to access origin", marker["last_error"])
+        self.assertEqual(marker["attempts"], 1)
+        self.assertEqual(queued[0]["last_error"], marker["last_error"])
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate["active_task"])
+        self.assertEqual(pstate["last_status"], "push_pending:push-retry")
+        self.assertEqual(pstate["blocked"], [])
+        self.assertEqual(pstate["completed"], [])
+
+        invoke_retry = mock.Mock()
+        with (
+            patch,
+            mock.patch.object(runner, "invoke_opencode", invoke_retry),
+            mock.patch.object(
+                runner, "ensure_pull_request", return_value=(True, "https://github.com/o/r/pull/42")
+            ) as ensure_pr,
+            mock.patch.object(runner, "poll_pr_checks", return_value=("passed", "")) as poll,
+        ):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+
+        self.assertEqual(outcome2, "done")
+        invoke_retry.assert_not_called()
+        ensure_pr.assert_called_once()
+        poll.assert_called_once()
+        guard_calls = record["guard_calls"]
+        self.assertEqual(len(guard_calls), 2)
+        self.assertEqual(
+            guard_calls[1],
+            [str(runner.GIT_GUARD), "--push-only", str(self.repo), "feature"],
+        )
+        completed = state["projects"]["demo"]["completed"][-1]
+        self.assertEqual(completed["task_id"], "push-retry")
+        self.assertIs(completed["pushed"], True)
+        self.assertEqual(completed["pr_url"], "https://github.com/o/r/pull/42")
+        self.assertEqual(completed["ci_status"], "passed")
+        self.assertEqual(state["projects"]["demo"]["last_status"], "pushed:push-retry")
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "done")
+        self.assertNotIn("push_pending", queued2[0])
+        self.assertNotIn("last_error", queued2[0])
+
+    def test_push_pending_retry_conflict_blocks_with_actionable_details(self) -> None:
+        self._write_queue(
+            [{"task_id": "push-conflict", "title": "Push Conflict", "branch": "feature"}]
+        )
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=1, push_retry_backoff_sec=0)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=runner.GIT_GUARD_REBASE_CONFLICT_EXIT,
+            retry_error="CONFLICT (content): Merge conflict in feature.txt",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        self.assertEqual(invoke.call_count, 2)
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "blocked")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 2)
+        pstate = state["projects"]["demo"]
+        self.assertIsNone(pstate["active_task"])
+        self.assertEqual(pstate["last_status"], "git_push_failed:push-conflict")
+        blocked = pstate["blocked"][0]
+        self.assertEqual(blocked["task_id"], "push-conflict")
+        self.assertEqual(blocked["guard_failure"], "rebase_conflict")
+        self.assertEqual(blocked["last_error"], "git_push_failed")
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertEqual(blocked["branch"], "feature")
+        self.assertIn("Rebase conflict", blocked["issues"][0])
+        self.assertIn("CONFLICT (content)", blocked["issues"][0])
+        self.assertIn("Resolve manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "rebase_conflict")
+        self.assertNotIn("push_pending", queued[0])
+        self.assertEqual(runner.git_branch(self.repo), "staging")
+
+    def test_push_pending_retry_exhausted_blocks_with_actionable_details(self) -> None:
+        self._write_queue([{"task_id": "push-exhaust", "title": "Push Exhaust"}])
+        state = self._state()
+        cfg = self._cfg(
+            max_review_rounds=1,
+            push_retry_max_attempts=2,
+            push_retry_backoff_sec=0,
+        )
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: push"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_error="fatal: remote rejected the push",
+            commit_message="feat: push",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        queued1 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued1[0]["push_pending"]["attempts"], 1)
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "blocked")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 2)
+        blocked = state["projects"]["demo"]["blocked"][0]
+        self.assertEqual(blocked["task_id"], "push-exhaust")
+        self.assertEqual(blocked["guard_failure"], "push_retry_exhausted")
+        self.assertEqual(blocked["attempts"], 2)
+        self.assertEqual(blocked["max_attempts"], 2)
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertEqual(blocked["branch"], "staging")
+        self.assertIn("Push retry failed 2/2 times", blocked["issues"][0])
+        self.assertIn("remote rejected the push", blocked["issues"][0])
+        self.assertIn("push manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "push_retry_exhausted")
+        self.assertNotIn("push_pending", queued[0])
+
+    def test_initial_push_conflict_blocks_with_actionable_details(self) -> None:
+        self._write_queue([{"task_id": "initial-conflict", "title": "Initial Conflict"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=3)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: conflict"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_REBASE_CONFLICT_EXIT,
+            retry_rc=0,
+            retry_error="",
+            commit_message="feat: conflict",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual(invoke.call_count, 2)
+        blocked = state["projects"]["demo"]["blocked"][0]
+        self.assertEqual(blocked["guard_failure"], "rebase_conflict")
+        self.assertEqual(blocked["commit"], record["initial_commit"])
+        self.assertIn("Rebase conflict", blocked["issues"][0])
+        self.assertIn("Resolve manually", blocked["issues"][0])
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "blocked")
+        self.assertEqual(queued[0]["guard_failure"], "rebase_conflict")
+
+    def test_push_pending_respects_backoff_before_retrying(self) -> None:
+        self._write_queue([{"task_id": "push-wait", "title": "Push Wait"}])
+        state = self._state()
+        cfg = self._cfg(max_review_rounds=1, push_retry_backoff_sec=120)
+        approved = json.dumps({"verdict": "APPROVED", "commit_message": "feat: wait"})
+        invoke = mock.Mock(side_effect=[(True, "", "model"), (True, approved, "model")])
+        patch, record = self._guard_sequence_patch(
+            initial_rc=runner.GIT_GUARD_PUSH_PENDING_EXIT,
+            retry_rc=0,
+            retry_error="",
+            commit_message="feat: wait",
+        )
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke):
+            outcome1 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome1, "retry_later")
+        self.assertEqual(len(record["guard_calls"]), 1)
+        queued = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued[0]["status"], "pending")
+        self.assertIn("next_retry_at", queued[0]["push_pending"])
+
+        invoke2 = mock.Mock()
+        with patch, mock.patch.object(runner, "invoke_opencode", invoke2):
+            outcome2 = runner.run_project_cycle(self._proj(), cfg, state, False, False, False)
+        self.assertEqual(outcome2, "retry_later")
+        invoke2.assert_not_called()
+        self.assertEqual(len(record["guard_calls"]), 1)
+        queued2 = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(queued2[0]["status"], "pending")
+        self.assertEqual(queued2[0]["push_pending"]["commit"], record["initial_commit"])
 
     def test_cycle_records_history_for_done_blocked_retry_later(self) -> None:
         self._write_queue([{"task_id": "history-done", "title": "History Done"}])
@@ -2834,6 +4877,266 @@ class TestDependencyGatingAndRequeue(unittest.TestCase):
         self.assertIn("project 'missing' not found", messages)
         self.assertIn("task 'missing-task' not found", messages)
 
+    def test_requeue_preserves_queue_wrapper_and_unknown_fields(self) -> None:
+        cfg_path = self.tmp / "projects.json"
+        cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self._proj()]}),
+            encoding="utf-8",
+        )
+        wrapper = {
+            "schema": 4,
+            "meta": {"owner": "ops"},
+            "tasks": [
+                {
+                    "task_id": "task-one",
+                    "title": "Task One",
+                    "status": "blocked",
+                    "last_error": "boom",
+                    "unknown_field": {"keep": True},
+                },
+                {"task_id": "task-two", "title": "Task Two", "status": "pending"},
+            ],
+        }
+        runner.save_json_atomic(self.queue_path, wrapper)
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:task-one",
+                        "completed": [],
+                        "blocked": [{"task_id": "task-one", "issues": ["boom"]}],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path), "--project", "demo", "--requeue", "task-one"]),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(runner, "log"),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        doc = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 4)
+        self.assertEqual(doc["meta"], {"owner": "ops"})
+        self.assertEqual([t["task_id"] for t in doc["tasks"]], ["task-one", "task-two"])
+        requeued = doc["tasks"][0]
+        self.assertEqual(requeued["status"], "pending")
+        self.assertEqual(requeued["previous_error"], "boom")
+        self.assertEqual(requeued["unknown_field"], {"keep": True})
+
+    def test_recover_interrupted_state_preserves_wrapper_and_unknown_fields(self) -> None:
+        wrapper = {
+            "schema": 7,
+            "meta": {"trace": "recover"},
+            "tasks": [
+                {
+                    "task_id": "interrupted-one",
+                    "title": "Interrupted",
+                    "status": "in_progress",
+                    "unknown_field": "keep",
+                },
+                {"task_id": "next-one", "title": "Next", "status": "pending", "extra": 5},
+            ],
+        }
+        runner.save_json_atomic(self.queue_path, wrapper)
+        proj = {"name": "demo", "path": str(self.tmp / "repo"), "branch": "staging"}
+        state = {"projects": {"demo": {"completed": [], "blocked": []}}}
+        runner.recover_interrupted_state([proj], {"queues_dir": str(self.queues)}, state, allow_dirty=False)
+        doc = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["schema"], 7)
+        self.assertEqual(doc["meta"], {"trace": "recover"})
+        first, second = doc["tasks"]
+        self.assertEqual(first["status"], "pending")
+        self.assertEqual(first["last_error"], "interrupted_before_completion")
+        self.assertIn("recovered_at", first)
+        self.assertEqual(first["unknown_field"], "keep")
+        self.assertEqual(second["status"], "pending")
+        self.assertEqual(second["extra"], 5)
+
+
+class TestQueueStateReconcile(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.queues = self.tmp / "queues"
+        self.queues.mkdir()
+        self.queue_path = self.queues / "demo.json"
+        self.state_path = self.tmp / "state" / "state.json"
+        self.cfg_path = self.tmp / "projects.json"
+        self.orig = (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.HISTORY_PATH,
+        )
+        runner.LOGS_DIR = self.tmp / "logs"
+        runner.STATE_PATH = self.state_path
+        runner.STATE_LOCK_PATH = self.state_path.with_name("state.lock")
+        runner.HISTORY_PATH = self.state_path.with_name("history.jsonl")
+        self.proj = {
+            "name": "demo",
+            "path": str(self.tmp / "repo"),
+            "branch": "staging",
+            "enabled": True,
+        }
+        self.cfg_path.write_text(
+            json.dumps({"queues_dir": str(self.queues), "projects": [self.proj]}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        runner.LOGS_DIR, runner.STATE_PATH, runner.STATE_LOCK_PATH, runner.HISTORY_PATH = self.orig
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["runner.py", *argv]),
+            mock.patch.object(runner, "wait_for_proxy", side_effect=AssertionError("proxy must not be checked")),
+            mock.patch.object(runner, "check_proxy_health", side_effect=AssertionError("proxy must not be checked")),
+            mock.patch.object(runner, "invoke_opencode", side_effect=AssertionError("LLM must not be called")),
+            redirect_stdout(buf),
+        ):
+            rc = runner.main()
+        return rc, buf.getvalue()
+
+    def test_reconcile_dry_run_reports_chain_mcp_pending_blocked_conflict_without_side_effects(self) -> None:
+        runner.save_json_atomic(
+            self.queue_path,
+            [
+                {"task_id": "chain-mcp", "title": "Chain MCP", "status": "pending"},
+                {"task_id": "orphan-run", "title": "Orphan Run", "status": "in_progress"},
+            ],
+        )
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "blocked:chain-mcp",
+                        "completed": [],
+                        "blocked": [
+                            {
+                                "task_id": "chain-mcp",
+                                "title": "Chain MCP",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        queue_before = self.queue_path.read_text(encoding="utf-8")
+        state_before = self.state_path.read_text(encoding="utf-8")
+        rc, out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Queue/state reconcile (dry-run)", out)
+        self.assertIn("pending-in-queue-but-state-blocked: chain-mcp: Chain MCP", out)
+        self.assertIn("orphaned-in-progress: orphan-run: Orphan Run", out)
+        self.assertIn("Dry-run only: no files were modified", out)
+        self.assertEqual(self.queue_path.read_text(encoding="utf-8"), queue_before)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), state_before)
+        self.assertFalse((self.tmp / "state" / "runner.lock").exists())
+
+    def test_reconcile_apply_repairs_all_drift_and_is_idempotent(self) -> None:
+        runner.save_json_atomic(
+            self.queue_path,
+            [
+                {"task_id": "chain-mcp", "title": "Chain MCP", "status": "pending"},
+                {
+                    "task_id": "blocked-missing",
+                    "title": "Blocked Missing",
+                    "status": "blocked",
+                    "last_error": "push failed",
+                    "issues": ["push failed"],
+                },
+                {"task_id": "orphan-pending", "title": "Orphan Pending", "status": "in_progress"},
+                {"task_id": "orphan-done", "title": "Orphan Done", "status": "in_progress"},
+                {
+                    "task_id": "done-queue",
+                    "title": "Done Queue",
+                    "status": "done",
+                    "pushed": True,
+                    "commit_msg": "feat: done queue",
+                },
+                {"task_id": "state-done", "title": "State Done", "status": "pending"},
+            ],
+        )
+        runner.save_json_atomic(
+            self.state_path,
+            {
+                "projects": {
+                    "demo": {
+                        "last_status": "coding:orphan-done",
+                        "completed": [
+                            {"task_id": "orphan-done", "title": "Orphan Done"},
+                            {"task_id": "state-done", "title": "State Done"},
+                        ],
+                        "blocked": [
+                            {
+                                "task_id": "chain-mcp",
+                                "title": "Chain MCP",
+                                "last_error": "old failure",
+                                "issues": ["old failure"],
+                            }
+                        ],
+                    }
+                },
+                "daily_usage": {},
+                "idle_notified": False,
+            },
+        )
+        rc_dry, dry_out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc_dry, 1)
+        for expected in (
+            "pending-in-queue-but-state-blocked: chain-mcp",
+            "blocked-in-queue-missing-from-state: blocked-missing",
+            "orphaned-in-progress: orphan-pending",
+            "orphaned-in-progress: orphan-done",
+            "completed-mismatch (queue_done_missing_state): done-queue",
+            "completed-mismatch (state_completed_queue_not_done): state-done",
+        ):
+            self.assertIn(expected, dry_out)
+
+        rc_apply, apply_out = self._run_cli(
+            ["--config", str(self.cfg_path), "--reconcile", "--apply"]
+        )
+        self.assertEqual(rc_apply, 0, apply_out)
+        self.assertIn("Queue/state reconcile (apply)", apply_out)
+        self.assertIn("repairs applied:", apply_out)
+        saved_state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        pstate = saved_state["projects"]["demo"]
+        blocked_ids = [b.get("task_id") for b in pstate["blocked"]]
+        self.assertEqual(blocked_ids, ["blocked-missing"])
+        blocked_entry = pstate["blocked"][0]
+        self.assertEqual(blocked_entry["last_error"], "push failed")
+        self.assertEqual(blocked_entry["issues"], ["push failed"])
+        completed_ids = {c.get("task_id") for c in pstate["completed"]}
+        self.assertEqual(completed_ids, {"orphan-done", "state-done", "done-queue"})
+
+        queued = {t["task_id"]: t for t in json.loads(self.queue_path.read_text(encoding="utf-8"))}
+        self.assertEqual(queued["chain-mcp"]["status"], "pending")
+        self.assertEqual(queued["blocked-missing"]["status"], "blocked")
+        self.assertEqual(queued["orphan-pending"]["status"], "pending")
+        self.assertEqual(queued["orphan-pending"]["last_error"], "interrupted_before_completion")
+        self.assertIn("recovered_at", queued["orphan-pending"])
+        self.assertEqual(queued["orphan-done"]["status"], "done")
+        self.assertEqual(queued["done-queue"]["status"], "done")
+        self.assertEqual(queued["state-done"]["status"], "done")
+
+        rc_clean, clean_out = self._run_cli(["--config", str(self.cfg_path), "--reconcile"])
+        self.assertEqual(rc_clean, 0, clean_out)
+        self.assertIn("status: clean", clean_out)
+
 
 class TestParallelRepoWorkers(unittest.TestCase):
     def setUp(self) -> None:
@@ -3049,6 +5352,127 @@ class TestParallelRepoWorkers(unittest.TestCase):
         self.assertEqual(order, ["task-1", "task-2", "task-3"])
         self.assertEqual(outcomes, ["done", "done", "done"])
 
+    def test_repo_worker_restarts_after_fatal_exception_with_backoff(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+            "worker_restart_max_backoff_sec": 0.04,
+            "worker_max_restarts": 3,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        coordinator = runner.RunCoordinator(["demo"], max_concurrency=1)
+        delays: list[float] = []
+
+        def fake_wait(delay: float) -> bool:
+            delays.append(delay)
+            return False
+
+        def fake_loop(proj, cfg, state, **kwargs):
+            if fake_loop.calls == 0:
+                fake_loop.calls += 1
+                raise RuntimeError("worker crashed once")
+            fake_loop.calls += 1
+            return ["done"]
+
+        fake_loop.calls = 0
+        with (
+            mock.patch.object(runner, "_run_repo_worker_loop", side_effect=fake_loop),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            outcomes = runner.run_repo_worker(
+                proj,
+                cfg,
+                state,
+                coordinator=coordinator,
+                guard_paths=[self.tmp],
+                watch_queues=False,
+            )
+        self.assertEqual(outcomes, ["done"])
+        self.assertEqual(fake_loop.calls, 2)
+        self.assertEqual(delays, [0.01])
+
+    def test_repo_worker_bounded_backoff_then_propagates_fatal_error(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+            "worker_restart_max_backoff_sec": 0.025,
+            "worker_max_restarts": 2,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+        delays: list[float] = []
+
+        def fake_wait(delay: float) -> bool:
+            delays.append(delay)
+            return False
+
+        with (
+            mock.patch.object(
+                runner, "_run_repo_worker_loop", side_effect=RuntimeError("persistent crash")
+            ),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner.run_repo_worker(
+                    proj,
+                    cfg,
+                    state,
+                    guard_paths=[self.tmp],
+                    watch_queues=False,
+                )
+        self.assertEqual(delays, [0.01, 0.02])
+
+    def test_worker_stop_during_backoff_exits_cleanly(self) -> None:
+        cfg = {
+            "queues_dir": str(self.tmp / "queues"),
+            "queue_only": True,
+            "min_free_disk_pct": 0,
+            "worker_restart_backoff_sec": 0.01,
+        }
+        proj = self._project("demo")
+        state: dict[str, object] = {"projects": {}, "daily_usage": {}, "idle_notified": False}
+
+        def fake_wait(delay: float) -> bool:
+            return True
+
+        with (
+            mock.patch.object(runner, "_run_repo_worker_loop", side_effect=RuntimeError("crash")),
+            mock.patch.object(runner, "_worker_wait_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+        ):
+            outcomes = runner.run_repo_worker(
+                proj,
+                cfg,
+                state,
+                guard_paths=[self.tmp],
+                watch_queues=False,
+            )
+        self.assertEqual(outcomes, [])
+
+    def test_parallel_worker_fatal_error_exits_runner_nonzero_for_watchdog(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha"), self._project("beta")],
+            max_parallel_repos=2,
+        )
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(
+                runner, "run_repo_worker", side_effect=RuntimeError("worker thread died")
+            ),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 1)
+
     def test_stop_wakes_all_idle_workers_concurrently(self) -> None:
         cfg = {
             "queues_dir": str(self.tmp / "queues"),
@@ -3193,6 +5617,102 @@ class TestParallelRepoWorkers(unittest.TestCase):
         self.assertGreaterEqual(notify_time, max(idle_times.values()))
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(saved["idle_notified"])
+
+    def test_sequential_retry_later_uses_short_backoff_without_idle_notification(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=1,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=2,
+            retry_backoff_max_sec=30,
+        )
+        waits: list[int] = []
+        notifications: list[tuple[str, str]] = []
+
+        def fake_wait(wait_sec, watch_paths, watch_queues=True):
+            waits.append(int(wait_sec))
+            return True
+
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="retry_later"),
+            mock.patch.object(
+                runner, "notify_macos", side_effect=lambda *a: notifications.append(a)
+            ),
+            mock.patch.object(runner, "wait_for_queue_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        # First wait is the between-project active pause (1s); the pass wait is
+        # the short retry backoff (2s), not the 900s idle wait.
+        self.assertEqual(waits, [1, 2])
+        self.assertEqual(notifications, [])
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertFalse(saved.get("idle_notified"))
+
+    def test_sequential_all_idle_uses_idle_wait_and_notifies(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=15,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=2,
+        )
+        waits: list[int] = []
+        notifications: list[tuple[str, str]] = []
+
+        def fake_wait(wait_sec, watch_paths, watch_queues=True):
+            waits.append(int(wait_sec))
+            return True
+
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="skip"),
+            mock.patch.object(
+                runner, "notify_macos", side_effect=lambda *a: notifications.append(a)
+            ),
+            mock.patch.object(runner, "wait_for_queue_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(waits, [900])
+        self.assertEqual(len(notifications), 1)
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved["idle_notified"])
+
+    def test_sequential_retry_backoff_wakes_promptly_on_stop(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=15,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=60,
+        )
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="error"),
+            mock.patch.object(runner, "notify_macos"),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 5.0)
 
 
 class TestHistoryStats(unittest.TestCase):
@@ -3353,6 +5873,382 @@ class TestHistoryStats(unittest.TestCase):
                 runner.HISTORY_PATH = orig_history
 
 
+
+
+class TestTimeoutsEarlyAbortAndStopAwareWaits(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "demo-repo"
+        self.repo.mkdir()
+        self.logs = self.tmp / "logs"
+        self.logs.mkdir()
+        self.orig = (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.OPENCODE_BIN,
+        )
+        runner.LOGS_DIR = self.logs
+        runner.STATE_PATH = self.tmp / "state" / "state.json"
+        runner.STATE_LOCK_PATH = self.tmp / "state" / "state.lock"
+        runner.STOP_SENTINEL = self.tmp / "state" / "stop.requested"
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+        self.addCleanup(self._restore_runner)
+
+    def _restore_runner(self) -> None:
+        (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.OPENCODE_BIN,
+        ) = self.orig
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+
+    def _state(self) -> dict:
+        return {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+
+    def _fake_opencode_script(self, body: str) -> pathlib.Path:
+        script = self.tmp / "fake-opencode"
+        script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def test_resolve_role_timeout_precedence_and_defaults(self) -> None:
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "coder"), 900)
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "reviewer"), 300)
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "orchestrator"), 300)
+        self.assertEqual(
+            runner.resolve_role_timeout_sec({}, None), runner.DEFAULT_OPENCODE_TIMEOUT_SEC
+        )
+        # Explicit opencode_timeout_sec is the fallback when no role key is set.
+        self.assertEqual(runner.resolve_role_timeout_sec({"opencode_timeout_sec": 42}, "coder"), 42)
+        self.assertEqual(runner.resolve_role_timeout_sec({"opencode_timeout_sec": 42}, "reviewer"), 42)
+        # Role key wins over opencode_timeout_sec; project wins over global.
+        cfg = {
+            "opencode_timeout_sec": 42,
+            "coder_timeout_sec": 11,
+            "reviewer_timeout_sec": 12,
+            "orchestrator_timeout_sec": 13,
+        }
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "coder"), 11)
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "reviewer"), 12)
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "orchestrator"), 13)
+        self.assertEqual(
+            runner.resolve_role_timeout_sec(cfg, "coder", {"coder_timeout_sec": 7}), 7
+        )
+        self.assertEqual(runner.resolve_role_timeout_sec({"coder_timeout_sec": 0}, "coder"), 1)
+
+    def test_invoke_opencode_passes_resolved_role_timeout(self) -> None:
+        fake = subprocess.CompletedProcess([], 0, "ok\n", "")
+        cases = [
+            ("ao-coder", {"coder_timeout_sec": 123}, 123),
+            ("ao-reviewer", {"reviewer_timeout_sec": 45}, 45),
+            ("ao-orchestrator", {"orchestrator_timeout_sec": 67}, 67),
+            ("ao-coder", {}, 900),
+            ("ao-reviewer", {}, 300),
+            ("ao-orchestrator", {}, 300),
+            ("ao-coder", {"opencode_timeout_sec": 77}, 77),
+        ]
+        for agent, overrides, expected_timeout in cases:
+            with self.subTest(agent=agent, overrides=overrides):
+                cfg = {"primary_model": "m-primary", "fallback_models": [], **overrides}
+                with mock.patch.object(runner, "run_cmd", return_value=fake) as run_mock:
+                    ok, _, _ = runner.invoke_opencode(
+                        self.repo, agent, "prompt", cfg, self._state(), f"timeout-{agent}"
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(run_mock.call_args.args[2], expected_timeout)
+
+    def test_process_group_timeout_kills_child_processes(self) -> None:
+        pidfile = self.tmp / "child.pid"
+        script = self._fake_opencode_script(
+            f"sleep 60 &\necho $! > {pidfile}\nwait\n"
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            runner.run_cmd([str(script)], self.repo, timeout=0.5)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertTrue(pidfile.exists())
+        child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        alive = True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            except PermissionError:
+                pass
+            time.sleep(0.05)
+        self.assertFalse(alive, f"child process {child_pid} lingered after timeout")
+        self.assertEqual(caught.exception.cmd, [str(script)])
+
+    def test_early_abort_detector_requires_repeated_patterns(self) -> None:
+        self.assertFalse(runner.should_abort_rate_limited_output("HTTP 429 rate limit exceeded"))
+        self.assertTrue(
+            runner.should_abort_rate_limited_output(
+                "HTTP 429 rate limit exceeded\nHTTP 429 rate limit exceeded\nHTTP 429 rate limit exceeded"
+            )
+        )
+        self.assertTrue(runner.should_abort_rate_limited_output("fail-fast\nfail-fast\nfail-fast"))
+        self.assertEqual(runner.count_rate_limit_abort_hits("429\n429\nok"), 2)
+        self.assertTrue(runner.should_abort_rate_limited_output("429\n429", threshold=2))
+
+    def test_run_cmd_early_aborts_on_repeated_rate_limit_output(self) -> None:
+        code = (
+            "import time\n"
+            "for _ in range(30):\n"
+            "    print('HTTP 429 rate limit exceeded', flush=True)\n"
+            "    time.sleep(0.03)\n"
+            "time.sleep(30)\n"
+        )
+        t0 = time.monotonic()
+        proc = runner.run_cmd(
+            [sys.executable, "-c", code],
+            self.repo,
+            timeout=20,
+            early_abort=lambda text: runner.should_abort_rate_limited_output(text, 3),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(getattr(proc, "early_aborted", False))
+        self.assertLess(elapsed, 8.0)
+        self.assertIn("429", proc.stdout)
+
+    def test_invoke_early_abort_falls_back_to_next_model(self) -> None:
+        counter = self.tmp / "calls.txt"
+        script = self._fake_opencode_script(
+            f"counter={counter}\n"
+            "n=0\n"
+            "[ -f \"$counter\" ] && n=$(cat \"$counter\")\n"
+            "n=$((n+1))\n"
+            "echo \"$n\" > \"$counter\"\n"
+            "if [ \"$n\" -eq 1 ]; then\n"
+            "  i=0\n"
+            "  while [ \"$i\" -lt 20 ]; do\n"
+            "    echo 'HTTP 429 rate limit exceeded (fail-fast)' >&2\n"
+            "    i=$((i+1))\n"
+            "    sleep 0.02\n"
+            "  done\n"
+            "  sleep 30\n"
+            "fi\n"
+            "echo ok\n"
+        )
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fallback"],
+            "coder_timeout_sec": 10,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, out, used_model = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "early-fallback"
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(ok)
+        self.assertEqual(used_model, "m-fallback")
+        self.assertIn("ok", out)
+        self.assertLess(elapsed, 5.0)
+
+    def test_invoke_early_abort_writes_step_log(self) -> None:
+        script = self._fake_opencode_script(
+            "i=0\n"
+            "while [ \"$i\" -lt 20 ]; do\n"
+            "  echo 'HTTP 429 rate limit exceeded (fail-fast)' >&2\n"
+            "  i=$((i+1))\n"
+            "  sleep 0.02\n"
+            "done\n"
+            "sleep 30\n"
+        )
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-only",
+            "fallback_models": [],
+            "coder_timeout_sec": 10,
+            "rate_limit_retries": 0,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, _, _ = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "early-log"
+        )
+        self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        step_log = self.logs / "demo-repo-early-log.log"
+        self.assertTrue(step_log.exists())
+        text = step_log.read_text(encoding="utf-8")
+        self.assertIn("AGENT: ao-coder", text)
+        self.assertIn("EARLY_ABORT", text)
+        self.assertIn("429", text)
+
+    def test_invoke_timeout_kills_group_and_writes_step_log(self) -> None:
+        script = self._fake_opencode_script("echo 'partial output before hang'\nsleep 30\n")
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-timeout",
+            "fallback_models": [],
+            "coder_timeout_sec": 1,
+            "rate_limit_retries": 0,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, out, _ = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "timeout-log"
+        )
+        elapsed = time.monotonic() - t0
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 6.0)
+        self.assertIn("Timed out after 1s", out)
+        step_log = self.logs / "demo-repo-timeout-log.log"
+        self.assertTrue(step_log.exists())
+        text = step_log.read_text(encoding="utf-8")
+        self.assertIn("AGENT: ao-coder", text)
+        self.assertIn("MODEL: m-timeout", text)
+        self.assertIn("RC: timeout", text)
+        self.assertIn("TIMEOUT_SEC: 1", text)
+        self.assertIn("partial output before hang", text)
+
+    def test_invoke_rate_limit_wait_interrupted_by_stop_sentinel(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": [],
+            "coder_timeout_sec": 5,
+            "rate_limit_retries": 3,
+            "rate_limit_wait_max_sec": 600,
+            "fallback_cooldown_sec": 300,
+        }
+        rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
+        runner.STOP_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with mock.patch.object(runner, "run_cmd", return_value=rate_limited):
+            ok, _, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, self._state(), "stop-wait"
+            )
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 3.0)
+
+    def test_invoke_quota_and_context_errors_skip_429_cooldown_and_wait(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fb"],
+            "coder_timeout_sec": 5,
+            "rate_limit_retries": 2,
+            "rate_limit_wait_max_sec": 900,
+            "fallback_cooldown_sec": 300,
+            "quota_cooldown_sec": 3600,
+        }
+        quota = subprocess.CompletedProcess([], 1, "Quota Exceeded for model", "")
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        state = self._state()
+        with mock.patch.object(
+            runner, "run_cmd", side_effect=[quota, ok_proc]
+        ) as run_mock, mock.patch.object(runner, "sleep_or_stop") as sleep_mock:
+            ok, _, used_model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, "quota-fallback"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(used_model, "m-fb")
+        self.assertEqual(run_mock.call_count, 2)
+        sleep_mock.assert_not_called()
+        self.assertNotIn("m-primary", state.get("model_cooldowns", {}))
+        self.assertIn("m-primary", state.get("model_quota_cooldowns", {}))
+
+        # All models quota-exhausted: no 429 wait/retry loop on the next call.
+        state2 = self._state()
+        state2["model_quota_cooldowns"] = {"m-primary": time.time() + 600}
+        cfg_single = {**cfg, "fallback_models": []}
+        with mock.patch.object(runner, "run_cmd") as run_mock2, mock.patch.object(
+            runner, "sleep_or_stop"
+        ) as sleep_mock2:
+            ok2, out2, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg_single, state2, "quota-exhausted"
+            )
+        self.assertFalse(ok2)
+        self.assertEqual(run_mock2.call_count, 0)
+        self.assertNotIn("429 rate-limit", out2)
+        sleep_mock2.assert_not_called()
+
+        context = subprocess.CompletedProcess(
+            [],
+            1,
+            "Request too large for model `m-primary` on tokens per minute (TPM): Limit 8000",
+            "",
+        )
+        state3 = self._state()
+        with mock.patch.object(runner, "run_cmd", return_value=context) as run_mock3, mock.patch.object(
+            runner, "sleep_or_stop"
+        ) as sleep_mock3:
+            ok3, _, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg_single, state3, "context-size"
+            )
+        self.assertFalse(ok3)
+        self.assertEqual(run_mock3.call_count, 1)
+        sleep_mock3.assert_not_called()
+        self.assertEqual(state3.get("model_cooldowns", {}), {})
+
+    def test_poll_pr_checks_stop_interrupts_sleep_and_poll_is_clamped(self) -> None:
+        self.assertEqual(runner.resolve_pr_ci_config({"ci_poll_sec": 0}, {}, {})["ci_poll_sec"], 1)
+        self.assertEqual(runner.resolve_pr_ci_config({"ci_poll_sec": -5}, {}, {})["ci_poll_sec"], 1)
+        pending = subprocess.CompletedProcess(
+            [], 0, json.dumps([{"name": "tests", "state": "PENDING", "bucket": "pending"}]), ""
+        )
+        # poll_sec=0 is clamped to 1s and passed to the stop-aware wait helper.
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=pending
+        ), mock.patch.object(runner, "sleep_or_stop", return_value=True) as wait_mock:
+            status, detail = runner.poll_pr_checks(self.repo, "feature", 60, 0)
+        self.assertEqual(status, "stopped")
+        self.assertIn("stop", detail)
+        self.assertEqual(wait_mock.call_args.args[0], 1)
+
+        runner.STOP_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=pending
+        ):
+            status2, detail2 = runner.poll_pr_checks(self.repo, "feature", 60, 1)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertEqual(status2, "stopped")
+        self.assertIn("stop", detail2)
+        self.assertLess(elapsed, 3.0)
+
+    def test_sleep_or_stop_interruptible_by_event(self) -> None:
+        def set_event() -> None:
+            time.sleep(0.1)
+            runner._STOP_EVENT.set()
+
+        th = threading.Thread(target=set_event, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        stopped = runner.sleep_or_stop(10)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertTrue(stopped)
+        self.assertLess(elapsed, 2.0)
 
 
 if __name__ == "__main__":

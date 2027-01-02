@@ -204,6 +204,31 @@ class TestPreviewCLI(unittest.TestCase):
         self.assertIn("[in_progress] running: Running task", out)
         self.assertNotIn("=== disabled", out)
 
+    def test_pending_blocked_conflict_is_reported_not_hidden(self) -> None:
+        self.queue_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "task_id": "blocked-task",
+                        "title": "Already blocked",
+                        "status": "pending",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        queue_before = self.queue_path.read_text(encoding="utf-8")
+        state_before = self.state_path.read_text(encoding="utf-8")
+        rc, out, err = self._run_main(["--config", str(self.cfg_path)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("conflicts:", out)
+        self.assertIn(
+            "pending-in-queue-but-state-blocked: blocked-task: Already blocked", out
+        )
+        self.assertIn("runner.py --reconcile", out)
+        self.assertEqual(self.queue_path.read_text(encoding="utf-8"), queue_before)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), state_before)
+
     def test_pending_queue_shows_waiting_on_for_unmet_dependencies(self) -> None:
         self.queue_path.write_text(
             json.dumps(

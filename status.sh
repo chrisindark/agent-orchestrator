@@ -7,25 +7,44 @@ PY="$DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./status.sh [--help]
+Usage: ./status.sh [--brief|--json|-h|--help]
 
-Takes no arguments. Prints, in order:
-  1. Proxy health (GET /health on 127.0.0.1:$PROXY_PORT, default 47821).
-  2. Process state for proxy/watchdog PID files (RUNNING/STOPPED).
-  3. Per-project state from state/state.json (last status, active task,
-     completed/blocked counts) and daily model-call usage.
-  4. Repo hygiene audit (preview.py --hygiene: leftover ao stashes/branches).
-  5. Last 15 lines of logs/runner.log.
+Flags:
+  --brief     Concise default view (also the default when no flag is passed):
+              proxy health summary (requests/success/429/retries/key cooldowns),
+              process state, active guard/worker status, per-project queue
+              counts, queue/state conflicts, config/worktree warnings, daily
+              usage, repo hygiene, and the last 15 lines of logs/runner.log.
+  --json      Machine-readable JSON report with the same sections plus raw
+              proxy /health data.
+  -h, --help  Show this help.
+
+Sections (default/--brief):
+  1. Proxy health summary (GET /health on 127.0.0.1:$PROXY_PORT, default 47821).
+  2. Process state for watchdog/proxy/runner (PID files and/or real processes).
+  3. Guard and per-project worker status.
+  4. Per-project queue counts (pending/in_progress/blocked/done), state summary,
+     queue/state conflicts, and enabled-project warnings.
+  5. Daily model-call usage.
+  6. Repo hygiene audit (leftover ao stashes/branches).
+  7. Queue-versus-state reconcile summary (dry-run; fix with runner.py --reconcile).
+  8. Last 15 lines of logs/runner.log.
 
 See also: ./logs.sh --help (live log tailing), ./preview.sh --help (queues).
 EOF
 }
 
+MODE="brief"
 if [[ $# -gt 0 ]]; then
-  case "$1" in
-    -h|--help) usage; exit 0 ;;
-    *) echo "[status] Unknown option: $1 (use --help)" >&2; usage >&2; exit 2 ;;
-  esac
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --brief) MODE="brief" ;;
+      --json) MODE="json" ;;
+      *) echo "[status] Unknown option: $1 (use --help)" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
 fi
 
 env_get() {
@@ -41,82 +60,148 @@ if [[ -z "${PROXY_PORT:-}" ]]; then
 fi
 PORT="${PROXY_PORT:-47821}"
 
-echo "=== PROXY HEALTH ==="
-HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
-if [[ -n "$HEALTH" ]]; then
-  printf '%s' "$HEALTH" | "$PY" -m json.tool 2>/dev/null || printf '%s\n' "$HEALTH"
-else
-  echo "(proxy not running)"
+read_pid_file() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  tr -d '[:space:]' < "$file" 2>/dev/null || true
+}
+
+cmdline_of() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  ps -ww -p "$pid" -o command= 2>/dev/null || true
+}
+
+is_watchdog_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  [[ "$cmd" == *"state/stop.requested"* ]] || return 1
+  [[ "$cmd" == *"logs/watchdog.log"* ]] || return 1
+  [[ "$cmd" == *"$DIR"* ]] || return 1
+  return 0
+}
+
+is_proxy_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  printf '%s' "$cmd" | grep -Eq "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)"
+}
+
+WATCHDOG_PIDS="$(
+  {
+    if [[ -f "$DIR/watchdog.pid" ]]; then
+      CANDIDATE="$(read_pid_file "$DIR/watchdog.pid")"
+      if is_watchdog_pid "$CANDIDATE"; then
+        echo "$CANDIDATE"
+      fi
+    fi
+    for pid in $(pgrep -f "state/stop[.]requested" 2>/dev/null || true); do
+      if is_watchdog_pid "$pid"; then echo "$pid"; fi
+    done
+  } | sort -u
+)"
+
+PROXY_PIDS="$(
+  {
+    for pid in $(pgrep -f "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)" 2>/dev/null || true); do
+      if is_proxy_pid "$pid"; then echo "$pid"; fi
+    done
+    if [[ -f "$DIR/proxy.pid" ]]; then
+      CANDIDATE="$(read_pid_file "$DIR/proxy.pid")"
+      if is_proxy_pid "$CANDIDATE"; then echo "$CANDIDATE"; fi
+    fi
+  } | sort -u
+)"
+
+RUNNER_PIDS="$(
+  {
+    pgrep -f "${DIR}/runner\.py" 2>/dev/null || true
+    pgrep -f '^\./runner\.sh$' 2>/dev/null || true
+    pgrep -f "^${DIR}/runner\.sh$" 2>/dev/null || true
+  } | sort -u
+)"
+
+flatten_pids() {
+  printf '%s' "$1" | tr '\n' ' '
+}
+
+WATCHDOG_PIDS_ARG="$(flatten_pids "$WATCHDOG_PIDS")"
+PROXY_PIDS_ARG="$(flatten_pids "$PROXY_PIDS")"
+RUNNER_PIDS_ARG="$(flatten_pids "$RUNNER_PIDS")"
+
+run_status_helper() {
+  "$PY" "$DIR/preview.py" --status \
+    --config "$DIR/projects.json" \
+    --state "$DIR/state/state.json" \
+    --logs-dir "$DIR/logs" \
+    --proxy-url "http://127.0.0.1:${PORT}" \
+    --watchdog-pids "$WATCHDOG_PIDS_ARG" \
+    --proxy-pids "$PROXY_PIDS_ARG" \
+    --runner-pids "$RUNNER_PIDS_ARG" \
+    "$@"
+}
+
+if [[ -f "$DIR/preview.py" ]]; then
+  if [[ "$MODE" == "json" ]]; then
+    if run_status_helper --json; then
+      exit 0
+    fi
+  else
+    if run_status_helper --brief; then
+      exit 0
+    fi
+  fi
 fi
 
-echo "=== PROCESSES ==="
-for name in proxy watchdog; do
-  if [[ -f "$DIR/$name.pid" ]] && kill -0 "$(cat "$DIR/$name.pid")" 2>/dev/null; then
-    echo "$name: RUNNING (PID $(cat "$DIR/$name.pid"))"
-  else
-    echo "$name: STOPPED"
-  fi
-done
-
-echo "=== PROJECT STATE ==="
-if [[ -f "$DIR/state/state.json" ]]; then
-  "$PY" - "$DIR/state/state.json" <<'PY'
+# Fallback when preview.py is unavailable (or failed): still report processes.
+if [[ "$MODE" == "json" ]]; then
+  "$PY" - "$WATCHDOG_PIDS_ARG" "$PROXY_PIDS_ARG" "$RUNNER_PIDS_ARG" <<'PY'
 import json
 import sys
 
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        data = json.load(fh)
-except Exception as exc:
-    print(f"(failed to parse state.json: {exc})")
-    sys.exit(0)
 
-projects = data.get("projects") if isinstance(data, dict) else None
-if isinstance(projects, dict) and projects:
-    print(f"{'PROJECT':<20} {'LAST_STATUS':<32} {'ACTIVE_TASK':<24} {'COMPLETED':>9} {'BLOCKED':>7}")
-    for name in sorted(projects):
-        pstate = projects.get(name) if isinstance(projects.get(name), dict) else {}
-        last_status = str(pstate.get("last_status") or "-")
-        active = pstate.get("active_task")
-        if isinstance(active, dict):
-            active_name = str(active.get("task_id") or active.get("title") or "-")
-        elif active:
-            active_name = str(active)
-        else:
-            active_name = "-"
-        completed = pstate.get("completed")
-        blocked = pstate.get("blocked")
-        completed_count = len(completed) if isinstance(completed, list) else 0
-        blocked_count = len(blocked) if isinstance(blocked, list) else 0
-        print(
-            f"{str(name)[:20]:<20} {last_status[:32]:<32} {active_name[:24]:<24} "
-            f"{completed_count:>9} {blocked_count:>7}"
-        )
-else:
-    print("(no project state)")
+def pids(raw):
+    return [part for part in (raw or "").replace(",", " ").split() if part]
 
-daily = data.get("daily_usage") if isinstance(data, dict) else None
-if isinstance(daily, dict) and daily:
-    print("DAILY USAGE:")
-    for day in sorted(daily):
-        entry = daily.get(day) if isinstance(daily.get(day), dict) else {}
-        total = entry.get("total_calls", 0)
-        free = entry.get("opencode_free_calls", 0)
-        by_model = entry.get("by_model") if isinstance(entry.get("by_model"), dict) else {}
-        models = ", ".join(f"{model}={count}" for model, count in sorted(by_model.items()))
-        line = f"  {day}: total_calls={total} opencode_free_calls={free}"
-        if models:
-            line += f" by_model=[{models}]"
-        print(line)
-else:
-    print("DAILY USAGE: (none)")
+
+processes = {}
+for name, raw in (
+    ("watchdog", sys.argv[1]),
+    ("proxy", sys.argv[2]),
+    ("runner", sys.argv[3]),
+):
+    values = pids(raw)
+    processes[name] = {"running": bool(values), "pids": values}
+print(
+    json.dumps(
+        {
+            "proxy": {"summary": {"running": False}, "health": None},
+            "processes": processes,
+            "status_helper": False,
+        },
+        indent=2,
+    )
+)
 PY
 else
-  echo "(no state yet)"
+  echo "=== PROCESSES ==="
+  if [[ -n "$WATCHDOG_PIDS" ]]; then
+    echo "watchdog: RUNNING (PID $(echo "$WATCHDOG_PIDS" | head -1))"
+  else
+    echo "watchdog: STOPPED"
+  fi
+  if [[ -n "$PROXY_PIDS" ]]; then
+    echo "proxy: RUNNING (PID $(echo "$PROXY_PIDS" | head -1))"
+  else
+    echo "proxy: STOPPED"
+  fi
+  if [[ -n "$RUNNER_PIDS" ]]; then
+    echo "runner: RUNNING (PID $(echo "$RUNNER_PIDS" | head -1))"
+  else
+    echo "runner: STOPPED"
+  fi
 fi
-
-echo "=== REPO HYGIENE ==="
-"$PY" "$DIR/preview.py" --hygiene || true
-
-echo "=== RECENT RUNNER LOG ==="
-tail -n 15 "$DIR/logs/runner.log" 2>/dev/null || echo "(no runner log yet)"

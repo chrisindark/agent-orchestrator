@@ -8,11 +8,12 @@ This directory is the detailed reference for Agent Orchestrator (TokenRouter Orc
 | [CONFIGURATION.md](CONFIGURATION.md) | Complete reference for `.env` / environment variables, `projects.json`, `queues/<project>.json`, and `GET /health`. |
 | [USAGE.md](USAGE.md) | Prerequisites, first-time setup, CLI reference (`start.sh`/`stop.sh`/`status.sh`, `preview.sh`, `plan.sh`, `runner.sh`, `logs.sh`, `cleanup.sh` — every script supports `-h`/`--help`), solo-dev workflow, and troubleshooting. |
 | [limitations.md](limitations.md) | Intentional boundaries, operational caveats, and known gaps. |
-| [adr/README.md](adr/README.md) | Architectural Decision Records explaining the proxy, queue-only default, manual discovery, and safety guardrails. |
+| [../ROADMAP.md](../ROADMAP.md) | Planned development work and safeguards already in place. |
+| [adr/README.md](adr/README.md) | Architectural Decision Records explaining the proxy, queue-only default, manual discovery, task tiers, key pools, and safety guardrails. |
 
 ## Fast Orientation
 
-- **Proxy:** `proxy.py` — FastAPI server on `127.0.0.1:47821` handling serialization, retries, `ENFORCE_FREE_ONLY`, and token usage tracking.
+- **Proxy:** `proxy.py` — FastAPI server on `127.0.0.1:47821` handling per-account key-pool leases (held through streaming), per-provider adaptive spacing, retries, `ENFORCE_FREE_ONLY`, and token usage tracking.
 - **Runner:** `runner.py` — FIFO queue loop (`ao-coder` → deterministic `test_cmd` → `ao-reviewer` → `git_push_staging.sh`) with `state/runner.lock` and startup recovery.
 - **Manual planning:** `./plan.sh` (wrapping `discover.py`) — read-only `ao-orchestrator` reads roadmap/milestones and enqueues tier-tagged tasks into `queues/<project>.json` (`--dry-run` to preview only).
 - **Preview:** `./preview.sh` — zero-LLM queue (incl. `[tier:...]`) and git-state summary.

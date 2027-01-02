@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "projects.json"
@@ -48,6 +48,38 @@ STOP_SENTINEL = BASE_DIR / "state" / "stop.requested"
 LOGS_DIR = BASE_DIR / "logs"
 QUEUES_DIR = BASE_DIR / "queues"
 GIT_GUARD = BASE_DIR / "git_push_staging.sh"
+GIT_GUARD_NO_CHANGES_EXIT = 3
+GIT_GUARD_PUSH_PENDING_EXIT = 4
+GIT_GUARD_REBASE_CONFLICT_EXIT = 5
+GIT_GUARD_DEFAULT_TIMEOUT_SEC = 600
+GIT_GUARD_OUTPUT_MAX_CHARS = 800
+DEFAULT_PUSH_RETRY_MAX_ATTEMPTS = 3
+DEFAULT_PUSH_RETRY_BACKOFF_SEC = 30
+DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC = 900
+DEFAULT_OPENCODE_TIMEOUT_SEC = 1800
+DEFAULT_PROXY_URL = "http://127.0.0.1:47821"
+DEFAULT_PROXY_HEALTH_TIMEOUT_SEC = 1.0
+DEFAULT_PROXY_HEALTH_CACHE_SEC = 5.0
+_PROXY_MODEL_COOLDOWNS_KEY = "_proxy_model_cooldowns"
+_PROXY_HEALTH_CACHE: dict[str, dict[str, Any]] = {}
+_PROXY_HEALTH_CACHE_LOCK = threading.Lock()
+DEFAULT_ROLE_TIMEOUT_SEC = {"coder": 900, "reviewer": 300, "orchestrator": 300}
+DEFAULT_PAUSE_ON_BATTERY_PCT = 20.0
+_EARLY_ABORT_RATE_LIMIT_HITS = 3
+_EARLY_ABORT_POLL_SEC = 0.1
+_PROCESS_GROUP_TERM_GRACE_SEC = 0.5
+_GUARD_RESULT_PREFIX = "[git-guard] RESULT:"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_GUARD_HARD_REFUSAL_MARKERS = (
+    "refusing push",
+    "refusing commit",
+    "no 'origin' remote",
+    "rebase conflict",
+    "sensitive or local-tool files",
+    "potential secret token",
+    "gitleaks detected",
+    "secret detected",
+)
 OPENCODE_BIN = (
     os.environ.get("OPENCODE_BIN")
     or shutil.which("opencode")
@@ -58,20 +90,53 @@ PROTECTED_BRANCHES = {"main", "master", "production", "prod"}
 _LOG_MAX_BYTES = 5 * 1024 * 1024
 _LOG_BACKUP_COUNT = 3
 _CORE_LOG_PREFIXES = ("runner.log", "proxy.log", "watchdog.log")
+_EXTERNAL_CORE_LOG_NAMES = ("proxy.log", "watchdog.log")
 _LOGGER_LOCK = threading.RLock()
 _STATE_MEM_LOCK = threading.RLock()
 _LAST_LOGGED_SKIP_LOCK = threading.Lock()
-_QUEUE_LOCKS_GUARD = threading.Lock()
-_QUEUE_LOCKS: dict[str, threading.Lock] = {}
+_QUEUE_THREAD_LOCKS_GUARD = threading.Lock()
+_QUEUE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
-_FALLBACK_POLL_SEC = 1.0
-_STOP_POLL_SEC = 0.25
+_FALLBACK_POLL_SEC = 0.25
+_STOP_POLL_SEC = 0.1
+_WORKER_RESTART_INITIAL_BACKOFF_SEC = 0.5
+_WORKER_RESTART_MAX_BACKOFF_SEC = 30.0
+_WORKER_MAX_RESTARTS = 3
 EXIT_MAX_TASKS = 10
 _LAST_LOGGED_SKIP: dict[str, str] = {}
 
 
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def iso_after_seconds(seconds: float) -> str:
+    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(0.0, float(seconds)))
+    return when.astimezone().isoformat(timespec="seconds")
+
+
+def push_pending_is_due(marker: dict[str, Any]) -> tuple[bool, str]:
+    """Return (is_due, next_retry_at_raw) for a push-pending marker."""
+    raw = marker.get("next_retry_at")
+    if not raw:
+        return True, ""
+    try:
+        due_at = dt.datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return True, str(raw)
+    now = dt.datetime.now(dt.timezone.utc).astimezone()
+    if due_at.tzinfo is None:
+        due_at = due_at.replace(tzinfo=now.tzinfo)
+    return now >= due_at, str(raw)
+
+
+def push_retry_delay_sec(retry_cfg: dict[str, int], attempts: int) -> float:
+    base = max(0, int(retry_cfg.get("backoff_sec", 0) or 0))
+    if base <= 0:
+        return 0.0
+    cap = max(base, int(retry_cfg.get("max_backoff_sec", base) or base))
+    delay = base * (2 ** max(0, int(attempts) - 1))
+    return float(min(delay, cap))
 
 
 def today_str() -> str:
@@ -84,6 +149,16 @@ def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
         return default if value is None else int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _cfg_float(cfg: dict[str, Any], key: str, default: float) -> float:
+    value = cfg.get(key)
+    if value is None or value == "":
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def resolve_max_parallel_repos(
@@ -100,21 +175,156 @@ def resolve_max_parallel_repos(
     return min(raw, enabled_count)
 
 
-def _rotate_log_if_needed(log_path: pathlib.Path) -> None:
-    try:
-        size = log_path.stat().st_size
-    except FileNotFoundError:
-        return
-    if size < _LOG_MAX_BYTES:
-        return
+def _shift_log_backups(log_path: pathlib.Path) -> None:
+    """Shift ``<log>.N`` backups upward, dropping the oldest."""
     for idx in range(_LOG_BACKUP_COUNT, 1, -1):
         src = log_path.with_name(f"{log_path.name}.{idx - 1}")
         if src.exists():
             os.replace(src, log_path.with_name(f"{log_path.name}.{idx}"))
+
+
+def _rotate_log_if_needed(log_path: pathlib.Path) -> bool:
+    """Rename-rotate a log whose writers reopen it per write (e.g. runner.log).
+
+    Caller must hold the log's lock. Returns True when a rotation happened.
+    """
+    try:
+        size = log_path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size < _LOG_MAX_BYTES:
+        return False
+    _shift_log_backups(log_path)
     if _LOG_BACKUP_COUNT >= 1:
         os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
     else:
         log_path.unlink(missing_ok=True)
+    return True
+
+
+def _rotate_copytruncate_log_if_needed(log_path: pathlib.Path) -> bool:
+    """Copy-truncate rotate a log held open by append-only external writers.
+
+    ``proxy.log`` (uvicorn) and ``watchdog.log`` (start.sh watchdog + runner
+    stderr) are written through long-lived ``O_APPEND`` descriptors. Renaming
+    the active path would leave those descriptors writing to the rotated
+    backup, so this copies complete lines into the newest backup and truncates
+    the original inode in place, keeping every append handle valid. A trailing
+    partial line suppresses rotation until the writer finishes it so lines are
+    never cut. Caller must hold the log's lock.
+    """
+    try:
+        size = log_path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size < _LOG_MAX_BYTES:
+        return False
+    try:
+        fh = log_path.open("r+b")
+    except OSError:
+        return False
+    with fh:
+        fh.seek(0)
+        data = fh.read()
+        if not data or not data.endswith(b"\n"):
+            return False
+        backup = log_path.with_name(f"{log_path.name}.1")
+        tmp = log_path.with_name(
+            f".{log_path.name}.1.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            if _LOG_BACKUP_COUNT >= 1:
+                with tmp.open("wb") as bfh:
+                    bfh.write(data)
+            # Confirm a complete-line snapshot is stable BEFORE touching backups,
+            # so a mid-line append (or write failure) aborts with backups intact.
+            stable = False
+            for _ in range(3):
+                fh.seek(0)
+                latest = fh.read()
+                if not latest or not latest.endswith(b"\n"):
+                    return False
+                if latest == data:
+                    stable = True
+                    break
+                if not latest.startswith(data):
+                    return False
+                if _LOG_BACKUP_COUNT >= 1:
+                    with tmp.open("ab") as bfh:
+                        bfh.write(latest[len(data):])
+                data = latest
+            if not stable:
+                return False
+            _shift_log_backups(log_path)
+            if _LOG_BACKUP_COUNT >= 1:
+                os.replace(tmp, backup)
+            fh.seek(0)
+            fh.truncate(0)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return True
+
+
+def _log_lock_path(log_path: pathlib.Path) -> pathlib.Path:
+    return log_path.with_name(f"{log_path.name}.lock")
+
+
+def _rotate_log_locked(log_path: pathlib.Path, *, copytruncate: bool) -> bool:
+    """Rotate one log under its per-file cross-process ``flock``."""
+    lock_path = _log_lock_path(log_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+", encoding="utf-8")
+    except OSError:
+        return False
+    with lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if copytruncate:
+                return _rotate_copytruncate_log_if_needed(log_path)
+            return _rotate_log_if_needed(log_path)
+        except OSError:
+            return False
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def rotate_core_logs(logs_dir: pathlib.Path | None = None) -> int:
+    """Rotate any oversized core logs (runner.log, proxy.log, watchdog.log).
+
+    ``runner.log`` is rename-rotated (writers reopen it under the shared lock);
+    ``proxy.log`` and ``watchdog.log`` are copy-truncated in place so their
+    long-lived append handles (uvicorn / start.sh watchdog) keep writing to the
+    active path. Returns the number of logs rotated.
+    """
+    target_dir = LOGS_DIR if logs_dir is None else logs_dir
+    rotated = 0
+    with _LOGGER_LOCK:
+        for name in _CORE_LOG_PREFIXES:
+            log_path = target_dir / name
+            if not log_path.exists():
+                continue
+            if _rotate_log_locked(
+                log_path, copytruncate=name in _EXTERNAL_CORE_LOG_NAMES
+            ):
+                rotated += 1
+    return rotated
+
+
+def _maybe_rotate_aux_logs() -> int:
+    """Rotate oversized externally written core logs when runner logs."""
+    rotated = 0
+    with _LOGGER_LOCK:
+        for name in _EXTERNAL_CORE_LOG_NAMES:
+            log_path = LOGS_DIR / name
+            try:
+                if log_path.stat().st_size < _LOG_MAX_BYTES:
+                    continue
+            except OSError:
+                continue
+            if _rotate_log_locked(log_path, copytruncate=True):
+                rotated += 1
+        return rotated
 
 
 def _append_log_line(line: str) -> None:
@@ -123,7 +333,7 @@ def _append_log_line(line: str) -> None:
         if not LOGS_DIR.is_dir():
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = LOGS_DIR / "runner.log"
-        lock_path = LOGS_DIR / "runner.log.lock"
+        lock_path = _log_lock_path(log_path)
         with lock_path.open("a+", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
@@ -140,6 +350,7 @@ def log(msg: str) -> None:
         if os.environ.get("AO_NO_STDOUT_LOG") != "1":
             print(line, flush=True)
         _append_log_line(line)
+        _maybe_rotate_aux_logs()
 
 
 def prune_old_logs(logs_dir: pathlib.Path, retention_days: int = 14) -> int:
@@ -226,7 +437,11 @@ def save_json_atomic(path: pathlib.Path, data: Any) -> None:
 
 @contextlib.contextmanager
 def state_lock() -> Iterator[None]:
-    """Serialize read-modify-write access to state/state.json across runner.py and discover.py."""
+    """Serialize read-modify-write access to state/state.json across runner.py and discover.py.
+
+    Lock ordering: acquire state_lock before queue_lock; never acquire
+    state_lock while holding queue_lock.
+    """
     STATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with STATE_LOCK_PATH.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -352,17 +567,40 @@ def format_history_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _queue_thread_lock(qpath: pathlib.Path) -> threading.Lock:
+    """Return the in-process lock for one queue path (pair with queue_lock's flock)."""
+    key = str(pathlib.Path(qpath).resolve())
+    with _QUEUE_THREAD_LOCKS_GUARD:
+        lock = _QUEUE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _QUEUE_THREAD_LOCKS[key] = lock
+        return lock
+
+
 @contextlib.contextmanager
 def queue_lock(qpath: pathlib.Path) -> Iterator[None]:
-    """Serialize read-modify-write access to a queue file across runner processes."""
-    lock_path = qpath.with_name(qpath.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    """Serialize read-modify-write access to a queue file across threads/processes.
+
+    Acquires the in-process per-queue thread lock and an exclusive ``flock`` on
+    the matching ``<queue>.lock`` file (shared with discover.py and cleanup.sh).
+    Not reentrant: never call queue_lock while already holding the same queue's
+    lock.
+
+    Lock ordering (deadlock-free): when both are required, acquire state_lock()
+    before queue_lock(). Never acquire state_lock() while holding queue_lock(),
+    and never acquire queue_lock() while holding _STATE_MEM_LOCK (snapshot state
+    fields under _STATE_MEM_LOCK before entering this context).
+    """
+    with _queue_thread_lock(qpath):
+        lock_path = qpath.with_name(qpath.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _parse_total_calls(entry: Any) -> int:
@@ -374,8 +612,34 @@ def _parse_total_calls(entry: Any) -> int:
         return 0
 
 
+def _merge_cooldown_map(state: dict[str, Any], latest: dict[str, Any], field: str) -> None:
+    disk_cd = latest.get(field)
+    if not isinstance(disk_cd, dict):
+        return
+    mem_cd = state.get(field)
+    if not isinstance(mem_cd, dict):
+        mem_cd = {}
+    now_ts = time.time()
+    cleaned_cd: dict[str, float] = {}
+    for model_k, until_v in mem_cd.items():
+        try:
+            val = float(until_v or 0)
+        except (TypeError, ValueError):
+            continue
+        if val > now_ts:
+            cleaned_cd[model_k] = val
+    for model_k, until_v in disk_cd.items():
+        try:
+            val = float(until_v or 0)
+        except (TypeError, ValueError):
+            continue
+        if val > now_ts:
+            cleaned_cd[model_k] = max(cleaned_cd.get(model_k, 0.0), val)
+    state[field] = cleaned_cd
+
+
 def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
-    """Merge disk-owned daily_usage/model_cooldowns into in-memory state safely."""
+    """Merge disk-owned daily_usage/cooldowns into in-memory state safely."""
     if not isinstance(latest, dict):
         return
     disk_daily = latest.get("daily_usage")
@@ -390,28 +654,81 @@ def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
             cur = mem_daily.get(day_k)
             if not isinstance(cur, dict) or _parse_total_calls(day_v) > _parse_total_calls(cur):
                 mem_daily[day_k] = day_v
-    disk_cd = latest.get("model_cooldowns")
-    if isinstance(disk_cd, dict):
-        mem_cd = state.get("model_cooldowns")
-        if not isinstance(mem_cd, dict):
-            mem_cd = {}
-        now_ts = time.time()
-        cleaned_cd: dict[str, float] = {}
-        for model_k, until_v in mem_cd.items():
-            try:
-                val = float(until_v or 0)
-            except (TypeError, ValueError):
-                continue
-            if val > now_ts:
-                cleaned_cd[model_k] = val
-        for model_k, until_v in disk_cd.items():
-            try:
-                val = float(until_v or 0)
-            except (TypeError, ValueError):
-                continue
-            if val > now_ts:
-                cleaned_cd[model_k] = max(cleaned_cd.get(model_k, 0.0), val)
-        state["model_cooldowns"] = cleaned_cd
+    _merge_cooldown_map(state, latest, "model_cooldowns")
+    _merge_cooldown_map(state, latest, "model_quota_cooldowns")
+
+
+_PROGRESS_BASELINE_KEY = "_progress_baseline"
+
+
+def _progress_entry_key(entry: Any) -> str:
+    """Stable identity key for one completed/blocked progress entry."""
+    if isinstance(entry, dict) and entry.get("task_id") is not None:
+        return "id:" + str(entry.get("task_id"))
+    try:
+        return "raw:" + json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return "raw:" + repr(entry)
+
+
+def _snapshot_progress(pstate: Any) -> dict[str, list[Any]]:
+    if not isinstance(pstate, dict):
+        return {"completed": [], "blocked": []}
+    completed = pstate.get("completed")
+    blocked = pstate.get("blocked")
+    return {
+        "completed": list(completed) if isinstance(completed, list) else [],
+        "blocked": list(blocked) if isinstance(blocked, list) else [],
+    }
+
+
+def _progress_baseline(state: dict[str, Any]) -> dict[str, Any]:
+    baseline = state.get(_PROGRESS_BASELINE_KEY)
+    if not isinstance(baseline, dict):
+        baseline = {}
+        state[_PROGRESS_BASELINE_KEY] = baseline
+    return baseline
+
+
+def seed_state_progress_baseline(state: dict[str, Any]) -> None:
+    """Record currently-known progress as the merge baseline for freshly loaded state."""
+    with _STATE_MEM_LOCK:
+        baseline = _progress_baseline(state)
+        projects = state.get("projects")
+        if isinstance(projects, dict):
+            for name, pstate in projects.items():
+                if name not in baseline:
+                    baseline[name] = _snapshot_progress(pstate)
+
+
+def _merge_progress_list(base: Any, mem: Any, disk: Any) -> list[Any]:
+    """Three-way merge completed/blocked lists (base=last synced, mem=local, disk=external).
+
+    Local additions are kept, external additions are kept, and external removals
+    (for example an external ``--requeue`` deleting a blocked entry) are preserved
+    unless the local side explicitly removed the entry too.
+    """
+    base_list = base if isinstance(base, list) else []
+    mem_list = mem if isinstance(mem, list) else []
+    disk_list = disk if isinstance(disk, list) else []
+    base_keys = {_progress_entry_key(e) for e in base_list}
+    mem_keys = {_progress_entry_key(e) for e in mem_list}
+    removed = base_keys - mem_keys
+    added = mem_keys - base_keys
+    merged: list[Any] = []
+    present: set[str] = set()
+    for entry in disk_list:
+        key = _progress_entry_key(entry)
+        if key in removed:
+            continue
+        merged.append(entry)
+        present.add(key)
+    for entry in mem_list:
+        key = _progress_entry_key(entry)
+        if key in added and key not in present:
+            merged.append(entry)
+            present.add(key)
+    return merged
 
 
 def _merge_project_progress(
@@ -429,6 +746,7 @@ def _merge_project_progress(
     mem_projects = state.get("projects")
     if not isinstance(disk_projects, dict) or not isinstance(mem_projects, dict):
         return
+    baseline = _progress_baseline(state)
     targets = [project_name] if project_name is not None else list(disk_projects.keys())
     for name in targets:
         disk_pstate = disk_projects.get(name)
@@ -439,6 +757,7 @@ def _merge_project_progress(
             disk_list = disk_pstate.get(key)
             if isinstance(disk_list, list):
                 mem_pstate[key] = list(disk_list)
+        baseline[name] = _snapshot_progress(mem_pstate)
 
 
 def sync_shared_state_from_disk(state: dict[str, Any], project_name: str | None = None) -> None:
@@ -458,18 +777,52 @@ def _merge_projects_for_save(
     mem_projects: Any,
     disk_projects: Any,
     project_name: str | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Merge projects so saving one project cannot clobber another project's disk state."""
+    """Merge projects so saving cannot clobber disk progress or other projects."""
     merged: dict[str, Any] = dict(disk_projects) if isinstance(disk_projects, dict) else {}
     if isinstance(mem_projects, dict):
-        for name, pstate in mem_projects.items():
-            if project_name is None or name == project_name or name not in merged:
-                merged[name] = pstate
+        if project_name is None:
+            targets = list(mem_projects.items())
+        else:
+            targets = (
+                [(project_name, mem_projects[project_name])]
+                if project_name in mem_projects
+                else []
+            )
+        for name, pstate in targets:
+            if not isinstance(pstate, dict):
+                if name not in merged:
+                    merged[name] = pstate
+                continue
+            disk_pstate = merged.get(name)
+            if isinstance(disk_pstate, dict):
+                has_base = isinstance(baseline, dict) and name in baseline
+                base_pstate = baseline.get(name) if isinstance(baseline, dict) else None
+                base_dict = base_pstate if isinstance(base_pstate, dict) else {}
+                for key in ("completed", "blocked"):
+                    mem_list = pstate.get(key) if isinstance(pstate.get(key), list) else []
+                    disk_list = disk_pstate.get(key) if isinstance(disk_pstate.get(key), list) else []
+                    if has_base:
+                        merged_list = _merge_progress_list(
+                            base_dict.get(key), mem_list, disk_list
+                        )
+                    else:
+                        # No baseline yet (state not seeded from disk): keep the
+                        # legacy behavior of saving the local progress list as-is.
+                        merged_list = list(mem_list)
+                    pstate[key] = merged_list
+            merged[name] = pstate
     return merged
 
 
 def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
-    """Atomically save state while preserving concurrent daily_usage/model_cooldowns updates."""
+    """Atomically save state preserving concurrent usage plus external progress edits.
+
+    Completed/blocked lists are merged three-way (last synced baseline, in-memory
+    state, disk) under state_lock so an external ``--requeue`` during an active
+    cycle is not resurrected by the runner's next save.
+    """
     with _STATE_MEM_LOCK:
         with state_lock():
             latest: Any = {}
@@ -481,11 +834,24 @@ def save_state(state: dict[str, Any], project_name: str | None = None) -> None:
             if isinstance(latest, dict):
                 _merge_shared_state(state, latest)
             disk_projects = latest.get("projects") if isinstance(latest, dict) else None
+            baseline = _progress_baseline(state)
+            mem_projects = state.get("projects")
+            if project_name is None:
+                target_names = list(mem_projects.keys()) if isinstance(mem_projects, dict) else []
+            else:
+                target_names = [project_name]
             payload = dict(state)
+            payload.pop(_PROGRESS_BASELINE_KEY, None)
+            payload.pop(_PROXY_MODEL_COOLDOWNS_KEY, None)
             payload["projects"] = _merge_projects_for_save(
-                state.get("projects"), disk_projects, project_name
+                mem_projects, disk_projects, project_name, baseline
             )
             save_json_atomic(STATE_PATH, payload)
+            saved_projects = payload.get("projects")
+            if isinstance(saved_projects, dict):
+                for name in target_names:
+                    if name in saved_projects:
+                        baseline[name] = _snapshot_progress(saved_projects[name])
 
 
 def _get_project_state(state: dict[str, Any], name: str) -> dict[str, Any]:
@@ -527,14 +893,95 @@ def disk_free_percent(path: pathlib.Path) -> float:
     return (usage.free / usage.total) * 100.0
 
 
-def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
-    """Inspect Linux sysfs power_supply entries; returns None when undetermined."""
-    if not ps_dir.is_dir():
+class BatteryStatus(NamedTuple):
+    """Battery/power snapshot: power source, charge percent, and charging state."""
+
+    on_battery: bool | None
+    percent: int | None = None
+    charging: bool | None = None
+
+
+_PMSET_PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def _clamp_battery_percent(value: float | int | None) -> int | None:
+    if value is None:
         return None
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pct != pct:  # NaN
+        return None
+    return int(max(0, min(100, round(pct))))
+
+
+def parse_pmset_battery(output: str) -> BatteryStatus:
+    """Parse macOS ``pmset -g batt`` output into a :class:`BatteryStatus`."""
+    text = output or ""
+    percent: int | None = None
+    match = _PMSET_PERCENT_RE.search(text)
+    if match:
+        try:
+            percent = _clamp_battery_percent(float(match.group(1)))
+        except ValueError:
+            percent = None
+    lower = text.lower()
+    charging = False
+    if re.search(r"\bdischarging\b", lower) or re.search(r"\bnot charging\b", lower):
+        charging = False
+    elif re.search(r"\bcharging\b", lower):
+        charging = True
+    if "battery power" in lower:
+        return BatteryStatus(True, percent, charging)
+    if "ac power" in lower:
+        return BatteryStatus(False, percent, charging)
+    if re.search(r"\bdischarging\b", lower):
+        return BatteryStatus(True, percent, False)
+    if charging:
+        return BatteryStatus(False, percent, True)
+    if re.search(r"\bcharged\b", lower):
+        return BatteryStatus(False, percent, False)
+    return BatteryStatus(None, percent, None)
+
+
+def _read_battery_percent(dev: pathlib.Path) -> int | None:
+    cap_file = dev / "capacity"
+    if cap_file.is_file():
+        try:
+            raw = cap_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                return _clamp_battery_percent(float(raw))
+        except (OSError, ValueError):
+            pass
+    for now_name, full_name in (
+        ("energy_now", "energy_full"),
+        ("charge_now", "charge_full"),
+    ):
+        now_file = dev / now_name
+        full_file = dev / full_name
+        if not (now_file.is_file() and full_file.is_file()):
+            continue
+        try:
+            now = float(now_file.read_text(encoding="utf-8", errors="ignore").strip())
+            full = float(full_file.read_text(encoding="utf-8", errors="ignore").strip())
+        except (OSError, ValueError):
+            continue
+        if full > 0:
+            return _clamp_battery_percent((now / full) * 100.0)
+    return None
+
+
+def _linux_power_supply_status(ps_dir: pathlib.Path) -> BatteryStatus:
+    """Inspect Linux sysfs power_supply entries; returns None fields when undetermined."""
+    if not ps_dir.is_dir():
+        return BatteryStatus(None, None, None)
     saw_battery = False
     external_online = False
     battery_charging = False
-    for dev in ps_dir.iterdir():
+    battery_charging_state = False
+    percents: list[int] = []
+    for dev in sorted(ps_dir.iterdir()):
         dtype = dev / "type"
         if not dtype.is_file():
             continue
@@ -547,37 +994,71 @@ def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
                     status = status_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
                     if status in {"charging", "full"}:
                         battery_charging = True
+                    if status == "charging":
+                        battery_charging_state = True
+                pct = _read_battery_percent(dev)
+                if pct is not None:
+                    percents.append(pct)
             else:
                 online_file = dev / "online"
                 if online_file.is_file() and online_file.read_text(encoding="utf-8", errors="ignore").strip() == "1":
                     external_online = True
         except OSError:
             continue
+    percent = int(round(sum(percents) / len(percents))) if percents else None
+    charging: bool | None = battery_charging_state if saw_battery else None
     if external_online or battery_charging:
-        return False
+        return BatteryStatus(False, percent, charging)
     if saw_battery:
-        return True
-    return None
+        return BatteryStatus(True, percent, charging)
+    return BatteryStatus(None, percent, charging)
 
 
-def is_on_battery() -> bool | None:
-    """Return True if running on battery power, False on AC, or None if unknown."""
+def _linux_power_supply_on_battery(ps_dir: pathlib.Path) -> bool | None:
+    """Inspect Linux sysfs power_supply entries; returns None when undetermined."""
+    return _linux_power_supply_status(ps_dir).on_battery
+
+
+def battery_status() -> BatteryStatus:
+    """Return battery/power status, with ``None`` fields when detection is unavailable."""
     try:
         if sys.platform == "darwin" and shutil.which("pmset"):
             r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
-                out = r.stdout
-                if "Battery Power" in out:
-                    return True
-                if "AC Power" in out:
-                    return False
+                return parse_pmset_battery(r.stdout)
         elif sys.platform.startswith("linux"):
-            result = _linux_power_supply_on_battery(pathlib.Path("/sys/class/power_supply"))
-            if result is not None:
-                return result
+            return _linux_power_supply_status(pathlib.Path("/sys/class/power_supply"))
     except (OSError, subprocess.SubprocessError):
-        return None
-    return None
+        return BatteryStatus(None, None, None)
+    return BatteryStatus(None, None, None)
+
+
+def is_on_battery() -> bool | None:
+    """Return True if running on battery power, False on AC, or None if unknown."""
+    return battery_status().on_battery
+
+
+def resolve_battery_guard_config(cfg: dict[str, Any]) -> tuple[bool, float]:
+    """Resolve ``(enabled, threshold_pct)`` for the battery pre-flight guard.
+
+    ``pause_on_battery`` is the master switch (legacy default ``false``): when
+    false/unset it disables the guard even if ``pause_on_battery_pct`` is set.
+    When enabled, ``pause_on_battery_pct`` defaults to 20 and is clamped to
+    0..100; thresholds ``<= 0`` preserve legacy pause-on-any-battery behavior.
+    """
+    if not _cfg_bool(cfg, "pause_on_battery", False):
+        return False, 0.0
+    raw = cfg.get("pause_on_battery_pct")
+    if raw is None or raw == "":
+        threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    else:
+        try:
+            threshold = float(raw)
+        except (TypeError, ValueError):
+            threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    if threshold != threshold:  # NaN
+        threshold = DEFAULT_PAUSE_ON_BATTERY_PCT
+    return True, max(0.0, min(100.0, threshold))
 
 
 def guard_reason_key(reason: str) -> str:
@@ -608,9 +1089,15 @@ def check_preflight_guards(
             if free_pct < min_free_pct:
                 return False, f"low_disk:{free_pct:.1f}%<{min_free_pct:.1f}%"
 
-    if bool(cfg.get("pause_on_battery", False)):
-        if is_on_battery() is True:
-            return False, "on_battery"
+    battery_guard_enabled, pause_below_pct = resolve_battery_guard_config(cfg)
+    if battery_guard_enabled:
+        battery = battery_status()
+        if battery.on_battery is True and battery.charging is not True:
+            if pause_below_pct <= 0 or battery.percent is None:
+                # Legacy/explicit pause-any-battery or unknown charge level.
+                return False, "on_battery"
+            if battery.percent < pause_below_pct:
+                return False, f"on_battery:{battery.percent}%<{pause_below_pct:g}%"
 
     try:
         max_calls = int(cfg.get("max_calls_per_day", 0) or 0)
@@ -630,12 +1117,64 @@ def check_preflight_guards(
     return True, ""
 
 
-def check_proxy_health(proxy_url: str) -> dict[str, Any] | None:
+def check_proxy_health(proxy_url: str, timeout: float = 5.0) -> dict[str, Any] | None:
     try:
-        with urllib.request.urlopen(f"{proxy_url.rstrip('/')}/health", timeout=5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(
+            f"{proxy_url.rstrip('/')}/health", timeout=timeout
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return None
+
+
+def _reset_proxy_health_cache() -> None:
+    """Clear the cached /health snapshots (used by tests and after config reloads)."""
+    with _PROXY_HEALTH_CACHE_LOCK:
+        _PROXY_HEALTH_CACHE.clear()
+
+
+def _fetch_proxy_health_cached(
+    proxy_url: str, cfg: dict[str, Any]
+) -> tuple[dict[str, Any] | None, float]:
+    """Return (health_or_None, cache_age_sec) using a short shared cache.
+
+    The cache key includes the current ``check_proxy_health`` callable identity so
+    replacing it (for example with a test double) never serves stale entries.
+    Failed fetches are cached for the same short TTL to avoid paying the timeout
+    on every worker invocation when the proxy is unavailable.
+    """
+    url_key = str(proxy_url or DEFAULT_PROXY_URL).rstrip("/")
+    ttl = max(0.0, _cfg_float(cfg, "proxy_health_cache_sec", DEFAULT_PROXY_HEALTH_CACHE_SEC))
+    timeout = max(
+        0.05, _cfg_float(cfg, "proxy_health_timeout_sec", DEFAULT_PROXY_HEALTH_TIMEOUT_SEC)
+    )
+    fetcher = check_proxy_health
+    now_mono = time.monotonic()
+    with _PROXY_HEALTH_CACHE_LOCK:
+        entry = _PROXY_HEALTH_CACHE.get(url_key)
+        if ttl > 0 and entry is not None and entry.get("fetcher") is fetcher:
+            age = max(0.0, now_mono - float(entry.get("fetched_mono") or now_mono))
+            if age < ttl:
+                cached = entry.get("health")
+                return (cached if isinstance(cached, dict) else None), age
+        try:
+            health = fetcher(proxy_url, timeout=timeout)
+        except TypeError:
+            try:
+                health = fetcher(proxy_url)
+            except Exception:
+                health = None
+        except Exception:
+            health = None
+        if not isinstance(health, dict):
+            health = None
+        _PROXY_HEALTH_CACHE[url_key] = {
+            "fetcher": fetcher,
+            "health": health,
+            "fetched_mono": now_mono,
+        }
+        return health, 0.0
 
 
 def wait_for_proxy(proxy_url: str, max_wait_sec: int = 30) -> bool:
@@ -647,14 +1186,189 @@ def wait_for_proxy(proxy_url: str, max_wait_sec: int = 30) -> bool:
     return False
 
 
-def run_cmd(cmd: list[str] | str, cwd: pathlib.Path, timeout: int, shell: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def _decode_process_output(data: Any) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[Any], grace_sec: float = _PROCESS_GROUP_TERM_GRACE_SEC
+) -> None:
+    """Terminate a process and its whole process group (best-effort SIGTERM then SIGKILL)."""
+    if proc is None:
+        return
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    deadline = time.monotonic() + max(0.0, float(grace_sec))
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _drain_nonblocking(
+    streams: dict[int, str],
+    out_bytes: bytearray,
+    err_bytes: bytearray,
+) -> None:
+    """Read all currently-available bytes from non-blocking pipe fds."""
+    for fd in list(streams.keys()):
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                chunk = b""
+            if not chunk:
+                streams.pop(fd, None)
+                break
+            if streams[fd] == "stdout":
+                out_bytes.extend(chunk)
+            else:
+                err_bytes.extend(chunk)
+            if len(chunk) < 65536:
+                break
+
+
+def _run_cmd_with_early_abort(
+    cmd: list[str] | str,
+    cwd: pathlib.Path,
+    timeout: int,
+    shell: bool,
+    early_abort: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in its own process group, streaming output for early abort.
+
+    When ``early_abort(combined_output)`` returns True the process group is
+    terminated and a CompletedProcess with ``early_aborted=True`` is returned.
+    Raises ``subprocess.TimeoutExpired`` (with partial output attached) on timeout.
+    """
+    proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
         shell=shell,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    streams: dict[int, str] = {}
+    for kind, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if pipe is None:
+            continue
+        fd = pipe.fileno()
+        os.set_blocking(fd, False)
+        streams[fd] = kind
+    out_bytes = bytearray()
+    err_bytes = bytearray()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    timed_out = False
+    aborted = False
+    try:
+        while True:
+            fds = list(streams.keys())
+            if fds:
+                try:
+                    ready, _, _ = select.select(fds, [], [], _EARLY_ABORT_POLL_SEC)
+                except OSError:
+                    ready = []
+                if ready:
+                    _drain_nonblocking(streams, out_bytes, err_bytes)
+            else:
+                time.sleep(0.02)
+            if early_abort is not None:
+                combined = (
+                    out_bytes.decode("utf-8", errors="replace")
+                    + "\n"
+                    + err_bytes.decode("utf-8", errors="replace")
+                )
+                if early_abort(combined):
+                    aborted = True
+                    break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            if proc.poll() is not None:
+                _drain_nonblocking(streams, out_bytes, err_bytes)
+                break
+    finally:
+        if timed_out or aborted:
+            _terminate_process_group(proc)
+            _drain_nonblocking(streams, out_bytes, err_bytes)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    out_text = out_bytes.decode("utf-8", errors="replace")
+    err_text = err_bytes.decode("utf-8", errors="replace")
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out_text, stderr=err_text)
+    rc = proc.poll()
+    if rc is None:
+        rc = -signal.SIGTERM
+    result = subprocess.CompletedProcess(cmd, rc, out_text, err_text)
+    if aborted:
+        result.early_aborted = True  # type: ignore[attr-defined]
+    return result
+
+
+def run_cmd(
+    cmd: list[str] | str,
+    cwd: pathlib.Path,
+    timeout: int,
+    shell: bool = False,
+    *,
+    early_abort: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in its own process group, killing the whole group on timeout."""
+    if early_abort is not None:
+        return _run_cmd_with_early_abort(cmd, cwd, timeout, shell, early_abort)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        shell=shell,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            out_b, err_b = b"", b""
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=_decode_process_output(out_b),
+            stderr=_decode_process_output(err_b),
+        )
+    return subprocess.CompletedProcess(
+        cmd,
+        proc.returncode,
+        _decode_process_output(out_b),
+        _decode_process_output(err_b),
     )
 
 
@@ -696,8 +1410,125 @@ def resolve_pr_ci_config(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[s
         "open_pr": pick_bool("open_pr", False),
         "wait_for_ci": pick_bool("wait_for_ci", False),
         "ci_timeout_sec": max(0, pick_int("ci_timeout_sec", 900)),
-        "ci_poll_sec": max(0, pick_int("ci_poll_sec", 30)),
+        "ci_poll_sec": max(1, pick_int("ci_poll_sec", 30)),
     }
+
+
+def _coerce_timeout_sec(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_role_timeout_sec(
+    cfg: dict[str, Any],
+    role: str | None,
+    proj: dict[str, Any] | None = None,
+) -> int:
+    """Resolve the per-invocation model timeout for a role (clamped >= 1s).
+
+    Precedence: project <role>_timeout_sec -> global <role>_timeout_sec ->
+    project opencode_timeout_sec -> global opencode_timeout_sec -> documented
+    per-role default (coder 900s, reviewer/orchestrator 300s), else
+    DEFAULT_OPENCODE_TIMEOUT_SEC (1800s).
+    """
+    role_norm = (role or "").strip().lower() or None
+    if role_norm:
+        for source in (proj, cfg):
+            if isinstance(source, dict):
+                value = _coerce_timeout_sec(source.get(f"{role_norm}_timeout_sec"))
+                if value is not None:
+                    return value
+    for source in (proj, cfg):
+        if isinstance(source, dict):
+            value = _coerce_timeout_sec(source.get("opencode_timeout_sec"))
+            if value is not None:
+                return value
+    if role_norm in DEFAULT_ROLE_TIMEOUT_SEC:
+        return DEFAULT_ROLE_TIMEOUT_SEC[role_norm]
+    return DEFAULT_OPENCODE_TIMEOUT_SEC
+
+
+def resolve_git_guard_timeout(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]) -> int:
+    """Resolve the git-guard subprocess timeout (task > project > global), clamped >= 1s."""
+    for source in (plan, proj, cfg):
+        if isinstance(source, dict) and source.get("git_guard_timeout_sec") is not None:
+            value = _resolve_opt_int(source.get("git_guard_timeout_sec"), GIT_GUARD_DEFAULT_TIMEOUT_SEC)
+            return max(1, value)
+    return GIT_GUARD_DEFAULT_TIMEOUT_SEC
+
+
+def resolve_push_retry_config(
+    plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, int]:
+    """Resolve push-pending retry limits with task > project > global precedence."""
+    sources = (plan, proj, cfg)
+
+    def pick_int(key: str, default: int) -> int:
+        for source in sources:
+            if isinstance(source, dict) and source.get(key) is not None:
+                return _resolve_opt_int(source.get(key), default)
+        return default
+
+    max_attempts = max(1, pick_int("push_retry_max_attempts", DEFAULT_PUSH_RETRY_MAX_ATTEMPTS))
+    backoff = max(0, pick_int("push_retry_backoff_sec", DEFAULT_PUSH_RETRY_BACKOFF_SEC))
+    max_backoff = max(
+        backoff, pick_int("push_retry_max_backoff_sec", DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC)
+    )
+    return {
+        "max_attempts": max_attempts,
+        "backoff_sec": backoff,
+        "max_backoff_sec": max_backoff,
+    }
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI/VT escape sequences from hook/command output."""
+    return _ANSI_ESCAPE_RE.sub("", str(text or ""))
+
+
+def format_git_guard_output(text: str, limit: int = GIT_GUARD_OUTPUT_MAX_CHARS) -> str:
+    """Return ANSI-free, trimmed, truncated output suitable for logs and review issues."""
+    cleaned = strip_ansi(text).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    suffix = "... (truncated)"
+    return cleaned[: max(0, limit - len(suffix))].rstrip() + suffix
+
+
+def classify_git_guard_failure(output: str) -> str:
+    """Classify a non-zero git-guard exit as 'hard_refusal' or retryable 'hook_failure'."""
+    lower = strip_ansi(output).lower()
+    if any(marker in lower for marker in _GUARD_HARD_REFUSAL_MARKERS):
+        return "hard_refusal"
+    return "hook_failure"
+
+
+def parse_git_guard_result(output: str) -> dict[str, Any]:
+    """Parse the optional `[git-guard] RESULT: {...}` structured line from guard output."""
+    for line in strip_ansi(output).splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(_GUARD_RESULT_PREFIX):
+            continue
+        payload = stripped[len(_GUARD_RESULT_PREFIX):].strip()
+        try:
+            data = json.loads(payload)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def git_commit_exists(repo: pathlib.Path, commit: str) -> bool:
+    rev = str(commit or "").strip()
+    if not rev:
+        return False
+    r = run_cmd(["git", "cat-file", "-e", f"{rev}^{{commit}}"], repo, 15)
+    return r.returncode == 0
 
 
 def _truncate_detail(text: str, limit: int = 400) -> str:
@@ -844,12 +1675,14 @@ def poll_pr_checks(
     if not shutil.which("gh"):
         return "unavailable", "gh CLI not found on PATH"
     timeout = max(0, _resolve_opt_int(timeout_sec, 900))
-    poll = max(0, _resolve_opt_int(poll_sec, 30))
+    poll = max(1, _resolve_opt_int(poll_sec, 30))
     deadline = time.monotonic() + timeout
     last_detail = ""
 
     while True:
-        cmd_timeout = min(60, max(10, poll or 10))
+        if stop_requested():
+            return "stopped", "graceful stop requested"
+        cmd_timeout = min(60, max(10, poll))
         try:
             res = run_cmd(["gh", "pr", "checks", ref, "--json", "name,state,bucket,link"], repo, cmd_timeout)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -893,7 +1726,8 @@ def poll_pr_checks(
 
         if time.monotonic() >= deadline:
             return "timeout", _truncate_detail(last_detail or f"timed out after {timeout}s", 300)
-        time.sleep(poll)
+        if sleep_or_stop(poll):
+            return "stopped", "graceful stop requested"
 
 
 
@@ -1136,6 +1970,16 @@ def restore_default_branch(repo: pathlib.Path, default_branch: str, name: str) -
         log(f"[{name}] WARNING: failed to switch back to '{default_branch}': {(co.stderr or co.stdout).strip()}")
 
 
+def is_recoverable_task_branch(branch: str, default_branch: str) -> bool:
+    """True when recovery may switch from branch back to default_branch.
+
+    Any non-default, non-protected branch on an orchestrator-managed repo is
+    treated as a task branch, including crashes before active_task was saved.
+    """
+    branch = branch.strip()
+    return bool(branch) and branch != default_branch and branch not in PROTECTED_BRANCHES
+
+
 def planning_docs_signature(repo: pathlib.Path) -> str:
     h = hashlib.sha256()
     for fname in PLANNING_DOCS:
@@ -1166,29 +2010,40 @@ def resolve_queue_path(proj: dict[str, Any], cfg: dict[str, Any]) -> pathlib.Pat
     return central
 
 
-def load_queue(qpath: pathlib.Path) -> list[Any]:
+def load_queue_document(qpath: pathlib.Path) -> tuple[list[Any], dict[str, Any] | None]:
+    """Load queue items and the optional wrapper document.
+
+    Returns ``(items, wrapper)`` where ``wrapper`` is the original
+    ``{"tasks": [...]}`` object (preserving unknown metadata fields) or None
+    for a plain list file.
+    """
     if not qpath.exists():
-        return []
+        return [], None
     data = json.loads(qpath.read_text(encoding="utf-8"))
     if isinstance(data, list):
-        return data
+        return data, None
     if isinstance(data, dict) and isinstance(data.get("tasks"), list):
-        return data["tasks"]
+        return data["tasks"], data
     raise ValueError(f"Queue file {qpath} must be a JSON list or {{\"tasks\": [...]}}")
 
 
-def save_queue(qpath: pathlib.Path, items: list[Any]) -> None:
-    save_json_atomic(qpath, items)
+def load_queue(qpath: pathlib.Path) -> list[Any]:
+    items, _ = load_queue_document(qpath)
+    return items
 
 
-def _queue_lock(qpath: pathlib.Path) -> threading.Lock:
-    key = str(pathlib.Path(qpath).resolve())
-    with _QUEUE_LOCKS_GUARD:
-        lock = _QUEUE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _QUEUE_LOCKS[key] = lock
-        return lock
+def save_queue(
+    qpath: pathlib.Path,
+    items: list[Any],
+    wrapper: dict[str, Any] | None = None,
+) -> None:
+    """Atomically write queue items, preserving an optional wrapper and its fields."""
+    if wrapper is not None:
+        document = dict(wrapper)
+        document["tasks"] = items
+        save_json_atomic(qpath, document)
+    else:
+        save_json_atomic(qpath, items)
 
 
 def _to_str_list(value: Any) -> list[str]:
@@ -1262,53 +2117,99 @@ def normalize_task(entry: Any, proj: dict[str, Any]) -> dict[str, Any]:
     for key in _SCOPE_GUARD_KEYS:
         if key in entry:
             normalized[key] = entry[key]
+    if isinstance(entry.get("push_pending"), dict):
+        normalized["push_pending"] = dict(entry["push_pending"])
     return normalized
 
 
+def _push_pending_blocks_claim(nt: dict[str, Any]) -> bool:
+    marker = nt.get("push_pending")
+    if not isinstance(marker, dict):
+        return False
+    due, _ = push_pending_is_due(marker)
+    return not due
+
+
+def _queue_task_index(items: list[Any], target: str, proj: dict[str, Any]) -> int | None:
+    for idx, raw in enumerate(items):
+        if normalize_task(raw, proj)["task_id"] == target:
+            return idx
+    return None
+
+
 def pop_next_queued_task(
-    qpath: pathlib.Path, proj: dict[str, Any], pstate: dict[str, Any]
+    qpath: pathlib.Path,
+    proj: dict[str, Any],
+    pstate: dict[str, Any],
+    *,
+    claim: bool = False,
 ) -> tuple[int, dict[str, Any], list[Any]] | None:
+    """Select the next pending queue task, optionally claiming it as in_progress.
+
+    Selection and the in_progress transition happen atomically under the
+    cross-process queue lock, and the update is keyed by task_id so a
+    concurrent reorder/archive cannot target a different item.
+    """
     if not qpath.exists():
         return None
-    items = load_queue(qpath)
+    # Snapshot state-derived IDs before taking the queue lock (lock ordering:
+    # never acquire queue_lock() while holding _STATE_MEM_LOCK).
     with _STATE_MEM_LOCK:
         completed_ids = {t.get("task_id") for t in pstate.get("completed", [])}
         blocked_ids = {t.get("task_id") for t in pstate.get("blocked", [])}
-    normalized = [normalize_task(raw, proj) for raw in items]
-    done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
-    items_by_id: dict[str, dict[str, Any]] = {}
-    for nt in normalized:
-        items_by_id.setdefault(nt["task_id"], nt)
-    name = proj.get("name", "?")
-    for idx, nt in enumerate(normalized):
-        if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
-            continue
-        deps = nt.get("depends_on") or []
-        if deps:
-            unmet: list[str] = []
-            for dep in deps:
-                if dep in done_ids:
-                    continue
-                if dep == nt["task_id"]:
-                    unmet.append(f"{dep} (self-dependency)")
-                    continue
-                dep_item = items_by_id.get(dep)
-                dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
-                if dep in blocked_ids or dep_status == "blocked":
-                    unmet.append(f"{dep} (blocked)")
-                elif dep_item is None:
-                    unmet.append(f"{dep} (missing)")
-                else:
-                    unmet.append(f"{dep} ({dep_status or 'pending'})")
-            if unmet:
-                detail = ", ".join(unmet)
-                log_key = f"depends:{name}:{nt['task_id']}"
-                if _LAST_LOGGED_SKIP.get(log_key) != detail:
-                    _LAST_LOGGED_SKIP[log_key] = detail
-                    log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+    with queue_lock(qpath):
+        if not qpath.exists():
+            return None
+        items, wrapper = load_queue_document(qpath)
+        normalized = [normalize_task(raw, proj) for raw in items]
+        done_ids = completed_ids | {nt["task_id"] for nt in normalized if nt["status"] == "done"}
+        items_by_id: dict[str, dict[str, Any]] = {}
+        for nt in normalized:
+            items_by_id.setdefault(nt["task_id"], nt)
+        name = proj.get("name", "?")
+        for idx, nt in enumerate(normalized):
+            if nt["status"] != "pending" or nt["task_id"] in completed_ids or nt["task_id"] in blocked_ids:
                 continue
-        return idx, nt, items
-    return None
+            deps = nt.get("depends_on") or []
+            if deps:
+                unmet: list[str] = []
+                for dep in deps:
+                    if dep in done_ids:
+                        continue
+                    if dep == nt["task_id"]:
+                        unmet.append(f"{dep} (self-dependency)")
+                        continue
+                    dep_item = items_by_id.get(dep)
+                    dep_status = dep_item.get("status") if isinstance(dep_item, dict) else None
+                    if dep in blocked_ids or dep_status == "blocked":
+                        unmet.append(f"{dep} (blocked)")
+                    elif dep_item is None:
+                        unmet.append(f"{dep} (missing)")
+                    else:
+                        unmet.append(f"{dep} ({dep_status or 'pending'})")
+                if unmet:
+                    detail = ", ".join(unmet)
+                    log_key = f"depends:{name}:{nt['task_id']}"
+                    if _LAST_LOGGED_SKIP.get(log_key) != detail:
+                        _LAST_LOGGED_SKIP[log_key] = detail
+                        log(f"[{name}] WAITING task '{nt['task_id']}': unmet dependencies: {detail}")
+                    continue
+            if claim:
+                if _push_pending_blocks_claim(nt):
+                    # Push retry not due yet: caller returns retry_later; leave pending.
+                    return idx, nt, items
+                item = dict(items[idx]) if isinstance(items[idx], dict) else {}
+                item.update(nt)
+                item["status"] = "in_progress"
+                item["updated_at"] = now_iso()
+                items[idx] = item
+                save_queue(qpath, items, wrapper)
+                nt = dict(nt)
+                nt["status"] = "in_progress"
+                nt["updated_at"] = item["updated_at"]
+                return idx, nt, items
+            return idx, nt, items
+        return None
 
 
 def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int:
@@ -1317,12 +2218,13 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
     raw_target = str(task_id).strip()
     target = slugify_task_id(raw_target)
     qpath = resolve_queue_path(proj, cfg)
+    # Lock ordering: state_lock() before queue_lock().
     with state_lock(), queue_lock(qpath):
         if not qpath.exists():
             log(f"[{name}] ERROR: cannot requeue '{task_id}': queue file not found: {qpath}")
             return 1
         try:
-            items = load_queue(qpath)
+            items, wrapper = load_queue_document(qpath)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             log(f"[{name}] ERROR: cannot read queue {qpath}: {exc}")
             return 1
@@ -1355,7 +2257,7 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
         item["status"] = "pending"
         item["updated_at"] = now_iso()
         items[match_idx] = item
-        save_queue(qpath, items)
+        save_queue(qpath, items, wrapper)
 
         state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
         projects_state = state.setdefault("projects", {})
@@ -1376,18 +2278,460 @@ def requeue_task(proj: dict[str, Any], cfg: dict[str, Any], task_id: str) -> int
     return 0
 
 
+_RECONCILE_BLOCKED_META_KEYS = (
+    "last_error",
+    "issues",
+    "branch",
+    "commit_msg",
+    "commit",
+    "guard_failure",
+    "pushed",
+    "pr_url",
+    "ci_status",
+    "round",
+    "attempts",
+    "max_attempts",
+    "guard_output",
+)
+_RECONCILE_COMPLETED_META_KEYS = (
+    "branch",
+    "commit_msg",
+    "commit",
+    "pushed",
+    "pr_url",
+    "ci_status",
+)
+
+
+def _state_progress_entry_ids(entries: Any) -> set[str]:
+    ids: set[str] = set()
+    if not isinstance(entries, list):
+        return ids
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("task_id") is not None:
+            tid = str(entry.get("task_id")).strip()
+            if tid:
+                ids.add(slugify_task_id(tid))
+    return ids
+
+
+def _state_progress_entry_by_id(entries: Any) -> dict[str, dict[str, Any]]:
+    mapping: dict[str, dict[str, Any]] = {}
+    if not isinstance(entries, list):
+        return mapping
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("task_id") is not None:
+            tid = slugify_task_id(str(entry.get("task_id")))
+            mapping.setdefault(tid, entry)
+    return mapping
+
+
+def _blocked_entry_from_queue_task(nt: dict[str, Any]) -> dict[str, Any]:
+    issues = _to_str_list(nt.get("issues"))
+    last_error = str(nt.get("last_error") or (issues[0] if issues else "") or "blocked")
+    entry: dict[str, Any] = {
+        "task_id": nt["task_id"],
+        "title": str(nt.get("title") or nt["task_id"]),
+        "source": "reconcile",
+        "at": str(nt.get("updated_at") or now_iso()),
+        "last_error": last_error,
+        "issues": issues or [last_error],
+    }
+    for key in _RECONCILE_BLOCKED_META_KEYS:
+        value = nt.get(key)
+        if value is not None:
+            entry.setdefault(key, value)
+    return entry
+
+
+def _completed_entry_from_queue_task(nt: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "task_id": nt["task_id"],
+        "title": str(nt.get("title") or nt["task_id"]),
+        "source": "reconcile",
+        "at": str(nt.get("updated_at") or now_iso()),
+        "pushed": bool(nt.get("pushed", True)),
+    }
+    for key in _RECONCILE_COMPLETED_META_KEYS:
+        value = nt.get(key)
+        if value is not None:
+            entry.setdefault(key, value)
+    return entry
+
+
+def _reconcile_project_state(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    apply: bool,
+) -> dict[str, Any]:
+    name = str(proj.get("name", "?"))
+    qpath = resolve_queue_path(proj, cfg)
+    report: dict[str, Any] = {
+        "project": name,
+        "queue_path": str(qpath),
+        "pending_blocked_conflicts": [],
+        "blocked_missing_state": [],
+        "orphaned_in_progress": [],
+        "completed_mismatches": [],
+        "repairs": [],
+        "clean": True,
+        "drift": False,
+    }
+    projects_state = state.get("projects")
+    if apply:
+        if not isinstance(projects_state, dict):
+            projects_state = {}
+            state["projects"] = projects_state
+        pstate = projects_state.setdefault(name, {"completed": [], "blocked": []})
+        if not isinstance(pstate, dict):
+            pstate = {"completed": [], "blocked": []}
+            projects_state[name] = pstate
+        pstate.setdefault("completed", [])
+        pstate.setdefault("blocked", [])
+    else:
+        pstate = (
+            projects_state.get(name)
+            if isinstance(projects_state, dict) and isinstance(projects_state.get(name), dict)
+            else {}
+        )
+
+    if qpath.exists():
+        try:
+            items, wrapper = load_queue_document(qpath)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            report["error"] = f"cannot read queue {qpath}: {exc}"
+            report["clean"] = False
+            report["drift"] = True
+            return report
+    else:
+        items, wrapper = [], None
+    if not items:
+        return report
+
+    normalized = [normalize_task(raw, proj) for raw in items]
+    completed_entries = pstate.get("completed") if isinstance(pstate.get("completed"), list) else []
+    blocked_entries = pstate.get("blocked") if isinstance(pstate.get("blocked"), list) else []
+    completed_ids = _state_progress_entry_ids(completed_entries)
+    blocked_ids = _state_progress_entry_ids(blocked_entries)
+    blocked_by_id = _state_progress_entry_by_id(blocked_entries)
+
+    remove_blocked_ids: set[str] = set()
+    add_blocked_entries: list[dict[str, Any]] = []
+    add_completed_entries: list[dict[str, Any]] = []
+    queue_updates: list[tuple[int, str, dict[str, Any]]] = []
+
+    for idx, nt in enumerate(normalized):
+        raw_item = items[idx]
+        task: dict[str, Any] = dict(raw_item) if isinstance(raw_item, dict) else {}
+        task.update(nt)
+        tid = nt["task_id"]
+        title = str(task.get("title") or tid)
+        status = str(task.get("status") or "pending")
+
+        if status == "in_progress":
+            report["orphaned_in_progress"].append(
+                {"task_id": tid, "title": title, "queue_status": status}
+            )
+            if apply:
+                if tid in completed_ids:
+                    queue_updates.append(
+                        (idx, "done", {"last_error": None, "push_pending": None})
+                    )
+                    report["repairs"].append(
+                        f"marked orphaned in_progress '{tid}' as done (already in state completed)"
+                    )
+                elif tid in blocked_ids:
+                    state_blocked = blocked_by_id.get(tid, {})
+                    extra: dict[str, Any] = {}
+                    if task.get("last_error") is None and state_blocked.get("last_error"):
+                        extra["last_error"] = state_blocked.get("last_error")
+                    if not task.get("issues") and state_blocked.get("issues"):
+                        extra["issues"] = state_blocked.get("issues")
+                    queue_updates.append((idx, "blocked", extra))
+                    report["repairs"].append(
+                        f"marked orphaned in_progress '{tid}' as blocked (already in state blocked)"
+                    )
+                else:
+                    queue_updates.append(
+                        (
+                            idx,
+                            "pending",
+                            {
+                                "last_error": "interrupted_before_completion",
+                                "recovered_at": now_iso(),
+                            },
+                        )
+                    )
+                    report["repairs"].append(
+                        f"reset orphaned in_progress '{tid}' to pending "
+                        "(last_error=interrupted_before_completion)"
+                    )
+            continue
+
+        if status == "done":
+            if tid not in completed_ids:
+                report["completed_mismatches"].append(
+                    {
+                        "task_id": tid,
+                        "title": title,
+                        "kind": "queue_done_missing_state",
+                        "queue_status": status,
+                    }
+                )
+                if apply:
+                    entry = _completed_entry_from_queue_task(task)
+                    add_completed_entries.append(entry)
+                    completed_ids.add(tid)
+                    report["repairs"].append(
+                        f"added '{tid}' to state completed (queue status done)"
+                    )
+            continue
+
+        if tid in completed_ids:
+            report["completed_mismatches"].append(
+                {
+                    "task_id": tid,
+                    "title": title,
+                    "kind": "state_completed_queue_not_done",
+                    "queue_status": status,
+                }
+            )
+            if apply:
+                queue_updates.append((idx, "done", {"last_error": None, "push_pending": None}))
+                report["repairs"].append(
+                    f"marked queue item '{tid}' done (already in state completed)"
+                )
+            continue
+
+        if status == "blocked" and tid not in blocked_ids:
+            issues = _to_str_list(task.get("issues"))
+            last_error = str(task.get("last_error") or (issues[0] if issues else "") or "blocked")
+            report["blocked_missing_state"].append(
+                {
+                    "task_id": tid,
+                    "title": title,
+                    "last_error": last_error,
+                    "issues": issues or [last_error],
+                }
+            )
+            if apply:
+                entry = _blocked_entry_from_queue_task(task)
+                add_blocked_entries.append(entry)
+                blocked_ids.add(tid)
+                report["repairs"].append(
+                    f"added '{tid}' to state blocked from queue metadata (last_error={last_error})"
+                )
+            continue
+
+        if status == "pending" and tid in blocked_ids:
+            report["pending_blocked_conflicts"].append(
+                {"task_id": tid, "title": title, "queue_status": status}
+            )
+            if apply:
+                remove_blocked_ids.add(tid)
+                report["repairs"].append(
+                    f"removed '{tid}' from state blocked (queue status pending wins on apply)"
+                )
+            continue
+
+    has_drift = any(
+        report[key]
+        for key in (
+            "pending_blocked_conflicts",
+            "blocked_missing_state",
+            "orphaned_in_progress",
+            "completed_mismatches",
+        )
+    )
+    report["drift"] = has_drift
+    report["clean"] = not has_drift
+
+    if not apply:
+        return report
+
+    state_changed = False
+    queue_changed = False
+    if remove_blocked_ids and isinstance(pstate.get("blocked"), list):
+        filtered = [
+            entry
+            for entry in pstate["blocked"]
+            if not (
+                isinstance(entry, dict)
+                and entry.get("task_id") is not None
+                and slugify_task_id(str(entry.get("task_id"))) in remove_blocked_ids
+            )
+        ]
+        if len(filtered) != len(pstate["blocked"]):
+            state_changed = True
+        pstate["blocked"] = filtered
+    if add_blocked_entries:
+        blocked_list = pstate.get("blocked")
+        if not isinstance(blocked_list, list):
+            blocked_list = []
+            pstate["blocked"] = blocked_list
+        blocked_list.extend(add_blocked_entries)
+        state_changed = True
+    if add_completed_entries:
+        completed_list = pstate.get("completed")
+        if not isinstance(completed_list, list):
+            completed_list = []
+            pstate["completed"] = completed_list
+        completed_list.extend(add_completed_entries)
+        state_changed = True
+    if queue_updates:
+        for idx, new_status, extra in queue_updates:
+            raw = items[idx]
+            item = dict(raw) if isinstance(raw, dict) else {}
+            item.update(normalized[idx])
+            item["status"] = new_status
+            item["updated_at"] = now_iso()
+            for key, value in extra.items():
+                if value is None:
+                    item.pop(key, None)
+                else:
+                    item[key] = value
+            items[idx] = item
+            queue_changed = True
+        if queue_changed:
+            save_queue(qpath, items, wrapper)
+    report["state_changed"] = state_changed
+    return report
+
+
+def reconcile_project(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Report (or with apply=True repair) queue/state drift for one project."""
+    qpath = resolve_queue_path(proj, cfg)
+    if apply and qpath.exists():
+        with queue_lock(qpath):
+            return _reconcile_project_state(proj, cfg, state, apply=True)
+    return _reconcile_project_state(proj, cfg, state, apply=apply)
+
+
+def reconcile_projects(
+    projects: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Report or repair queue/state drift for projects (no proxy/LLM required)."""
+    if not apply:
+        loaded = state
+        if loaded is None:
+            loaded = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        if not isinstance(loaded, dict):
+            loaded = {"projects": {}}
+        reports = [
+            reconcile_project(proj, cfg, loaded, apply=False) for proj in projects
+        ]
+        return {
+            "projects": reports,
+            "applied": False,
+            "had_drift": any(bool(r.get("drift")) for r in reports),
+            "repairs_applied": 0,
+            "errors": [str(r.get("project")) for r in reports if r.get("error")],
+        }
+    with state_lock():
+        disk_state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
+        if not isinstance(disk_state, dict):
+            disk_state = {"projects": {}}
+        disk_state.pop(_PROGRESS_BASELINE_KEY, None)
+        reports = [
+            reconcile_project(proj, cfg, disk_state, apply=True) for proj in projects
+        ]
+        if any(r.get("state_changed") for r in reports):
+            save_json_atomic(STATE_PATH, disk_state)
+        return {
+            "projects": reports,
+            "applied": True,
+            "had_drift": any(bool(r.get("drift")) for r in reports),
+            "repairs_applied": sum(len(r.get("repairs", [])) for r in reports),
+            "errors": [str(r.get("project")) for r in reports if r.get("error")],
+        }
+
+
+def reconcile_finding_lines(report: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if report.get("error"):
+        lines.append(f"queue-error: {report['error']}")
+    for item in report.get("pending_blocked_conflicts", []):
+        lines.append(
+            "pending-in-queue-but-state-blocked: "
+            f"{item.get('task_id')}: {item.get('title', '')}"
+        )
+    for item in report.get("blocked_missing_state", []):
+        lines.append(
+            "blocked-in-queue-missing-from-state: "
+            f"{item.get('task_id')}: {item.get('last_error', '')}"
+        )
+    for item in report.get("orphaned_in_progress", []):
+        lines.append(
+            f"orphaned-in-progress: {item.get('task_id')}: {item.get('title', '')}"
+        )
+    for item in report.get("completed_mismatches", []):
+        lines.append(
+            f"completed-mismatch ({item.get('kind', 'unknown')}): "
+            f"{item.get('task_id')}: {item.get('title', '')}"
+        )
+    return lines
+
+
+def format_reconcile_report(result: dict[str, Any]) -> str:
+    mode = "apply" if result.get("applied") else "dry-run"
+    lines = [f"Queue/state reconcile ({mode})"]
+    for report in result.get("projects", []):
+        lines.append(f"=== {report.get('project', '?')} ===")
+        lines.append(f"  queue: {report.get('queue_path', '?')}")
+        findings = reconcile_finding_lines(report)
+        if not findings:
+            lines.append("  status: clean (queue and state agree)")
+        else:
+            lines.append(f"  status: DRIFT ({len(findings)} finding(s))")
+            for finding in findings:
+                lines.append(f"    {finding}")
+        repairs = report.get("repairs") or []
+        if repairs:
+            lines.append(f"  repairs applied: {len(repairs)}")
+            for repair in repairs:
+                lines.append(f"    {repair}")
+    lines.append(
+        f"Summary: drift={'yes' if result.get('had_drift') else 'no'} "
+        f"repairs_applied={result.get('repairs_applied', 0)} "
+        f"errors={len(result.get('errors', []))}"
+    )
+    if not result.get("applied") and result.get("had_drift"):
+        lines.append("Dry-run only: no files were modified. Re-run with --reconcile --apply to repair.")
+    return "\n".join(lines)
+
+
 def update_queue_item_status(
     qpath: pathlib.Path,
-    idx: int,
+    task_id: str,
     proj: dict[str, Any],
     status: str,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    with _queue_lock(qpath):
+    """Update one queue entry by task_id under the cross-process queue lock.
+
+    Re-reads the queue under the lock so concurrent reordering or archiving
+    cannot redirect the update to a different item, and preserves wrapper and
+    unknown fields.
+    """
+    target = slugify_task_id(str(task_id))
+    with queue_lock(qpath):
         if not qpath.exists():
             return
-        items = load_queue(qpath)
-        if idx < 0 or idx >= len(items):
+        items, wrapper = load_queue_document(qpath)
+        idx = _queue_task_index(items, target, proj)
+        if idx is None:
             return
         existing = items[idx]
         nt = dict(existing) if isinstance(existing, dict) else {}
@@ -1395,9 +2739,23 @@ def update_queue_item_status(
         nt["status"] = status
         nt["updated_at"] = now_iso()
         if extra:
-            nt.update(extra)
+            for key, value in extra.items():
+                if value is None:
+                    nt.pop(key, None)
+                else:
+                    nt[key] = value
         items[idx] = nt
-        save_queue(qpath, items)
+        save_queue(qpath, items, wrapper)
+
+
+def _clear_state_push_pending(pstate: dict[str, Any], task_id: str) -> None:
+    with _STATE_MEM_LOCK:
+        pending = pstate.get("push_pending")
+        if not isinstance(pending, dict):
+            return
+        pending.pop(task_id, None)
+        if not pending:
+            pstate.pop("push_pending", None)
 
 
 def is_queue_only(proj: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -1473,21 +2831,89 @@ def is_opencode_free_model(model: str) -> bool:
     return model.startswith("opencode/")
 
 
+_RATE_LIMIT_TOKENS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "rate-limited",
+    "proxy_provider_cooldown",
+    "tokens per minute",
+)
+
+_CONTEXT_LENGTH_TOKENS = (
+    "request too large for model",
+    "context length",
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "input is too long",
+)
+
+_QUOTA_TOKENS = (
+    "quota exceeded",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "quota exhausted",
+)
+
+
+def is_context_length_error(output: str) -> bool:
+    """True for prompt/context-size errors (not a rate-limit condition)."""
+    lower = (output or "").lower()
+    return any(token in lower for token in _CONTEXT_LENGTH_TOKENS)
+
+
+def is_quota_error(output: str) -> bool:
+    """True for explicit quota-exhausted errors (separate from a 429 cooldown)."""
+    lower = (output or "").lower()
+    return any(token in lower for token in _QUOTA_TOKENS)
+
+
 def is_rate_limit_error(output: str) -> bool:
-    lower = output.lower()
-    return any(
-        token in lower
-        for token in (
-            "429",
-            "too many requests",
-            "rate limit",
-            "rate_limit",
-            "proxy_provider_cooldown",
-            "quota exceeded",
-            "tokens per minute",
-            "request too large for model",
-        )
-    )
+    """True only for rate-limit/throttling errors.
+
+    Context-size errors (e.g. ``request too large for model``) and explicit
+    quota conditions are excluded so they do not trigger a 429 cooldown loop.
+    """
+    if is_context_length_error(output) or is_quota_error(output):
+        return False
+    lower = (output or "").lower()
+    return any(token in lower for token in _RATE_LIMIT_TOKENS)
+
+
+_RATE_LIMIT_ABORT_TOKENS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "rate-limited",
+    "proxy_provider_cooldown",
+    "tokens per minute",
+    "fail-fast",
+    "fail_fast",
+    "hard-429",
+)
+
+
+def count_rate_limit_abort_hits(output: str) -> int:
+    """Count output lines showing a rate-limit/fail-fast pattern."""
+    hits = 0
+    for line in (output or "").splitlines():
+        if is_context_length_error(line) or is_quota_error(line):
+            continue
+        lower = line.lower()
+        if any(token in lower for token in _RATE_LIMIT_ABORT_TOKENS):
+            hits += 1
+    return hits
+
+
+def should_abort_rate_limited_output(
+    output: str, threshold: int = _EARLY_ABORT_RATE_LIMIT_HITS
+) -> bool:
+    """True when output shows repeated rate-limit/fail-fast patterns."""
+    limit = max(1, int(threshold))
+    return count_rate_limit_abort_hits(output) >= limit
 
 
 AGENT_ROLES = {
@@ -1564,6 +2990,17 @@ def _candidate_models(
     return models
 
 
+def _cooldown_active_until(cooldowns: Any, model: str, now_ts: float) -> float:
+    """Return the active cooldown deadline for model, or 0.0 when not cooling down."""
+    if not isinstance(cooldowns, dict):
+        return 0.0
+    try:
+        until = float(cooldowns.get(model, 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return until if until > now_ts else 0.0
+
+
 def _earliest_cooldown_wait_sec(state: dict[str, Any], candidates: list[str]) -> float:
     """Seconds until the earliest candidate model cooldown expires (0 if none active)."""
     with _STATE_MEM_LOCK:
@@ -1572,11 +3009,8 @@ def _earliest_cooldown_wait_sec(state: dict[str, Any], candidates: list[str]) ->
     now_ts = time.time()
     waits: list[float] = []
     for model in candidates:
-        try:
-            until = float(snapshot.get(model, 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if until > now_ts:
+        until = _cooldown_active_until(snapshot, model, now_ts)
+        if until > 0:
             waits.append(until - now_ts)
     return min(waits) if waits else 0.0
 
@@ -1608,29 +3042,34 @@ def pick_models(
         cooldowns = state.get("model_cooldowns")
         if not isinstance(cooldowns, dict):
             cooldowns = {}
+        quota_cooldowns = state.get("model_quota_cooldowns")
+        if not isinstance(quota_cooldowns, dict):
+            quota_cooldowns = {}
         now_ts = time.time()
-        try:
-            primary_cooled = float(cooldowns.get(primary, 0) or 0) > now_ts
-        except (TypeError, ValueError):
-            primary_cooled = False
+        primary_cooled = bool(_cooldown_active_until(cooldowns, primary, now_ts))
 
         for fb in fallbacks:
             if fb in models:
                 continue
             if is_opencode_free_model(fb) and opencode_used >= cap:
                 continue
-            try:
-                until = float(cooldowns.get(fb, 0) or 0)
-            except (TypeError, ValueError):
-                until = 0.0
-            if until > now_ts:
+            if _cooldown_active_until(cooldowns, fb, now_ts) or _cooldown_active_until(
+                quota_cooldowns, fb, now_ts
+            ):
                 continue
             models.append(fb)
 
-        # A rate-limited primary should not head every new invocation while its
-        # cooldown is active; try healthy fallbacks first, primary last.
-        if primary_cooled and len(models) > 1:
-            models = models[1:] + [primary]
+        # A quota-exhausted primary is not a transient cooldown: skip it
+        # entirely rather than retrying it as the last fallback.
+        if _cooldown_active_until(quota_cooldowns, primary, now_ts):
+            models = [m for m in models if m != primary]
+
+        # A rate-limited primary is skipped just like a cooling fallback while
+        # its cooldown is active; if no healthy candidate remains, the chain is
+        # empty and invoke_opencode() waits for the earliest cooldown to expire
+        # instead of invoking a model that is still cooling down.
+        if primary_cooled:
+            models = [m for m in models if m != primary]
 
         # Architecture-tier tasks must never spill over to smaller models:
         # restrict to the allowlist (role order first, then any allowlisted
@@ -1648,30 +3087,194 @@ def pick_models(
             for m in ordered:
                 if is_opencode_free_model(m) and opencode_used >= cap:
                     continue
-                try:
-                    until = float(cooldowns.get(m, 0) or 0)
-                except (TypeError, ValueError):
-                    until = 0.0
-                if until > now_ts:
+                if _cooldown_active_until(cooldowns, m, now_ts) or _cooldown_active_until(
+                    quota_cooldowns, m, now_ts
+                ):
                     continue
                 models.append(m)
     return models
 
 
-def record_model_cooldown(state: dict[str, Any], model: str, seconds: int) -> None:
+def _all_configured_models(cfg: dict[str, Any]) -> list[str]:
+    """Every configured runner model across roles, tiers, and project overrides."""
+    models: list[str] = []
+
+    def add(items: list[str]) -> None:
+        for item in items:
+            if isinstance(item, str) and item and item not in models:
+                models.append(item)
+
+    for role in (None,) + ROLE_NAMES:
+        add(_candidate_models(cfg, role=role))
+    add(_architecture_tier_models(cfg))
+    projects = cfg.get("projects")
+    if isinstance(projects, list):
+        for proj in projects:
+            if not isinstance(proj, dict):
+                continue
+            for role in (None,) + ROLE_NAMES:
+                add(_candidate_models(cfg, role=role, proj=proj))
+    return models
+
+
+def _proxy_model_ref(
+    model: str, provider_names: set[str]
+) -> tuple[str | None, str]:
+    """Map a runner model id to (proxy provider name, raw proxy model id).
+
+    Runner ids are prefixed with the OpenCode provider name (for example
+    ``tokenrouter-local/deepseek/...-free`` or ``groq-local/openai/gpt-oss-120b``);
+    the proxy sees only the model id after the first slash and groups cooldowns
+    by provider name (``tokenrouter``, ``openrouter``, ``groq``).
+    """
+    text = str(model or "").strip()
+    if "/" not in text:
+        return None, text
+    prefix, raw_model = text.split("/", 1)
+    low = prefix.lower()
+    match: str | None = None
+    for name in provider_names:
+        norm = str(name).lower()
+        if low == norm or low.startswith(norm + "-") or low.startswith(norm + "_"):
+            if match is None or len(norm) > len(match):
+                match = name
+    if match is None:
+        return None, raw_model
+    return match, raw_model
+
+
+def _proxy_cooldown_remaining_for_model(
+    health: dict[str, Any], model: str
+) -> float:
+    """Active proxy cooldown seconds for a runner model (model or all-keys pool)."""
+    providers = health.get("providers")
+    if not isinstance(providers, dict):
+        return 0.0
+    provider_name, raw_model = _proxy_model_ref(model, set(providers.keys()))
+    if not provider_name:
+        return 0.0
+    phealth = providers.get(provider_name)
+    if not isinstance(phealth, dict):
+        return 0.0
+    remaining = 0.0
+    model_cooldowns = phealth.get("model_cooldowns")
+    if isinstance(model_cooldowns, dict):
+        for key in (raw_model, model):
+            try:
+                remaining = max(remaining, float(model_cooldowns.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                continue
+    keys = phealth.get("keys")
+    if isinstance(keys, list) and keys:
+        key_remaining: list[float] = []
+        for key in keys:
+            if not isinstance(key, dict):
+                key_remaining = []
+                break
+            try:
+                key_remaining.append(float(key.get("cooldown_remaining_sec", 0) or 0))
+            except (TypeError, ValueError):
+                key_remaining.append(0.0)
+        if key_remaining and all(value > 0 for value in key_remaining):
+            remaining = max(remaining, min(key_remaining))
+    return max(0.0, remaining)
+
+
+def sync_proxy_model_cooldowns(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    models: list[str] | None = None,
+) -> dict[str, float]:
+    """Merge active proxy ``/health`` model/key cooldowns into runner state.
+
+    Uses the cached ``/health`` snapshot (short TTL, short timeout) so parallel
+    workers share one fetch and never pay a per-call network round-trip. Cached
+    remaining cooldowns are aged by the cache age so a stale snapshot cannot
+    extend a deadline, and a fresh snapshot that no longer reports a previously
+    proxy-sourced cooldown clears that entry (a runner-recorded cooldown that
+    extends past the proxy deadline is preserved). When the proxy is unavailable
+    this is a no-op: existing runner cooldowns stay intact and tasks proceed.
+
+    Returns the mapping of runner model -> new proxy-derived deadline (epoch s).
+    """
+    proxy_url = str(cfg.get("proxy_url") or DEFAULT_PROXY_URL)
+    health, age = _fetch_proxy_health_cached(proxy_url, cfg)
+    if not isinstance(health, dict):
+        return {}
+    targets: list[str] = []
+    with _STATE_MEM_LOCK:
+        marker = state.get(_PROXY_MODEL_COOLDOWNS_KEY)
+        marker_map = dict(marker) if isinstance(marker, dict) else {}
+    candidates = list(models if models is not None else _all_configured_models(cfg))
+    candidates.extend(marker_map.keys())
+    for model in candidates:
+        if isinstance(model, str) and model and model not in targets:
+            targets.append(model)
+    now_ts = time.time()
+    merged: dict[str, float] = {}
+    with _STATE_MEM_LOCK:
+        cooldowns = state.get("model_cooldowns")
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+            state["model_cooldowns"] = cooldowns
+        new_marker: dict[str, float] = {}
+        for model in targets:
+            try:
+                current_until = float(cooldowns.get(model, 0) or 0)
+            except (TypeError, ValueError):
+                current_until = 0.0
+            try:
+                old_proxy_until = float(marker_map.get(model, 0) or 0)
+            except (TypeError, ValueError):
+                old_proxy_until = 0.0
+            base_until = (
+                0.0
+                if old_proxy_until > 0 and current_until <= old_proxy_until + 0.05
+                else current_until
+            )
+            remaining = _proxy_cooldown_remaining_for_model(health, model)
+            if remaining > 0:
+                remaining = max(0.0, remaining - max(0.0, age))
+            proxy_until = round(now_ts + remaining, 1) if remaining > 0 else 0.0
+            final_until = max(base_until, proxy_until)
+            if final_until > now_ts:
+                cooldowns[model] = final_until
+            else:
+                cooldowns.pop(model, None)
+            if proxy_until > now_ts:
+                new_marker[model] = proxy_until
+                merged[model] = proxy_until
+            elif old_proxy_until > now_ts:
+                # Keep the marker as a tombstone while it is active so a stale
+                # disk merge cannot resurrect a proxy cooldown the proxy cleared.
+                new_marker[model] = old_proxy_until
+        if new_marker:
+            state[_PROXY_MODEL_COOLDOWNS_KEY] = new_marker
+        else:
+            state.pop(_PROXY_MODEL_COOLDOWNS_KEY, None)
+    return merged
+
+
+def record_model_cooldown(
+    state: dict[str, Any],
+    model: str,
+    seconds: int,
+    *,
+    field: str = "model_cooldowns",
+) -> None:
     if seconds <= 0:
         return
     until = round(time.time() + seconds, 1)
     with _STATE_MEM_LOCK:
         with state_lock():
             latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
-            cooldowns = latest.setdefault("model_cooldowns", {})
+            cooldowns = latest.setdefault(field, {})
             cooldowns[model] = max(float(cooldowns.get(model, 0) or 0), until)
             # Prune expired entries
             now_ts = time.time()
-            latest["model_cooldowns"] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
+            latest[field] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
             save_json_atomic(STATE_PATH, latest)
-            state["model_cooldowns"] = latest["model_cooldowns"]
+            state[field] = latest[field]
 
 
 def record_model_call(state: dict[str, Any], model: str) -> None:
@@ -1691,6 +3294,30 @@ def record_model_call(state: dict[str, Any], model: str) -> None:
             state["daily_usage"] = latest["daily_usage"]
 
 
+def _write_opencode_step_log(
+    repo: pathlib.Path,
+    label: str,
+    *,
+    agent: str,
+    role_label: str,
+    model: str,
+    rc: str,
+    output: str,
+    extra_lines: tuple[str, ...] = (),
+) -> None:
+    header = f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {rc}\n"
+    for line in extra_lines:
+        header += f"{line}\n"
+    step_log = LOGS_DIR / f"{repo.name}-{label}.log"
+    step_log.write_text(f"{header}\n{output}", encoding="utf-8")
+
+
+def _timeout_exception_output(exc: subprocess.TimeoutExpired) -> str:
+    out = _decode_process_output(getattr(exc, "output", None))
+    err = _decode_process_output(getattr(exc, "stderr", None))
+    return out + ("\n" + err if err else "")
+
+
 def invoke_opencode(
     repo: pathlib.Path,
     agent: str,
@@ -1703,31 +3330,50 @@ def invoke_opencode(
 ) -> tuple[bool, str, str]:
     """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries.
 
-    When every candidate model fails with a rate-limit error, wait until the
-    earliest model cooldown expires (capped by ``rate_limit_wait_max_sec``) and
-    retry the chain, up to ``rate_limit_retries`` times, instead of failing the
-    invocation outright. This keeps work flowing through short free-tier 429
-    windows (per-minute/per-hour limits) without manual intervention; daily-cap
-    exhaustion still surfaces as failure once the bounded waits are spent.
+    Per-role timeout precedence: <role>_timeout_sec > opencode_timeout_sec >
+    documented per-role defaults (coder 900s, reviewer/orchestrator 300s).
+    Repeated rate-limit/fail-fast output aborts the current model invocation
+    early so the next fallback is tried promptly. When every candidate model
+    fails with a rate-limit error, wait (stop-aware) until the earliest model
+    cooldown expires (capped by ``rate_limit_wait_max_sec``) and retry the
+    chain, up to ``rate_limit_retries`` times.
     """
-    timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
     role = agent_role(agent)
+    timeout = resolve_role_timeout_sec(cfg, role, proj)
     tier_norm = normalize_task_tier(tier)
     role_label = role or "default"
     max_retries = max(0, _cfg_int(cfg, "rate_limit_retries", 3))
     wait_cap = float(max(1, _cfg_int(cfg, "rate_limit_wait_max_sec", 900)))
+    abort_hits = max(
+        0, _cfg_int(cfg, "early_abort_rate_limit_hits", _EARLY_ABORT_RATE_LIMIT_HITS)
+    )
+    early_abort_fn = (
+        (lambda text: should_abort_rate_limited_output(text, abort_hits))
+        if abort_hits > 0
+        else None
+    )
 
     last_out = ""
     models: list[str] = []
     wait_round = 0
     while True:
+        sync_proxy_model_cooldowns(
+            cfg,
+            state,
+            _candidate_models(cfg, role=role, proj=proj, tier=tier_norm),
+        )
         models = pick_models(cfg, state, role=role, proj=proj, tier=tier_norm)
-        # Empty chain (architecture tier only: every allowlisted model is
-        # cooling down) counts as rate-limited so the wait-and-retry below
-        # pauses instead of failing or spilling over to smaller models.
-        rate_limited = not models
+        # Empty chain: wait-and-retry only when candidate models are cooling
+        # down from 429s. Quota or daily-cap exhaustion must not enter a 429
+        # wait loop.
+        rate_limited = False
         if not models:
-            last_out = "429 rate-limit: no available models (all tier-architecture models cooling down)"
+            candidates = _candidate_models(cfg, role=role, proj=proj, tier=tier_norm)
+            if _earliest_cooldown_wait_sec(state, candidates) > 0:
+                last_out = "429 rate-limit: no available models (all candidate models cooling down)"
+                rate_limited = True
+            else:
+                last_out = "no available models (quota-exhausted or daily cap reached)"
         fatal = False
         for model in models:
             record_model_call(state, model)
@@ -1745,23 +3391,56 @@ def invoke_opencode(
                 label,
                 prompt,
             ])
-            log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
+            log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}, timeout={timeout}s) for {label}")
             try:
-                proc = run_cmd(cmd, repo, timeout)
+                proc = run_cmd(cmd, repo, timeout, early_abort=early_abort_fn)
+                early_aborted = bool(getattr(proc, "early_aborted", False))
                 output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
                 last_out = output
-
-                step_log = LOGS_DIR / f"{repo.name}-{label}.log"
-                step_log.write_text(
-                    f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
-                    encoding="utf-8",
+                rc_text = "early_abort" if early_aborted else str(proc.returncode)
+                extra_lines = (
+                    ("EARLY_ABORT: repeated rate-limit/fail-fast output",)
+                    if early_aborted
+                    else ()
                 )
+                _write_opencode_step_log(
+                    repo,
+                    label,
+                    agent=agent,
+                    role_label=role_label,
+                    model=model,
+                    rc=rc_text,
+                    output=output,
+                    extra_lines=extra_lines,
+                )
+
+                if early_aborted:
+                    rate_limited = True
+                    cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
+                    record_model_cooldown(state, model, cooldown_sec)
+                    log(
+                        f"[{repo.name}] {agent} early-aborted on {model} after repeated "
+                        f"rate-limit/fail-fast output; cooling down {cooldown_sec}s and trying next fallback"
+                    )
+                    continue
 
                 if proc.returncode == 0 and output.strip():
                     return True, output, model
 
                 lower = output.lower()
-                if is_rate_limit_error(output):
+                if is_quota_error(output):
+                    cooldown_sec = _cfg_int(cfg, "quota_cooldown_sec", 3600)
+                    record_model_cooldown(state, model, cooldown_sec, field="model_quota_cooldowns")
+                    log(
+                        f"[{repo.name}] {agent} hit quota limit on {model}; "
+                        f"marking quota-exhausted for {cooldown_sec}s (not a 429 cooldown)"
+                    )
+                elif is_context_length_error(output):
+                    log(
+                        f"[{repo.name}] {agent} hit context/size error on {model}; "
+                        "not rate-limited, trying next fallback if available"
+                    )
+                elif is_rate_limit_error(output):
                     rate_limited = True
                     cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                     record_model_cooldown(state, model, cooldown_sec)
@@ -1770,9 +3449,27 @@ def invoke_opencode(
                     log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
                 if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:
                     log(f"[{repo.name}] auth error detected on {model}")
-            except subprocess.TimeoutExpired:
-                last_out = f"Timed out after {timeout}s on {model}"
-                log(f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s")
+            except subprocess.TimeoutExpired as exc:
+                partial = _timeout_exception_output(exc)
+                last_out = f"Timed out after {timeout}s on {model}" + (
+                    f"\n{partial}" if partial.strip() else ""
+                )
+                _write_opencode_step_log(
+                    repo,
+                    label,
+                    agent=agent,
+                    role_label=role_label,
+                    model=model,
+                    rc="timeout",
+                    output=partial or f"Timed out after {timeout}s on {model}",
+                    extra_lines=(f"TIMEOUT_SEC: {timeout}",),
+                )
+                cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
+                record_model_cooldown(state, model, cooldown_sec)
+                log(
+                    f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s; "
+                    f"cooling down {cooldown_sec}s"
+                )
             except OSError as exc:
                 last_out = f"Failed to launch {OPENCODE_BIN}: {exc}"
                 log(f"[{repo.name}] could not launch OpenCode ({OPENCODE_BIN}) for {agent}: {exc}")
@@ -1790,7 +3487,9 @@ def invoke_opencode(
             f"waiting {wait_sec:.0f}s for earliest cooldown to expire "
             f"(retry {wait_round + 1}/{max_retries})"
         )
-        time.sleep(wait_sec)
+        if sleep_or_stop(wait_sec):
+            log(f"[{repo.name}] {agent} graceful stop requested during rate-limit wait; aborting invocation")
+            break
         wait_round += 1
 
     return False, last_out, (models[-1] if models else "")
@@ -1866,6 +3565,20 @@ def stop_requested() -> bool:
     return _STOP_SIGNALED or _STOP_EVENT.is_set() or STOP_SENTINEL.exists()
 
 
+def sleep_or_stop(seconds: float, *, poll_sec: float = _STOP_POLL_SEC) -> bool:
+    """Sleep up to ``seconds``, returning True promptly if a graceful stop was requested."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    chunk = max(0.01, float(poll_sec))
+    while True:
+        if stop_requested():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _STOP_EVENT.wait(timeout=min(remaining, chunk)):
+            return True
+
+
 def queue_watch_paths(projects: list[dict[str, Any]], cfg: dict[str, Any]) -> list[pathlib.Path]:
     """Return queue directories/files that can affect scheduling for the active projects."""
     queues_dir = pathlib.Path(cfg.get("queues_dir", str(QUEUES_DIR))).expanduser()
@@ -1925,6 +3638,32 @@ def _watch_roots(paths: list[pathlib.Path]) -> list[pathlib.Path]:
         if target.is_dir():
             roots.add(target)
     return sorted(roots)
+
+
+_IDLE_PASS_OUTCOMES = frozenset({"idle", "skip"})
+
+
+def pass_is_all_idle(outcomes: list[str]) -> bool:
+    """True when every outcome in the pass is idle/skip."""
+    return all(o in _IDLE_PASS_OUTCOMES for o in outcomes)
+
+
+def select_pass_wait_sec(outcomes: list[str], cfg: dict[str, Any]) -> int:
+    """Choose the post-pass wait: long idle queue-watch vs short retry backoff.
+
+    Only all-idle/skip passes use ``pause_when_idle_sec``. Passes containing
+    ``retry_later``/``error`` retry after a short backoff: ``retry_backoff_sec``
+    when configured, else ``pause_between_tasks_sec``, capped by
+    ``retry_backoff_max_sec`` (and clamped >= 1s).
+    """
+    if pass_is_all_idle(outcomes):
+        return max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+    if cfg.get("retry_backoff_sec") is not None:
+        backoff = _cfg_int(cfg, "retry_backoff_sec", 15)
+    else:
+        backoff = _cfg_int(cfg, "pause_between_tasks_sec", 15)
+    cap = max(1, _cfg_int(cfg, "retry_backoff_max_sec", 300))
+    return max(1, min(backoff, cap))
 
 
 def wait_for_queue_or_stop(
@@ -2019,12 +3758,16 @@ def stash_worktree_changes(repo: pathlib.Path, task_id: str, prefix: str = "bloc
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     name = f"{repo.name}-{prefix}-{task_id}-{stamp}.patch" if prefix != "blocked" else f"{repo.name}-blocked-{task_id}.patch"
     patch_file = LOGS_DIR / name
-    diff = run_cmd(["git", "diff"], repo, 30).stdout
-    if diff:
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        patch_file.write_text(diff, encoding="utf-8")
+    patch_note = f"patch saved at {patch_file.name}"
+    try:
+        diff = run_cmd(["git", "diff"], repo, 30).stdout
+        if diff:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            patch_file.write_text(diff, encoding="utf-8")
+    except Exception as exc:
+        patch_note = f"patch save failed: {type(exc).__name__}: {exc}"
     r = run_cmd(["git", "stash", "push", "-u", "-m", f"ao-{prefix}-{task_id}"], repo, 30)
-    log(f"[{repo.name}] stashed {prefix} changes for {task_id} (rc={r.returncode}); patch saved at {patch_file.name}")
+    log(f"[{repo.name}] stashed {prefix} changes for {task_id} (rc={r.returncode}); {patch_note}")
 
 
 def stash_blocked_changes(repo: pathlib.Path, task_id: str) -> None:
@@ -2125,8 +3868,8 @@ def recover_interrupted_state(
         qpath = resolve_queue_path(proj, cfg)
         if qpath.exists():
             try:
-                with _queue_lock(qpath):
-                    items = load_queue(qpath)
+                with queue_lock(qpath):
+                    items, wrapper = load_queue_document(qpath)
                     q_changed = False
                     for idx, raw in enumerate(items):
                         nt = dict(raw) if isinstance(raw, dict) else {}
@@ -2147,29 +3890,215 @@ def recover_interrupted_state(
                             items[idx] = nt
                             q_changed = True
                     if q_changed:
-                        save_queue(qpath, items)
+                        save_queue(qpath, items, wrapper)
             except Exception as exc:
                 log(f"[{name}] RECOVERY WARNING: failed to inspect queue {qpath}: {exc}")
 
-        # 2. Recover orphaned active_task & safely stash its WIP if worktree is dirty
+        # 2. Recover orphaned active_task, stash its WIP, and restore default branch
         with _STATE_MEM_LOCK:
             active = pstate.get("active_task")
+            branch_marker = pstate.get("branch_switch")
+        marker_branch = (
+            str(branch_marker.get("branch") or "").strip()
+            if isinstance(branch_marker, dict)
+            else ""
+        )
         if active:
             tid = slugify_task_id(str(active.get("task_id", "task")))
-            active_branch = str(active.get("branch") or expected_branch)
-            if not allow_dirty and repo.exists() and git_branch(repo) == active_branch and git_is_dirty(repo):
-                stash_worktree_changes(repo, tid, prefix="interrupted")
-                if active_branch != expected_branch:
+            active_branch = str(active.get("branch") or marker_branch or expected_branch).strip()
+            if repo.exists():
+                current_branch = git_branch(repo)
+                dirty = git_is_dirty(repo)
+                stashed = False
+                if not allow_dirty and current_branch == active_branch and dirty:
+                    stash_worktree_changes(repo, tid, prefix="interrupted")
+                    stashed = True
+                    dirty = git_is_dirty(repo)
+                    log(
+                        f"[{name}] RECOVERY: stashed interrupted WIP for '{tid}' "
+                        f"on branch '{current_branch}'."
+                    )
+                if dirty:
+                    log(
+                        f"[{name}] RECOVERY WARNING: worktree is dirty on branch "
+                        f"'{current_branch}' (active_task '{tid}'); leaving changes untouched. "
+                        "Resolve or stash them before the next cycle."
+                    )
+                elif is_recoverable_task_branch(current_branch, expected_branch):
                     restore_default_branch(repo, expected_branch, name)
+                log(
+                    f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' "
+                    f"({'stashed WIP' if stashed else 'worktree clean or skipped'})."
+                )
             else:
-                log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (worktree clean or skipped).")
+                log(f"[{name}] RECOVERY: cleared orphaned active_task '{tid}' (repo missing).")
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"recovered:{tid}"
             changed = True
+        elif repo.exists():
+            current_branch = git_branch(repo)
+            if git_is_dirty(repo):
+                log(
+                    f"[{name}] RECOVERY WARNING: worktree is dirty on branch "
+                    f"'{current_branch}' with no active_task; leaving changes untouched. "
+                    "Commit or stash them (or rerun with --allow-dirty) before the next cycle."
+                )
+            elif is_recoverable_task_branch(current_branch, expected_branch):
+                restore_default_branch(repo, expected_branch, name)
+                log(
+                    f"[{name}] RECOVERY: restored default branch '{expected_branch}' "
+                    f"from clean task branch '{current_branch}' (no active_task)."
+                )
+
+        if repo.exists() and git_branch(repo) == expected_branch:
+            with _STATE_MEM_LOCK:
+                marker_cleared = pstate.pop("branch_switch", None) is not None
+            if marker_cleared:
+                changed = True
 
     if changed:
         save_state(state)
+
+
+def _cleanup_failed_cycle(
+    proj: dict[str, Any],
+    state: dict[str, Any],
+    cycle_ctx: dict[str, Any],
+    exc: BaseException,
+    allow_dirty: bool,
+) -> None:
+    """Best-effort cleanup after an unhandled exception inside a project cycle.
+
+    Every step is isolated so one cleanup failure (for example a read-only
+    logs directory) still lets the remaining steps restore a safe state.
+    """
+    name = proj["name"]
+    repo = pathlib.Path(proj["path"])
+    expected_branch = proj.get("branch", "staging")
+    task_id = str(
+        cycle_ctx.get("task_id")
+        or cycle_ctx.get("history_task_id")
+        or cycle_ctx.get("queue_task_id")
+        or ""
+    )
+
+    def _safe_log(message: str) -> None:
+        try:
+            log(message)
+        except Exception:
+            pass
+
+    error_text = f"unhandled_exception: {type(exc).__name__}: {exc}"
+    _safe_log(f"[{name}] UNHANDLED ERROR during task '{task_id or '?'}': {type(exc).__name__}: {exc}")
+
+    pstate_ctx = cycle_ctx.get("pstate")
+    has_task_context = bool(
+        cycle_ctx.get("claimed")
+        or cycle_ctx.get("active_task_set")
+        or (isinstance(pstate_ctx, dict) and pstate_ctx.get("active_task"))
+    )
+
+    if repo.exists():
+        try:
+            dirty = git_is_dirty(repo)
+            started_dirty = bool(cycle_ctx.get("started_dirty"))
+            if dirty and (not allow_dirty or not started_dirty):
+                stash_worktree_changes(repo, task_id or "task", prefix="interrupted")
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to stash dirty worktree for "
+                f"'{task_id or '?'}': {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+        try:
+            current_branch = git_branch(repo)
+            if current_branch != expected_branch and is_recoverable_task_branch(
+                current_branch, expected_branch
+            ):
+                restore_default_branch(repo, expected_branch, name)
+            if git_branch(repo) == expected_branch:
+                pstate_for_marker = cycle_ctx.get("pstate")
+                if isinstance(pstate_for_marker, dict):
+                    with _STATE_MEM_LOCK:
+                        cycle_ctx["branch_marker_cleared"] = (
+                            pstate_for_marker.pop("branch_switch", None) is not None
+                        )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to restore default branch "
+                f"'{expected_branch}': {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+    qpath = cycle_ctx.get("qpath")
+    queue_task_id = cycle_ctx.get("queue_task_id")
+    if (
+        has_task_context
+        and isinstance(qpath, pathlib.Path)
+        and queue_task_id
+        and cycle_ctx.get("claimed")
+    ):
+        try:
+            update_queue_item_status(
+                qpath,
+                str(queue_task_id),
+                proj,
+                "pending",
+                {
+                    "last_error": error_text[:300],
+                    "branch": cycle_ctx.get("target_branch") or expected_branch,
+                },
+            )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to reset queue task "
+                f"'{queue_task_id}' to pending: {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+
+    pstate = cycle_ctx.get("pstate")
+    if has_task_context and isinstance(pstate, dict):
+        with _STATE_MEM_LOCK:
+            pstate["active_task"] = None
+            pstate["last_status"] = (
+                f"unhandled_error:{task_id}" if task_id else "unhandled_error"
+            )
+            pstate["last_error"] = error_text[:500]
+        try:
+            save_state(state, project_name=name)
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to save state after unhandled error: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+        try:
+            append_run_history(
+                {
+                    "timestamp": now_iso(),
+                    "project": name,
+                    "task_id": task_id,
+                    "source": str(cycle_ctx.get("history_source") or "roadmap"),
+                    "branch": str(
+                        cycle_ctx.get("target_branch")
+                        or cycle_ctx.get("history_branch")
+                        or expected_branch
+                    ),
+                    "outcome": "retry_later",
+                    "rounds": int(cycle_ctx.get("history_rounds") or 0),
+                    "duration_sec": round(
+                        time.monotonic() - float(cycle_ctx.get("cycle_start") or time.monotonic()),
+                        3,
+                    ),
+                    "models_used": list(cycle_ctx.get("history_models") or []),
+                    "error": error_text[:500],
+                    "commit_msg": "",
+                    "pushed": False,
+                }
+            )
+        except Exception as cleanup_exc:
+            _safe_log(
+                f"[{name}] CLEANUP WARNING: failed to append history after unhandled error: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
 
 
 def run_project_cycle(
@@ -2181,17 +4110,71 @@ def run_project_cycle(
     allow_dirty: bool,
     force_orchestrator: bool = False,
 ) -> str:
+    """Run one project cycle, cleaning up state/repo if it fails unexpectedly."""
+    cycle_ctx: dict[str, Any] = {
+        "pstate": None,
+        "qpath": None,
+        "queue_task_id": None,
+        "claimed": False,
+        "active_task_set": False,
+        "task_id": "",
+        "target_branch": "",
+        "switched_branch": False,
+        "started_dirty": False,
+        "history_source": "roadmap",
+        "history_branch": proj.get("branch", "staging"),
+        "history_rounds": 0,
+        "history_models": [],
+        "cycle_start": time.monotonic(),
+    }
+    try:
+        return _run_project_cycle_impl(
+            proj,
+            cfg,
+            state,
+            dry_run,
+            no_push,
+            allow_dirty,
+            force_orchestrator,
+            cycle_ctx,
+        )
+    except Exception as exc:
+        try:
+            _cleanup_failed_cycle(proj, state, cycle_ctx, exc, allow_dirty)
+        except Exception as cleanup_exc:
+            try:
+                log(
+                    f"[{proj.get('name', '?')}] CLEANUP ERROR: "
+                    f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
+            except Exception:
+                pass
+        return "error"
+
+
+def _run_project_cycle_impl(
+    proj: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    dry_run: bool,
+    no_push: bool,
+    allow_dirty: bool,
+    force_orchestrator: bool,
+    cycle_ctx: dict[str, Any],
+) -> str:
     name = proj["name"]
     repo = pathlib.Path(proj["path"])
     expected_branch = proj.get("branch", "staging")
     pstate = _get_project_state(state, name)
+    cycle_ctx["pstate"] = pstate
 
-    cycle_start = time.monotonic()
+    cycle_start = float(cycle_ctx.get("cycle_start") or time.monotonic())
+    cycle_ctx["cycle_start"] = cycle_start
     history_task_id = ""
     history_source = "roadmap"
     history_branch = expected_branch
     history_rounds = 0
-    history_models: list[str] = []
+    history_models = cycle_ctx.setdefault("history_models", [])
 
     def remember_history_model(model: Any) -> None:
         if isinstance(model, str) and model and model not in history_models:
@@ -2218,6 +4201,11 @@ def run_project_cycle(
             "commit_msg": commit_msg,
             "pushed": pushed,
         }
+        cycle_ctx["history_task_id"] = history_task_id
+        cycle_ctx["history_source"] = history_source
+        cycle_ctx["history_branch"] = history_branch
+        cycle_ctx["history_rounds"] = history_rounds
+        cycle_ctx["last_history_outcome"] = outcome
         try:
             append_run_history(entry)
         except Exception as exc:
@@ -2244,7 +4232,9 @@ def run_project_cycle(
             log(f"[{name}] SKIP: on branch '{branch}', expected '{expected_branch}'")
         return "skip"
 
-    if not allow_dirty and git_is_dirty(repo):
+    dirty_at_start = git_is_dirty(repo)
+    cycle_ctx["started_dirty"] = dirty_at_start
+    if not allow_dirty and dirty_at_start:
         status = "dirty_worktree"
         if not dry_run:
             if _record_skip_status(pstate, name, status):
@@ -2259,7 +4249,12 @@ def run_project_cycle(
             pstate["last_run"] = now_iso()
 
     qpath = resolve_queue_path(proj, cfg)
-    queued = pop_next_queued_task(qpath, proj, pstate)
+    cycle_ctx["qpath"] = qpath
+    queued = pop_next_queued_task(qpath, proj, pstate, claim=not dry_run)
+    if queued and not dry_run and queued[1].get("status") == "in_progress":
+        cycle_ctx["claimed"] = True
+        cycle_ctx["queue_task_id"] = str(queued[1].get("task_id") or "")
+        cycle_ctx["task_id"] = slugify_task_id(cycle_ctx["queue_task_id"] or "task")
     queue_only = is_queue_only(proj, cfg)
 
     if dry_run:
@@ -2280,76 +4275,170 @@ def run_project_cycle(
         return "dry_run"
 
     # 1. Exact FIFO queue first, else go idle in queue-only mode (or fallback to ao-orchestrator)
-    queue_idx: int | None = None
+    queue_task_id: str | None = None
     source = "roadmap"
+    state_pending_plan: dict[str, Any] | None = None
+
+    def _select_state_push_pending() -> tuple[bool, dict[str, Any] | None]:
+        """Return (waiting_for_backoff, plan) for the oldest state-level push-pending task."""
+        with _STATE_MEM_LOCK:
+            pending_map = pstate.get("push_pending")
+            pending_entries = (
+                [(tid, mk) for tid, mk in pending_map.items() if isinstance(mk, dict)]
+                if isinstance(pending_map, dict)
+                else []
+            )
+        if not pending_entries:
+            return False, None
+        pending_tid, pending_marker = pending_entries[0]
+        due, due_raw = push_pending_is_due(pending_marker)
+        log_key = f"push_pending_wait:{name}:{pending_tid}"
+        if not due:
+            if _LAST_LOGGED_SKIP.get(log_key) != due_raw:
+                _LAST_LOGGED_SKIP[log_key] = due_raw
+                log(
+                    f"[{name}] PUSH PENDING task '{pending_tid}': waiting until "
+                    f"{due_raw or 'retry window'} before retrying push "
+                    f"(attempt {pending_marker.get('attempts', '?')})"
+                )
+            return True, None
+        _LAST_LOGGED_SKIP.pop(log_key, None)
+        pending_plan = normalize_task(
+            {
+                "task_id": pending_tid,
+                "title": pending_marker.get("title") or pending_tid,
+                "instructions": pending_marker.get("instructions") or "",
+                "acceptance_criteria": pending_marker.get("acceptance_criteria") or [],
+                "files_to_check": pending_marker.get("files_to_check") or [],
+                "branch": pending_marker.get("branch") or expected_branch,
+                "base_branch": pending_marker.get("base_branch") or expected_branch,
+                "test_cmd": pending_marker.get("test_cmd") or "",
+                "status": "pending",
+                "push_pending": pending_marker,
+            },
+            proj,
+        )
+        return False, pending_plan
+
     if queued:
-        queue_idx, plan, _ = queued
+        _, plan, _ = queued
+        queue_task_id = str(plan.get("task_id") or "")
         source = "queue"
         history_source = "queue"
+        cycle_ctx["queue_task_id"] = queue_task_id
+        cycle_ctx["history_source"] = "queue"
+        cycle_ctx["task_id"] = slugify_task_id(queue_task_id or "task")
+        queued_marker = plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
+        if queued_marker is not None:
+            due, due_raw = push_pending_is_due(queued_marker)
+            log_key = f"push_pending_wait:{name}:{plan['task_id']}"
+            if not due:
+                if _LAST_LOGGED_SKIP.get(log_key) != due_raw:
+                    _LAST_LOGGED_SKIP[log_key] = due_raw
+                    log(
+                        f"[{name}] PUSH PENDING task '{plan['task_id']}': waiting until "
+                        f"{due_raw or 'retry window'} before retrying push "
+                        f"(attempt {queued_marker.get('attempts', '?')})"
+                    )
+                return "retry_later"
+            _LAST_LOGGED_SKIP.pop(log_key, None)
         log(f"[{name}] POPPED FIFO task from {qpath.name}: {plan['task_id']}: {plan['title']}")
-        update_queue_item_status(qpath, queue_idx, proj, "in_progress")
+        # pop_next_queued_task(claim=True) already atomically marked it in_progress
+        # under the queue lock and keyed by task_id.
         # Clear any prior idle_none state since new queued work arrived
         with _STATE_MEM_LOCK:
             pstate.pop("idle_head", None)
             pstate.pop("idle_docs_sig", None)
             pstate.pop("idle_since", None)
     elif queue_only:
-        with _STATE_MEM_LOCK:
-            already_empty = pstate.get("last_status") == "idle_queue_empty"
+        waiting, state_pending_plan = _select_state_push_pending()
+        if waiting:
+            return "retry_later"
+        if state_pending_plan is None:
+            with _STATE_MEM_LOCK:
+                already_empty = pstate.get("last_status") == "idle_queue_empty"
+                if not already_empty:
+                    pstate["last_status"] = "idle_queue_empty"
             if not already_empty:
-                pstate["last_status"] = "idle_queue_empty"
-        if not already_empty:
-            save_state(state, project_name=name)
-            log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
-        return "idle"
+                save_state(state, project_name=name)
+                log(f"[{name}] IDLE (queue-only mode; {qpath.name} has no pending tasks; run discover.py to find more).")
+            return "idle"
     else:
-        if not force_orchestrator:
-            idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
-            if idle_skip:
-                log(f"[{name}] IDLE skip ({idle_reason}); add a task to {qpath.name} or commit to wake.")
+        waiting, state_pending_plan = _select_state_push_pending()
+        if waiting:
+            return "retry_later"
+        if state_pending_plan is None:
+            if not force_orchestrator:
+                idle_skip, idle_reason = should_skip_idle_orchestrator(repo, pstate, cfg)
+                if idle_skip:
+                    log(f"[{name}] IDLE skip ({idle_reason}); add a task to {qpath.name} or commit to wake.")
+                    return "idle"
+
+            ok, plan = ask_orchestrator(repo, proj, cfg, state, pstate)
+            if not ok:
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "orchestrator_failed"
+                save_state(state, project_name=name)
+                record_history("retry_later", error="orchestrator_failed")
+                return "retry_later"
+
+            if not plan:
+                log(f"[{name}] orchestrator did not return valid JSON; saving raw output and retrying later")
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "orchestrator_bad_json"
+                save_state(state, project_name=name)
+                record_history("retry_later", error="orchestrator_bad_json")
+                return "retry_later"
+
+            if plan.get("action") == "NONE":
+                log(f"[{name}] no pending task: {plan.get('reason', '')}")
+                idle_head = git_head(repo)
+                idle_docs_sig = planning_docs_signature(repo)
+                idle_since = now_iso()
+                with _STATE_MEM_LOCK:
+                    pstate["last_status"] = "idle_none"
+                    pstate["idle_head"] = idle_head
+                    pstate["idle_docs_sig"] = idle_docs_sig
+                    pstate["idle_since"] = idle_since
+                save_state(state, project_name=name)
                 return "idle"
 
-        ok, plan = ask_orchestrator(repo, proj, cfg, state, pstate)
-        if not ok:
             with _STATE_MEM_LOCK:
-                pstate["last_status"] = "orchestrator_failed"
-            save_state(state, project_name=name)
-            record_history("retry_later", error="orchestrator_failed")
-            return "retry_later"
+                pstate.pop("idle_head", None)
+                pstate.pop("idle_docs_sig", None)
+                pstate.pop("idle_since", None)
 
-        if not plan:
-            log(f"[{name}] orchestrator did not return valid JSON; saving raw output and retrying later")
-            with _STATE_MEM_LOCK:
-                pstate["last_status"] = "orchestrator_bad_json"
-            save_state(state, project_name=name)
-            record_history("retry_later", error="orchestrator_bad_json")
-            return "retry_later"
-
-        if plan.get("action") == "NONE":
-            log(f"[{name}] no pending task: {plan.get('reason', '')}")
-            idle_head = git_head(repo)
-            idle_docs_sig = planning_docs_signature(repo)
-            idle_since = now_iso()
-            with _STATE_MEM_LOCK:
-                pstate["last_status"] = "idle_none"
-                pstate["idle_head"] = idle_head
-                pstate["idle_docs_sig"] = idle_docs_sig
-                pstate["idle_since"] = idle_since
-            save_state(state, project_name=name)
-            return "idle"
-
-        with _STATE_MEM_LOCK:
-            pstate.pop("idle_head", None)
-            pstate.pop("idle_docs_sig", None)
-            pstate.pop("idle_since", None)
+    if state_pending_plan is not None:
+        plan = state_pending_plan
+        source = "push_pending"
+        history_source = source
+        cycle_ctx["history_source"] = "push_pending"
+        log(
+            f"[{name}] RETRYING PUSH task '{plan['task_id']}' on branch "
+            f"'{plan.get('branch') or expected_branch}' without invoking ao-coder"
+        )
 
     task_id = slugify_task_id(str(plan.get("task_id", "task")))
     title = str(plan.get("title", task_id))
     test_cmd = str(plan.get("test_cmd") or proj.get("test_cmd") or "").strip()
     target_branch = str(plan.get("branch") or expected_branch).strip()
     base_branch = str(plan.get("base_branch") or expected_branch).strip()
+    push_pending_marker = (
+        plan.get("push_pending") if isinstance(plan.get("push_pending"), dict) else None
+    )
+    if push_pending_marker is not None:
+        marker_branch = str(push_pending_marker.get("branch") or "").strip()
+        if marker_branch:
+            target_branch = marker_branch
+        marker_base = str(push_pending_marker.get("base_branch") or "").strip()
+        if marker_base:
+            base_branch = marker_base
     history_task_id = task_id
     history_branch = target_branch
+    cycle_ctx["task_id"] = task_id
+    cycle_ctx["history_task_id"] = task_id
+    cycle_ctx["history_branch"] = target_branch
+    cycle_ctx["target_branch"] = target_branch
     switched_branch = False
 
     valid_br, br_err = validate_task_branch(target_branch, expected_branch)
@@ -2357,29 +4446,48 @@ def run_project_cycle(
         log(f"[{name}] BLOCKED task {task_id}: {br_err}")
         with _STATE_MEM_LOCK:
             pstate["blocked"].append(
-                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [br_err]}
+                {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": br_err, "issues": [br_err]}
             )
             pstate["last_status"] = f"blocked:{task_id}"
-        if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": br_err, "branch": target_branch})
+            _clear_state_push_pending(pstate, task_id)
+        if queue_task_id is not None:
+            update_queue_item_status(
+                qpath, queue_task_id, proj, "blocked",
+                {"last_error": br_err, "branch": target_branch, "push_pending": None},
+            )
         save_state(state, project_name=name)
         record_history("blocked", error=br_err)
         return "blocked"
 
     if target_branch != branch:
+        with _STATE_MEM_LOCK:
+            pstate["branch_switch"] = {
+                "branch": target_branch,
+                "base_branch": base_branch,
+                "task_id": task_id,
+                "recorded_at": now_iso(),
+            }
+        save_state(state, project_name=name)
         ok_br, switched_branch, co_err = ensure_task_branch(repo, target_branch, base_branch)
         if not ok_br:
+            with _STATE_MEM_LOCK:
+                pstate.pop("branch_switch", None)
             log(f"[{name}] BLOCKED task {task_id}: failed to checkout branch '{target_branch}': {co_err}")
             with _STATE_MEM_LOCK:
                 pstate["blocked"].append(
-                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": [co_err]}
+                    {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": co_err, "issues": [co_err]}
                 )
                 pstate["last_status"] = f"blocked:{task_id}"
-            if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "blocked", {"last_error": co_err, "branch": target_branch})
+                _clear_state_push_pending(pstate, task_id)
+            if queue_task_id is not None:
+                update_queue_item_status(
+                    qpath, queue_task_id, proj, "blocked",
+                    {"last_error": co_err, "branch": target_branch, "push_pending": None},
+                )
             save_state(state, project_name=name)
             record_history("blocked", error=co_err)
             return "blocked"
+        cycle_ctx["switched_branch"] = bool(switched_branch)
         log(f"[{name}] switched to task branch '{target_branch}' (base '{base_branch}')")
 
     max_rounds = max(1, _cfg_int(cfg, "max_review_rounds", 3))
@@ -2387,7 +4495,15 @@ def run_project_cycle(
     acceptance_criteria = _to_str_list(plan.get("acceptance_criteria"))
     files_to_check = _to_str_list(plan.get("files_to_check"))
 
-    log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
+    if push_pending_marker is not None:
+        attempts_now = int(push_pending_marker.get("attempts", 1) or 1)
+        retry_cfg_preview = resolve_push_retry_config(plan, proj, cfg)
+        log(
+            f"[{name}] PUSH PENDING retry ({source}) {task_id} on branch '{target_branch}' "
+            f"(attempt {attempts_now + 1}/{retry_cfg_preview['max_attempts']}): {title}"
+        )
+    else:
+        log(f"[{name}] SELECTED TASK ({source}) {task_id} on branch '{target_branch}': {title}")
     with _STATE_MEM_LOCK:
         pstate["active_task"] = {
             "task_id": task_id,
@@ -2397,20 +4513,38 @@ def run_project_cycle(
             "started_at": now_iso(),
             "round": 0,
         }
-        pstate["last_status"] = f"coding:{task_id}"
+        pstate["last_status"] = (
+            f"push_pending_retry:{task_id}" if push_pending_marker is not None else f"coding:{task_id}"
+        )
+        cycle_ctx["active_task_set"] = True
     save_state(state, project_name=name)
 
-    restored_from_stash = restore_task_stash(repo, task_id, name) if not allow_dirty else False
+    def restore_default_branch_if_switched() -> None:
+        if switched_branch:
+            restore_default_branch(repo, expected_branch, name)
+        if git_branch(repo) == expected_branch:
+            with _STATE_MEM_LOCK:
+                had_marker = pstate.pop("branch_switch", None) is not None
+            if had_marker:
+                save_state(state, project_name=name)
+
+    restored_from_stash = (
+        restore_task_stash(repo, task_id, name)
+        if not allow_dirty and push_pending_marker is None
+        else False
+    )
 
     def block_after_push(commit_msg: str, pr_url: str, ci_status: str, issues: list[str]) -> str:
         if not allow_dirty and git_is_dirty(repo):
             stash_blocked_changes(repo, task_id)
+        last_error = "; ".join(issues)[:300] if issues else "blocked"
         extra: dict[str, Any] = {
             "branch": target_branch,
             "commit_msg": commit_msg,
             "pushed": True,
             "pr_url": pr_url,
             "ci_status": ci_status,
+            "last_error": last_error,
             "issues": issues,
         }
         with _STATE_MEM_LOCK:
@@ -2425,17 +4559,518 @@ def run_project_cycle(
             )
             pstate["active_task"] = None
             pstate["last_status"] = f"blocked:{task_id}"
-        if queue_idx is not None:
-            update_queue_item_status(qpath, queue_idx, proj, "blocked", extra)
+            _clear_state_push_pending(pstate, task_id)
+        if queue_task_id is not None:
+            update_queue_item_status(
+                qpath, queue_task_id, proj, "blocked", {**extra, "push_pending": None}
+            )
         save_state(state, project_name=name)
         record_history("blocked", error="; ".join(issues)[:500])
-        if switched_branch:
-            restore_default_branch(repo, expected_branch, name)
+        restore_default_branch_if_switched()
         return "blocked"
+
+    def block_after_guard_failure(
+        *,
+        commit_msg: str,
+        failure_kind: str,
+        output: str,
+        issues: list[str],
+        round_no: int,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> str:
+        clean_output = format_git_guard_output(output)
+        if not allow_dirty and git_is_dirty(repo):
+            stash_blocked_changes(repo, task_id)
+        meta: dict[str, Any] = {
+            "branch": target_branch,
+            "commit_msg": commit_msg,
+            "pushed": False,
+            "last_error": "git_push_failed",
+            "guard_failure": failure_kind,
+            "issues": issues,
+            "round": round_no,
+        }
+        if extra_meta:
+            for key, value in extra_meta.items():
+                if value is not None:
+                    meta[key] = value
+        if clean_output:
+            meta["guard_output"] = clean_output
+        with _STATE_MEM_LOCK:
+            pstate["blocked"].append(
+                {
+                    "task_id": task_id,
+                    "title": title,
+                    "source": source,
+                    "at": now_iso(),
+                    **meta,
+                }
+            )
+            pstate["active_task"] = None
+            pstate["last_status"] = f"git_push_failed:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
+        if queue_task_id is not None:
+            update_queue_item_status(
+                qpath, queue_task_id, proj, "blocked", {**meta, "push_pending": None}
+            )
+        save_state(state, project_name=name)
+        record_history("blocked", error="; ".join(issues)[:500], commit_msg=commit_msg, pushed=False)
+        restore_default_branch_if_switched()
+        return "blocked"
+
+    def finish_after_push_success(
+        *,
+        commit_msg: str,
+        round_no: int,
+        allow_ci_rework: bool,
+    ) -> tuple[str, list[str]]:
+        pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
+        do_open_pr = bool(pr_cfg["open_pr"])
+        do_wait_ci = do_open_pr and bool(pr_cfg["wait_for_ci"])
+        pr_url = ""
+        ci_status = ""
+        pr_attempted = False
+        if do_open_pr:
+            if target_branch == base_branch or target_branch in PROTECTED_BRANCHES:
+                log(
+                    f"[{name}] PR skipped: branch '{target_branch}' is not eligible "
+                    f"(base '{base_branch}')"
+                )
+            else:
+                pr_attempted = True
+                pr_title = clamp_commit_header(commit_msg, 72) or f"chore({name}): {title}"
+                pr_body = (
+                    f"Task: {task_id}\n\n{plan.get('instructions', '')}\n\n"
+                    "Acceptance criteria:\n"
+                    + ("\n".join(f"- {c}" for c in acceptance_criteria) or "- (none)")
+                    + f"\n\nVerification: {test_cmd or '(none)'}\n"
+                )
+                ok_pr, pr_detail = ensure_pull_request(repo, target_branch, base_branch, pr_title, pr_body)
+                if ok_pr:
+                    pr_url = pr_detail
+                    log(f"[{name}] PR ready for '{target_branch}': {pr_url}")
+                else:
+                    log(f"[{name}] WARNING: PR creation skipped/failed: {pr_detail}")
+                if do_wait_ci:
+                    ci_status, ci_detail = poll_pr_checks(
+                        repo,
+                        pr_url or target_branch,
+                        int(pr_cfg["ci_timeout_sec"]),
+                        int(pr_cfg["ci_poll_sec"]),
+                    )
+                    log(
+                        f"[{name}] CI status for {pr_url or target_branch}: {ci_status}"
+                        + (f" ({ci_detail})" if ci_detail else "")
+                    )
+                    if ci_status == "failed":
+                        ci_issue = f"CI checks failed: {ci_detail}" if ci_detail else "CI checks failed"
+                        if allow_ci_rework and round_no < max_rounds:
+                            log(f"[{name}] CI FAILED on round {round_no}/{max_rounds}; feeding failure back to ao-coder")
+                            return "ci_retry", [ci_issue]
+                        return block_after_push(commit_msg, pr_url, ci_status, [ci_issue]), []
+                    if ci_status == "timeout":
+                        timeout_note = f"CI checks timed out after {pr_cfg['ci_timeout_sec']}s"
+                        issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
+                        log(f"[{name}] CI TIMEOUT on round {round_no}/{max_rounds}; keeping PR for inspection: {pr_url}")
+                        return block_after_push(commit_msg, pr_url, ci_status, [issue]), []
+                    if ci_status == "stopped":
+                        log(f"[{name}] CI wait interrupted by graceful stop; completing push record for {pr_url or target_branch}")
+
+        completed_entry: dict[str, Any] = {
+            "task_id": task_id,
+            "title": title,
+            "source": source,
+            "branch": target_branch,
+            "commit_msg": commit_msg,
+            "at": now_iso(),
+            "pushed": True,
+        }
+        if pr_attempted:
+            completed_entry["pr_url"] = pr_url
+        if pr_attempted and do_wait_ci:
+            completed_entry["ci_status"] = ci_status
+        with _STATE_MEM_LOCK:
+            pstate["completed"].append(completed_entry)
+            pstate["active_task"] = None
+            pstate["last_status"] = f"pushed:{task_id}"
+            _clear_state_push_pending(pstate, task_id)
+        if queue_task_id is not None:
+            done_extra: dict[str, Any] = {
+                "branch": target_branch,
+                "commit_msg": commit_msg,
+                "pushed": True,
+                "push_pending": None,
+                "last_error": None,
+                "commit": None,
+            }
+            if pr_attempted:
+                done_extra["pr_url"] = pr_url
+            if pr_attempted and do_wait_ci:
+                done_extra["ci_status"] = ci_status
+            update_queue_item_status(qpath, queue_task_id, proj, "done", done_extra)
+        save_state(state, project_name=name)
+        record_history("done", commit_msg=commit_msg, pushed=True)
+        restore_default_branch_if_switched()
+        return "done", []
+
+    def store_push_pending(
+        *,
+        commit: str,
+        commit_msg: str,
+        error_detail: str,
+        attempts: int,
+        max_attempts: int,
+        next_retry_at: str,
+        guard_output: str = "",
+    ) -> dict[str, Any]:
+        marker: dict[str, Any] = {
+            "task_id": task_id,
+            "title": title,
+            "source": source,
+            "branch": target_branch,
+            "base_branch": base_branch,
+            "commit": commit,
+            "commit_msg": commit_msg,
+            "last_error": error_detail or "push_failed",
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "next_retry_at": next_retry_at,
+            "recorded_at": now_iso(),
+            "instructions": str(plan.get("instructions") or ""),
+            "acceptance_criteria": list(acceptance_criteria),
+            "files_to_check": list(files_to_check),
+            "test_cmd": test_cmd,
+        }
+        if guard_output:
+            marker["guard_output"] = guard_output
+        queue_extra = {
+            "branch": target_branch,
+            "pushed": False,
+            "last_error": error_detail or "push_failed",
+            "commit": commit,
+            "push_pending": marker,
+        }
+        with _STATE_MEM_LOCK:
+            pstate["active_task"] = None
+            pstate["last_status"] = f"push_pending:{task_id}"
+            if queue_task_id is None:
+                pending_map = pstate.get("push_pending")
+                if not isinstance(pending_map, dict):
+                    pending_map = {}
+                    pstate["push_pending"] = pending_map
+                pending_map[task_id] = marker
+        if queue_task_id is not None:
+            update_queue_item_status(qpath, queue_task_id, proj, "pending", queue_extra)
+        save_state(state, project_name=name)
+        return marker
+
+    def enter_push_pending(
+        *,
+        commit_msg: str,
+        structured: dict[str, Any],
+        error_detail: str,
+        guard_output: str,
+        raw_output: str,
+        round_no: int,
+    ) -> str:
+        head = git_head(repo)
+        structured_commit = str(structured.get("commit") or "").strip()
+        commit = structured_commit if structured_commit and git_commit_exists(repo, structured_commit) else ""
+        if not commit:
+            commit = head
+        commit_ok = bool(commit) and git_commit_exists(repo, commit)
+        clean = not git_is_dirty(repo)
+        retry_cfg = resolve_push_retry_config(plan, proj, cfg)
+        max_attempts = retry_cfg["max_attempts"]
+        if not clean or not commit_ok or commit != head:
+            issues = [
+                "Push failed after the commit, but the worktree/commit state is not safe to retry "
+                f"automatically (clean={clean}, head={head or 'none'}, commit={commit or 'none'}): "
+                f"{error_detail or 'push failed'}"
+            ]
+            log(
+                f"[{name}] git-guard push failed for task {task_id} and state is not retry-safe "
+                f"(clean={clean}, head={head or 'none'}, commit={commit or 'none'})"
+            )
+            return block_after_guard_failure(
+                commit_msg=commit_msg,
+                failure_kind="push_retry_invalid",
+                output=guard_output or raw_output or error_detail,
+                issues=issues,
+                round_no=round_no,
+                extra_meta={"commit": commit, "branch": target_branch},
+            )
+        attempts = 1
+        if attempts >= max_attempts:
+            issues = [
+                f"Push failed after committing {commit[:12]} on branch '{target_branch}' and "
+                f"push_retry_max_attempts={max_attempts} disables automatic retries: "
+                f"{error_detail or 'push failed'}. Inspect the repo and push manually or rerun the task."
+            ]
+            log(f"[{name}] git-guard push failed for task {task_id}; no retries allowed (max_attempts={max_attempts})")
+            return block_after_guard_failure(
+                commit_msg=commit_msg,
+                failure_kind="push_retry_exhausted",
+                output=guard_output or raw_output or error_detail,
+                issues=issues,
+                round_no=round_no,
+                extra_meta={
+                    "commit": commit,
+                    "branch": target_branch,
+                    "attempts": attempts,
+                    "max_attempts": max_attempts,
+                },
+            )
+        delay = push_retry_delay_sec(retry_cfg, attempts)
+        next_retry_at = iso_after_seconds(delay)
+        marker = store_push_pending(
+            commit=commit,
+            commit_msg=commit_msg,
+            error_detail=error_detail,
+            attempts=attempts,
+            max_attempts=max_attempts,
+            next_retry_at=next_retry_at,
+            guard_output=guard_output,
+        )
+        log(
+            f"[{name}] PUSH PENDING task {task_id}: commit {marker['commit'][:12]} kept locally on "
+            f"'{target_branch}'; retry {attempts + 1}/{max_attempts} scheduled after {delay:.0f}s "
+            f"(no ao-coder rerun): {error_detail or 'push failed'}"
+        )
+        record_history(
+            "retry_later",
+            error=("push_pending: " + (error_detail or "push failed"))[:500],
+            commit_msg=commit_msg,
+            pushed=False,
+        )
+        restore_default_branch_if_switched()
+        return "retry_later"
+
+    def block_push_pending(
+        *,
+        guard_failure: str,
+        issues: list[str],
+        commit: str,
+        commit_msg: str,
+        attempts: int,
+        max_attempts: int,
+        guard_output: str,
+        raw_output: str,
+        round_no: int,
+    ) -> str:
+        log(f"[{name}] PUSH PENDING BLOCKED task {task_id} ({guard_failure}): {issues[0]}")
+        return block_after_guard_failure(
+            commit_msg=commit_msg,
+            failure_kind=guard_failure,
+            output=guard_output or raw_output,
+            issues=issues,
+            round_no=round_no,
+            extra_meta={
+                "commit": commit,
+                "branch": target_branch,
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+            },
+        )
+
+    def retry_push_without_coder() -> str:
+        assert push_pending_marker is not None
+        marker = dict(push_pending_marker)
+        retry_cfg = resolve_push_retry_config(plan, proj, cfg)
+        max_attempts = retry_cfg["max_attempts"]
+        attempts = _resolve_opt_int(marker.get("attempts"), 1)
+        if attempts < 1:
+            attempts = 1
+        commit = str(marker.get("commit") or "").strip()
+        commit_msg = str(marker.get("commit_msg") or "").strip() or f"chore({name}): {title}"
+        error_detail = _truncate_detail(str(marker.get("last_error") or "push failed"), 300)
+
+        if attempts >= max_attempts:
+            issues = [
+                f"Push retry limit reached for task {task_id} on branch '{target_branch}' "
+                f"(attempts={attempts}, max_attempts={max_attempts}, local commit {commit[:12] or 'unknown'}). "
+                f"Last error: {error_detail}. Inspect {repo} and push manually or rerun the task."
+            ]
+            return block_push_pending(
+                guard_failure="push_retry_exhausted",
+                issues=issues,
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=format_git_guard_output(str(marker.get("guard_output") or "")),
+                raw_output="",
+                round_no=0,
+            )
+
+        head = git_head(repo)
+        commit_ok = git_commit_exists(repo, commit)
+        clean = not git_is_dirty(repo)
+        current_branch = git_branch(repo)
+        if not clean or not commit_ok or not commit or head != commit or current_branch != target_branch:
+            issues = [
+                f"Push-pending task {task_id} cannot be retried safely on branch '{target_branch}': "
+                f"expected clean worktree with HEAD={commit or 'unknown'}, found clean={clean}, "
+                f"branch='{current_branch}', head={head or 'none'}, commit_exists={commit_ok}. "
+                "Resolve the repository state manually before requeuing."
+            ]
+            return block_push_pending(
+                guard_failure="push_retry_invalid",
+                issues=issues,
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=format_git_guard_output(str(marker.get("guard_output") or "")),
+                raw_output="",
+                round_no=0,
+            )
+
+        guard_timeout = resolve_git_guard_timeout(plan, proj, cfg)
+        log(
+            f"[{name}] retrying push for task {task_id} on branch '{target_branch}' "
+            f"(attempt {attempts + 1}/{max_attempts}, commit {commit[:12]}, no ao-coder)"
+        )
+        guard_exc_kind = ""
+        guard_exc_detail = ""
+        try:
+            pr = run_cmd(
+                [str(GIT_GUARD), "--push-only", str(repo), target_branch],
+                repo,
+                timeout=guard_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            pr = None
+            guard_exc_kind = "timeout"
+            guard_exc_detail = f"git-guard push retry timed out after {guard_timeout}s"
+        except OSError as exc:
+            pr = None
+            guard_exc_kind = "os_error"
+            guard_exc_detail = f"git-guard push retry failed to launch: {exc}"
+
+        if pr is None:
+            clean_detail = format_git_guard_output(guard_exc_detail)
+            log(f"[{name}] git-guard {guard_exc_kind} for push retry of {task_id}: {clean_detail}")
+            return block_push_pending(
+                guard_failure=guard_exc_kind,
+                issues=[f"{clean_detail} (local commit {commit[:12]} kept on '{target_branch}')"],
+                commit=commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=clean_detail,
+                raw_output="",
+                round_no=0,
+            )
+
+        raw_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+        guard_out = format_git_guard_output(raw_out)
+        parsed = parse_git_guard_result(raw_out)
+
+        if pr.returncode == 0:
+            log(f"[{name}] push retry succeeded for task {task_id} on branch '{target_branch}'; continuing PR/CI flow")
+            outcome, _ = finish_after_push_success(
+                commit_msg=commit_msg,
+                round_no=0,
+                allow_ci_rework=False,
+            )
+            return outcome
+
+        if pr.returncode == GIT_GUARD_REBASE_CONFLICT_EXIT:
+            detail = _truncate_detail(str(parsed.get("error") or guard_out or "rebase conflict"), 300)
+            conflict_commit = str(parsed.get("commit") or head or commit).strip()
+            issues = [
+                f"Rebase conflict while retrying push for task {task_id} on branch '{target_branch}' "
+                f"(local commit {conflict_commit[:12] or commit[:12]} kept): {detail}. "
+                f"Resolve manually in {repo} (`git pull --rebase origin {target_branch}`, resolve conflicts, "
+                "`git rebase --continue`, `git push`), then requeue/retry."
+            ]
+            return block_push_pending(
+                guard_failure="rebase_conflict",
+                issues=issues,
+                commit=conflict_commit,
+                commit_msg=commit_msg,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                guard_output=guard_out,
+                raw_output=raw_out,
+                round_no=0,
+            )
+
+        if pr.returncode == GIT_GUARD_PUSH_PENDING_EXIT:
+            detail = _truncate_detail(str(parsed.get("error") or guard_out or "push failed"), 300)
+            new_commit = str(parsed.get("commit") or git_head(repo) or commit).strip()
+            new_head = git_head(repo)
+            if new_commit and not git_commit_exists(repo, new_commit):
+                new_commit = new_head if git_commit_exists(repo, new_head) else commit
+            attempts += 1
+            if attempts >= max_attempts:
+                issues = [
+                    f"Push retry failed {attempts}/{max_attempts} times for task {task_id} on branch "
+                    f"'{target_branch}' (local commit {new_commit[:12] or commit[:12]} kept): {detail}. "
+                    f"Inspect {repo}, push manually, or rerun the task."
+                ]
+                return block_push_pending(
+                    guard_failure="push_retry_exhausted",
+                    issues=issues,
+                    commit=new_commit,
+                    commit_msg=commit_msg,
+                    attempts=attempts,
+                    max_attempts=max_attempts,
+                    guard_output=guard_out,
+                    raw_output=raw_out,
+                    round_no=0,
+                )
+            delay = push_retry_delay_sec(retry_cfg, attempts)
+            next_retry_at = iso_after_seconds(delay)
+            store_push_pending(
+                commit=new_commit,
+                commit_msg=commit_msg,
+                error_detail=detail,
+                attempts=attempts,
+                max_attempts=max_attempts,
+                next_retry_at=next_retry_at,
+                guard_output=guard_out,
+            )
+            log(
+                f"[{name}] PUSH PENDING retry failed for task {task_id} "
+                f"({attempts}/{max_attempts}; commit {new_commit[:12]} kept locally): {detail}; "
+                f"next retry after {delay:.0f}s"
+            )
+            record_history(
+                "retry_later",
+                error=("push_pending: " + detail)[:500],
+                commit_msg=commit_msg,
+                pushed=False,
+            )
+            restore_default_branch_if_switched()
+            return "retry_later"
+
+        # Any other non-zero exit (hard refusal / unexpected) blocks with guard details.
+        failure_kind = classify_git_guard_failure(raw_out)
+        issues = [
+            f"Guard refused (rc={pr.returncode}) during push retry for task {task_id} on "
+            f"branch '{target_branch}' (local commit {commit[:12]} kept): {guard_out or 'no output'}"
+        ]
+        return block_push_pending(
+            guard_failure=failure_kind,
+            issues=issues,
+            commit=commit,
+            commit_msg=commit_msg,
+            attempts=attempts,
+            max_attempts=max_attempts,
+            guard_output=guard_out,
+            raw_output=raw_out,
+            round_no=0,
+        )
+
+    if push_pending_marker is not None:
+        return retry_push_without_coder()
 
     # 2. Coder <-> Test Gate <-> Reviewer loop
     for rnd in range(1, max_rounds + 1):
         history_rounds = rnd
+        cycle_ctx["history_rounds"] = rnd
         with _STATE_MEM_LOCK:
             active_task = pstate.get("active_task")
             if isinstance(active_task, dict):
@@ -2478,13 +5113,12 @@ def run_project_cycle(
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
+            restore_default_branch_if_switched()
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"coder_failed:{task_id}"
-            if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "coder_failed"})
+            if queue_task_id is not None:
+                update_queue_item_status(qpath, queue_task_id, proj, "pending", {"last_error": "coder_failed"})
             save_state(state, project_name=name)
             record_history("retry_later", error="coder_failed")
             return "retry_later"
@@ -2535,13 +5169,12 @@ def run_project_cycle(
         if not ok:
             if not allow_dirty and git_is_dirty(repo):
                 stash_worktree_changes(repo, task_id, prefix="interrupted")
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
+            restore_default_branch_if_switched()
             with _STATE_MEM_LOCK:
                 pstate["active_task"] = None
                 pstate["last_status"] = f"reviewer_failed:{task_id}"
-            if queue_idx is not None:
-                update_queue_item_status(qpath, queue_idx, proj, "pending", {"last_error": "reviewer_failed"})
+            if queue_task_id is not None:
+                update_queue_item_status(qpath, queue_task_id, proj, "pending", {"last_error": "reviewer_failed"})
             save_state(state, project_name=name)
             record_history("retry_later", error="reviewer_failed")
             return "retry_later"
@@ -2566,114 +5199,176 @@ def run_project_cycle(
                     )
                     pstate["active_task"] = None
                     pstate["last_status"] = f"approved_no_push:{task_id}"
-                if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "done", {"branch": target_branch, "pushed": False})
+                    _clear_state_push_pending(pstate, task_id)
+                if queue_task_id is not None:
+                    update_queue_item_status(
+                        qpath, queue_task_id, proj, "done",
+                        {
+                            "branch": target_branch,
+                            "pushed": False,
+                            "push_pending": None,
+                            "last_error": None,
+                        },
+                    )
                 save_state(state, project_name=name)
                 record_history("done", commit_msg=commit_msg, pushed=False)
                 return "done"
 
-            pr = run_cmd([str(GIT_GUARD), str(repo), commit_msg, target_branch], repo, timeout=120)
-            if pr.returncode != 0:
-                guard_out = f"{pr.stdout} {pr.stderr}".strip()
-                log(f"[{name}] git-guard FAILED: {guard_out}")
-                if rnd < max_rounds and any(k in guard_out.lower() for k in ("commit-msg", "commitlint", "header-max-length")):
-                    review_issues = [f"Commit hook rejected message '{commit_msg.splitlines()[0]}': {guard_out[-800:]}"]
-                    log(f"[{name}] retrying after commit-msg hook rejection on round {rnd}/{max_rounds}")
-                    continue
+            guard_timeout = resolve_git_guard_timeout(plan, proj, cfg)
+            guard_exc_kind = ""
+            guard_exc_detail = ""
+            try:
+                pr = run_cmd(
+                    [str(GIT_GUARD), str(repo), commit_msg, target_branch],
+                    repo,
+                    timeout=guard_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                pr = None
+                guard_exc_kind = "timeout"
+                guard_exc_detail = f"git-guard timed out after {guard_timeout}s"
+            except OSError as exc:
+                pr = None
+                guard_exc_kind = "os_error"
+                guard_exc_detail = f"git-guard failed to launch: {exc}"
+
+            if pr is None:
+                clean_detail = format_git_guard_output(guard_exc_detail)
+                log(
+                    f"[{name}] git-guard {guard_exc_kind} for task {task_id}: "
+                    f"{clean_detail}"
+                )
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind=guard_exc_kind,
+                    output=clean_detail,
+                    issues=[clean_detail],
+                    round_no=rnd,
+                )
+
+            if pr.returncode == GIT_GUARD_NO_CHANGES_EXIT:
+                guard_out = format_git_guard_output(f"{pr.stdout or ''}\n{pr.stderr or ''}")
+                log(
+                    f"[{name}] git-guard reported NO STAGED CHANGES for task {task_id}: "
+                    f"{guard_out or 'no_changes_to_commit'}"
+                )
                 if not allow_dirty and git_is_dirty(repo):
                     stash_blocked_changes(repo, task_id)
+                no_changes_meta: dict[str, Any] = {
+                    "branch": target_branch,
+                    "pushed": False,
+                    "last_error": "no_changes_to_commit",
+                    "issues": ["no_changes_to_commit"],
+                }
                 with _STATE_MEM_LOCK:
-                    pstate["last_status"] = f"git_push_failed:{task_id}"
+                    pstate["blocked"].append(
+                        {
+                            "task_id": task_id,
+                            "title": title,
+                            "source": source,
+                            "at": now_iso(),
+                            **no_changes_meta,
+                        }
+                    )
                     pstate["active_task"] = None
-                if queue_idx is not None:
-                    update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "last_error": "git_push_failed"})
+                    pstate["last_status"] = f"blocked:{task_id}"
+                    _clear_state_push_pending(pstate, task_id)
+                if queue_task_id is not None:
+                    update_queue_item_status(
+                        qpath, queue_task_id, proj, "blocked", {**no_changes_meta, "push_pending": None}
+                    )
                 save_state(state, project_name=name)
-                record_history("blocked", error=guard_out[:500])
-                if switched_branch:
-                    restore_default_branch(repo, expected_branch, name)
+                record_history("blocked", error="no_changes_to_commit", pushed=False)
+                restore_default_branch_if_switched()
                 return "blocked"
-
-            pr_cfg = resolve_pr_ci_config(plan, proj, cfg)
-            do_open_pr = bool(pr_cfg["open_pr"])
-            do_wait_ci = do_open_pr and bool(pr_cfg["wait_for_ci"])
-            pr_url = ""
-            ci_status = ""
-            pr_attempted = False
-            if do_open_pr:
-                if target_branch == base_branch or target_branch in PROTECTED_BRANCHES:
+            if pr.returncode == GIT_GUARD_PUSH_PENDING_EXIT:
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                parsed = parse_git_guard_result(raw_guard_out)
+                error_detail = _truncate_detail(
+                    str(parsed.get("error") or guard_out or "push failed after commit"), 300
+                )
+                log(
+                    f"[{name}] git-guard committed but push/rebase failed for task {task_id}: "
+                    f"{guard_out or 'push failed'}"
+                )
+                return enter_push_pending(
+                    commit_msg=commit_msg,
+                    structured=parsed,
+                    error_detail=error_detail,
+                    guard_output=guard_out,
+                    raw_output=raw_guard_out,
+                    round_no=rnd,
+                )
+            if pr.returncode == GIT_GUARD_REBASE_CONFLICT_EXIT:
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                parsed = parse_git_guard_result(raw_guard_out)
+                detail = _truncate_detail(
+                    str(parsed.get("error") or guard_out or "rebase conflict"), 300
+                )
+                conflict_commit = str(parsed.get("commit") or git_head(repo) or "").strip()
+                log(
+                    f"[{name}] git-guard REBASE CONFLICT for task {task_id} on "
+                    f"branch '{target_branch}' (commit kept locally): {guard_out or 'conflict'}"
+                )
+                issues = [
+                    f"Rebase conflict against origin/{target_branch} for task {task_id} "
+                    f"(local commit {conflict_commit[:12] or 'unknown'} kept): {detail}. "
+                    f"Resolve manually in {repo} (`git pull --rebase origin {target_branch}`, "
+                    "resolve conflicts, `git rebase --continue`, `git push`), then requeue/retry."
+                ]
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind="rebase_conflict",
+                    output=guard_out,
+                    issues=issues,
+                    round_no=rnd,
+                    extra_meta={"commit": conflict_commit, "branch": target_branch},
+                )
+            if pr.returncode != 0:
+                raw_guard_out = f"{pr.stdout or ''}\n{pr.stderr or ''}"
+                guard_out = format_git_guard_output(raw_guard_out)
+                failure_kind = classify_git_guard_failure(raw_guard_out)
+                log(
+                    f"[{name}] git-guard FAILED ({failure_kind}, rc={pr.returncode}): "
+                    f"{guard_out or 'no output'}"
+                )
+                if failure_kind == "hook_failure" and rnd < max_rounds:
+                    hook_issue = (
+                        f"Pre-commit/git-guard hook rejected commit "
+                        f"'{commit_msg.splitlines()[0]}' (rc={pr.returncode}):\n"
+                        f"{guard_out or 'no hook output'}"
+                    )
+                    if hook_issue not in review_issues:
+                        review_issues.append(hook_issue)
                     log(
-                        f"[{name}] PR skipped: branch '{target_branch}' is not eligible "
-                        f"(base '{base_branch}')"
+                        f"[{name}] retrying after git-guard hook failure on round "
+                        f"{rnd}/{max_rounds}: {guard_out or 'no hook output'}"
                     )
-                else:
-                    pr_attempted = True
-                    pr_title = clamp_commit_header(commit_msg, 72) or f"chore({name}): {title}"
-                    pr_body = (
-                        f"Task: {task_id}\n\n{plan.get('instructions', '')}\n\n"
-                        "Acceptance criteria:\n"
-                        + ("\n".join(f"- {c}" for c in acceptance_criteria) or "- (none)")
-                        + f"\n\nVerification: {test_cmd or '(none)'}\n"
-                    )
-                    ok_pr, pr_detail = ensure_pull_request(repo, target_branch, base_branch, pr_title, pr_body)
-                    if ok_pr:
-                        pr_url = pr_detail
-                        log(f"[{name}] PR ready for '{target_branch}': {pr_url}")
-                    else:
-                        log(f"[{name}] WARNING: PR creation skipped/failed: {pr_detail}")
-                    if do_wait_ci:
-                        ci_status, ci_detail = poll_pr_checks(
-                            repo,
-                            pr_url or target_branch,
-                            int(pr_cfg["ci_timeout_sec"]),
-                            int(pr_cfg["ci_poll_sec"]),
-                        )
-                        log(
-                            f"[{name}] CI status for {pr_url or target_branch}: {ci_status}"
-                            + (f" ({ci_detail})" if ci_detail else "")
-                        )
-                        if ci_status == "failed":
-                            ci_issue = f"CI checks failed: {ci_detail}" if ci_detail else "CI checks failed"
-                            review_issues = [ci_issue]
-                            if rnd < max_rounds:
-                                log(f"[{name}] CI FAILED on round {rnd}/{max_rounds}; feeding failure back to ao-coder")
-                                continue
-                            issues = [ci_issue]
-                            return block_after_push(commit_msg, pr_url, ci_status, issues)
-                        if ci_status == "timeout":
-                            timeout_note = f"CI checks timed out after {pr_cfg['ci_timeout_sec']}s"
-                            issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
-                            log(f"[{name}] CI TIMEOUT on round {rnd}/{max_rounds}; keeping PR for inspection: {pr_url}")
-                            return block_after_push(commit_msg, pr_url, ci_status, [issue])
+                    continue
+                prefix = (
+                    f"Hook failed (rc={pr.returncode})"
+                    if failure_kind == "hook_failure"
+                    else f"Guard refused (rc={pr.returncode})"
+                )
+                return block_after_guard_failure(
+                    commit_msg=commit_msg,
+                    failure_kind=failure_kind,
+                    output=guard_out,
+                    issues=[f"{prefix}: {guard_out or 'no output'}"],
+                    round_no=rnd,
+                )
 
-            completed_entry: dict[str, Any] = {
-                "task_id": task_id,
-                "title": title,
-                "source": source,
-                "branch": target_branch,
-                "commit_msg": commit_msg,
-                "at": now_iso(),
-                "pushed": True,
-            }
-            if pr_attempted:
-                completed_entry["pr_url"] = pr_url
-            if pr_attempted and do_wait_ci:
-                completed_entry["ci_status"] = ci_status
-            with _STATE_MEM_LOCK:
-                pstate["completed"].append(completed_entry)
-                pstate["active_task"] = None
-                pstate["last_status"] = f"pushed:{task_id}"
-            if queue_idx is not None:
-                done_extra: dict[str, Any] = {"branch": target_branch, "commit_msg": commit_msg, "pushed": True}
-                if pr_attempted:
-                    done_extra["pr_url"] = pr_url
-                if pr_attempted and do_wait_ci:
-                    done_extra["ci_status"] = ci_status
-                update_queue_item_status(qpath, queue_idx, proj, "done", done_extra)
-            save_state(state, project_name=name)
-            record_history("done", commit_msg=commit_msg, pushed=True)
-            if switched_branch:
-                restore_default_branch(repo, expected_branch, name)
-            return "done"
+            outcome, ci_review_issues = finish_after_push_success(
+                commit_msg=commit_msg,
+                round_no=rnd,
+                allow_ci_rework=True,
+            )
+            if outcome == "ci_retry":
+                review_issues = ci_review_issues
+                continue
+            return outcome
 
         review_issues = _to_str_list(verdict.get("issues")) or ["Changes requested"]
         log(f"[{name}] CHANGES_REQUESTED on round {rnd}/{max_rounds}: {verdict.get('summary', '')}")
@@ -2681,16 +5376,21 @@ def run_project_cycle(
     # Exhausted review rounds — stash safely so nothing is lost and keep repo clean
     if not allow_dirty and git_is_dirty(repo):
         stash_blocked_changes(repo, task_id)
-    if switched_branch:
-        restore_default_branch(repo, expected_branch, name)
+    restore_default_branch_if_switched()
+    final_issues = review_issues[-3:]
+    final_error = "; ".join(final_issues)[:300] or "review_rejected"
     with _STATE_MEM_LOCK:
         pstate["blocked"].append(
-            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "issues": review_issues[-3:]}
+            {"task_id": task_id, "title": title, "source": source, "branch": target_branch, "at": now_iso(), "last_error": final_error, "issues": final_issues}
         )
         pstate["active_task"] = None
         pstate["last_status"] = f"blocked:{task_id}"
-    if queue_idx is not None:
-        update_queue_item_status(qpath, queue_idx, proj, "blocked", {"branch": target_branch, "issues": review_issues[-3:]})
+        _clear_state_push_pending(pstate, task_id)
+    if queue_task_id is not None:
+        update_queue_item_status(
+            qpath, queue_task_id, proj, "blocked",
+            {"branch": target_branch, "last_error": final_error, "issues": final_issues, "push_pending": None},
+        )
     save_state(state, project_name=name)
     record_history("blocked", error="; ".join(review_issues[-3:])[:500])
     log(f"[{name}] BLOCKED task {task_id} after {max_rounds} rounds; moving on.")
@@ -2719,6 +5419,7 @@ class RunCoordinator:
         self._limit_reached = False
         self._dispatch_stopped = False
         self._statuses: dict[str, str] = {name: "starting" for name in self.project_names}
+        self._worker_failures: list[str] = []
 
     @property
     def tasks_processed(self) -> int:
@@ -2729,6 +5430,19 @@ class RunCoordinator:
     def limit_reached(self) -> bool:
         with self._cond:
             return self._limit_reached
+
+    @property
+    def worker_failures(self) -> list[str]:
+        with self._cond:
+            return list(self._worker_failures)
+
+    def report_worker_failure(self, name: str, detail: str) -> None:
+        with self._cond:
+            self._worker_failures.append(f"{name}: {detail}")
+            self._statuses[name] = "failed"
+            self._dispatch_stopped = True
+            self.stop_event.set()
+            self._cond.notify_all()
 
     def should_stop(self) -> bool:
         return self.stop_event.is_set() or stop_requested() or self.limit_reached
@@ -2814,6 +5528,19 @@ class RunCoordinator:
         return True
 
 
+def _worker_wait_or_stop(delay_sec: float) -> bool:
+    """Sleep up to delay_sec for worker restart backoff, returning True on stop."""
+    deadline = time.monotonic() + max(0.0, float(delay_sec))
+    while True:
+        if stop_requested():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _STOP_EVENT.wait(timeout=min(remaining, _STOP_POLL_SEC)):
+            return True
+
+
 def run_repo_worker(
     proj: dict[str, Any],
     cfg: dict[str, Any],
@@ -2830,27 +5557,76 @@ def run_repo_worker(
     watch_queues: bool = True,
     idle_log_interval_sec: int | None = None,
 ) -> list[str]:
-    """Run one repo worker loop, isolating unexpected failures to this project."""
+    """Run one repo worker loop and supervise fatal worker failures.
+
+    Unexpected exceptions are logged and the worker is restarted with bounded
+    exponential backoff (configurable via ``worker_restart_backoff_sec`` /
+    ``worker_restart_max_backoff_sec``). After ``worker_max_restarts``
+    consecutive failures the exception is re-raised so the runner can exit
+    nonzero for the watchdog to restart. Graceful stop and KeyboardInterrupt
+    are never retried.
+    """
     name = proj["name"]
-    try:
-        return _run_repo_worker_loop(
-            proj,
-            cfg,
-            state,
-            dry_run=dry_run,
-            no_push=no_push,
-            allow_dirty=allow_dirty,
-            force_orchestrator=force_orchestrator,
-            once=once,
-            max_tasks_per_run=max_tasks_per_run,
-            coordinator=coordinator,
-            guard_paths=guard_paths,
-            watch_queues=watch_queues,
-            idle_log_interval_sec=idle_log_interval_sec,
+    if coordinator is None:
+        coordinator = RunCoordinator(
+            [name], max_tasks_per_run=max_tasks_per_run, max_concurrency=1
         )
-    except Exception as exc:
-        log(f"[{name}] WORKER ERROR: {type(exc).__name__}: {exc}")
-        return []
+    initial_backoff = max(
+        0.01, _cfg_float(cfg, "worker_restart_backoff_sec", _WORKER_RESTART_INITIAL_BACKOFF_SEC)
+    )
+    max_backoff = max(
+        initial_backoff,
+        _cfg_float(cfg, "worker_restart_max_backoff_sec", _WORKER_RESTART_MAX_BACKOFF_SEC),
+    )
+    max_restarts = max(1, _cfg_int(cfg, "worker_max_restarts", _WORKER_MAX_RESTARTS))
+    outcomes: list[str] = []
+    restarts = 0
+    delay = initial_backoff
+    while True:
+        try:
+            outcomes.extend(
+                _run_repo_worker_loop(
+                    proj,
+                    cfg,
+                    state,
+                    dry_run=dry_run,
+                    no_push=no_push,
+                    allow_dirty=allow_dirty,
+                    force_orchestrator=force_orchestrator,
+                    once=once,
+                    max_tasks_per_run=max_tasks_per_run,
+                    coordinator=coordinator,
+                    guard_paths=guard_paths,
+                    watch_queues=watch_queues,
+                    idle_log_interval_sec=idle_log_interval_sec,
+                )
+            )
+            return outcomes
+        except Exception as exc:
+            log(f"[{name}] WORKER ERROR ({type(exc).__name__}): {exc}")
+            if stop_requested() or coordinator.should_stop():
+                log(f"[{name}] Graceful stop requested; not restarting crashed worker.")
+                return outcomes
+            if once:
+                coordinator.set_status(name, "failed")
+                raise
+            restarts += 1
+            if restarts > max_restarts:
+                coordinator.set_status(name, "failed")
+                log(
+                    f"[{name}] WORKER FATAL: {restarts - 1}/{max_restarts} restarts exhausted; "
+                    "propagating error so the runner exits nonzero for watchdog restart."
+                )
+                raise
+            coordinator.set_status(name, "restarting")
+            log(
+                f"[{name}] restarting worker in {delay:.2f}s "
+                f"(restart {restarts}/{max_restarts} after {type(exc).__name__}: {exc})"
+            )
+            if _worker_wait_or_stop(delay):
+                log(f"[{name}] Graceful stop requested during worker restart backoff; exiting cleanly.")
+                return outcomes
+            delay = min(delay * 2.0, max_backoff)
 
 
 def _run_repo_worker_loop(
@@ -3031,17 +5807,29 @@ def main() -> int:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="With --stats, print the summary as JSON",
+        help="With --stats or --reconcile, print the result as JSON",
     )
     parser.add_argument(
         "--requeue",
         metavar="TASK_ID",
         help="Reset a blocked/in_progress task to pending for --project NAME and exit (no proxy/LLM needed)",
     )
+    parser.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Report queue-versus-state drift for enabled projects and exit (dry-run; no proxy/LLM needed)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="With --reconcile, repair reported drift (requires the runner to be stopped)",
+    )
     args = parser.parse_args()
 
-    if args.json and not args.stats:
-        parser.error("--json requires --stats")
+    if args.json and not (args.stats or args.reconcile):
+        parser.error("--json requires --stats or --reconcile")
+    if args.apply and not args.reconcile:
+        parser.error("--apply requires --reconcile")
     if args.stats:
         summary = summarize_history()
         if args.json:
@@ -3053,6 +5841,9 @@ def main() -> int:
     cfg = load_json(pathlib.Path(args.config), {})
     retention_days = max(0, _cfg_int(cfg, "log_retention_days", 14))
     if args.prune_logs:
+        rotated = rotate_core_logs(LOGS_DIR)
+        if rotated:
+            log(f"Rotated {rotated} oversized core log(s) in {LOGS_DIR}.")
         if retention_days <= 0:
             log(f"Log pruning disabled (log_retention_days={retention_days}); nothing to prune.")
             return 0
@@ -3070,9 +5861,51 @@ def main() -> int:
             return 2
         return requeue_task(matches[0], cfg, args.requeue)
 
+    if args.reconcile:
+        all_projects = cfg.get("projects", [])
+        if args.project:
+            projects = [p for p in all_projects if p.get("name") == args.project]
+            if not projects:
+                print(f"ERROR: project '{args.project}' not found in {args.config}", file=sys.stderr)
+                return 2
+        else:
+            projects = [p for p in all_projects if p.get("enabled", False)]
+        lock_fh = None
+        try:
+            if args.apply:
+                lock_path = STATE_PATH.with_name("runner.lock")
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_fh = lock_path.open("a+", encoding="utf-8")
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print(
+                        "ERROR: --reconcile --apply requires the runner to be stopped "
+                        "(state/runner.lock is held).",
+                        file=sys.stderr,
+                    )
+                    return 1
+            result = reconcile_projects(projects, cfg, apply=args.apply)
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fh.close()
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(format_reconcile_report(result))
+        if result.get("errors"):
+            return 1
+        if not args.apply and result.get("had_drift"):
+            return 1
+        return 0
+
     state = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
     state.setdefault("idle_notified", False)
-    proxy_url = cfg.get("proxy_url", "http://127.0.0.1:47821")
+    seed_state_progress_baseline(state)
+    proxy_url = cfg.get("proxy_url", DEFAULT_PROXY_URL)
     watch_queues = bool(cfg.get("watch_queues", True))
     max_tasks_per_run = (
         max(0, args.max_tasks)
@@ -3129,8 +5962,11 @@ def main() -> int:
     last_prune_at = 0.0
     if not args.dry_run:
         recover_interrupted_state(projects, cfg, state, allow_dirty=args.allow_dirty)
+        rotated = rotate_core_logs(LOGS_DIR)
         removed = prune_old_logs(LOGS_DIR, retention_days)
         last_prune_at = time.monotonic()
+        if rotated:
+            log(f"Startup log rotation: rotated {rotated} oversized core log(s).")
         if removed:
             log(f"Startup log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
 
@@ -3168,11 +6004,16 @@ def main() -> int:
             idle_log_interval_sec=idle_log_interval_sec,
         )
         if args.once:
+            once_failures: list[str] = []
+            once_failures_lock = threading.Lock()
+
             def _run_once(proj: dict[str, Any]) -> list[str]:
                 try:
                     return run_repo_worker(proj, cfg, state, once=True, **worker_kwargs)
-                except BaseException as exc:
+                except Exception as exc:
                     log(f"[{proj['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    with once_failures_lock:
+                        once_failures.append(f"{proj['name']}: {type(exc).__name__}: {exc}")
                     return []
 
             with ThreadPoolExecutor(max_workers=effective_parallel) as pool:
@@ -3180,11 +6021,19 @@ def main() -> int:
                 for fut in futures:
                     try:
                         fut.result()
-                    except BaseException as exc:
+                    except Exception as exc:
                         log(f"Parallel --once worker error: {type(exc).__name__}: {exc}")
+                        with once_failures_lock:
+                            once_failures.append(f"{type(exc).__name__}: {exc}")
             if coordinator.limit_reached:
                 log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
                 return EXIT_MAX_TASKS
+            if once_failures:
+                log(
+                    "Parallel --once worker failure(s); exiting nonzero for watchdog restart: "
+                    + "; ".join(once_failures)
+                )
+                return 1
             return 0
 
         worker_threads: list[threading.Thread] = []
@@ -3193,7 +6042,11 @@ def main() -> int:
                 try:
                     run_repo_worker(p, cfg, state, once=False, **worker_kwargs)
                 except BaseException as exc:
-                    log(f"[{p['name']}] WORKER ERROR: {type(exc).__name__}: {exc}")
+                    detail = f"{type(exc).__name__}: {exc}"
+                    log(f"[{p['name']}] WORKER ERROR: {detail}")
+                    coordinator.report_worker_failure(str(p["name"]), detail)
+                    # Wake any idle workers so main can exit nonzero promptly.
+                    _STOP_EVENT.set()
 
             th = threading.Thread(target=_run_worker, name=f"repo-worker-{proj['name']}")
             worker_threads.append(th)
@@ -3204,6 +6057,13 @@ def main() -> int:
         if coordinator.limit_reached:
             log(f"Reached max_tasks_per_run ({max_tasks_per_run}); exiting cleanly.")
             return EXIT_MAX_TASKS
+        failures = coordinator.worker_failures
+        if failures:
+            log(
+                "Worker failure(s) detected; exiting nonzero for watchdog restart: "
+                + "; ".join(failures)
+            )
+            return 1
         return 0
 
     tasks_processed = 0
@@ -3218,8 +6078,11 @@ def main() -> int:
         if not args.dry_run:
             now_m = time.monotonic()
             if (now_m - last_prune_at) >= 86400:
+                rotated = rotate_core_logs(LOGS_DIR)
                 removed = prune_old_logs(LOGS_DIR, retention_days)
                 last_prune_at = now_m
+                if rotated:
+                    log(f"Daily log rotation: rotated {rotated} oversized core log(s).")
                 if removed:
                     log(f"Daily log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
 
@@ -3289,7 +6152,10 @@ def main() -> int:
                     log("Graceful stop requested; finished current task cleanly, exiting.")
                     break
                 if outcome not in {"idle", "skip"}:
-                    time.sleep(max(1, _cfg_int(cfg, "pause_between_tasks_sec", 15)))
+                    pause_sec = max(1, _cfg_int(cfg, "pause_between_tasks_sec", 15))
+                    if wait_for_queue_or_stop(pause_sec, [], watch_queues=False):
+                        log("Graceful stop requested during task pause; exiting cleanly.")
+                        break
 
         if guard_paused_reason:
             now_m = time.monotonic()
@@ -3300,7 +6166,8 @@ def main() -> int:
                 last_guard_reason = guard_paused_reason
                 last_idle_log_at = now_m
             if args.once:
-                break
+                log("Pre-flight guard active with --once; exiting without running tasks.")
+                return 1
             if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
                 log("Graceful stop requested during guard sleep; exiting cleanly.")
                 return 0
@@ -3314,7 +6181,7 @@ def main() -> int:
 
         if not any_progress:
             # Fire macOS notification once on busy -> idle transition when no tasks remain
-            all_idle_or_skipped = all(o in {"idle", "skip"} for o in outcomes)
+            all_idle_or_skipped = pass_is_all_idle(outcomes)
             should_notify = False
             if all_idle_or_skipped:
                 with _STATE_MEM_LOCK:
@@ -3327,12 +6194,22 @@ def main() -> int:
                 log("Transitioned busy -> idle; sent desktop notification.")
 
             now_m = time.monotonic()
-            wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+            wait_sec = select_pass_wait_sec(outcomes, cfg)
             if (now_m - last_idle_log_at) >= idle_log_interval_sec:
-                log(f"No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                if all_idle_or_skipped:
+                    log(f"No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                else:
+                    summary = ", ".join(sorted(set(outcomes)))
+                    log(
+                        f"Retryable pass outcomes ({summary}); retrying after up to {wait_sec}s "
+                        f"(watch_queues={watch_queues})..."
+                    )
                 last_idle_log_at = now_m
             if wait_for_queue_or_stop(wait_sec, watch_paths, watch_queues=watch_queues):
-                log("Graceful stop requested during idle sleep; exiting cleanly.")
+                if all_idle_or_skipped:
+                    log("Graceful stop requested during idle sleep; exiting cleanly.")
+                else:
+                    log("Graceful stop requested during retry backoff; exiting cleanly.")
                 return 0
 
     return 0
