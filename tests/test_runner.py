@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -716,6 +717,237 @@ class TestRunnerHelpers(unittest.TestCase):
                 self.assertFalse((logs / "runner.log.4").exists())
             finally:
                 runner.LOGS_DIR = orig_logs
+
+    def test_rotate_core_logs_copytruncate_preserves_active_append_handles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            watchdog = logs / "watchdog.log"
+            proxy_lines = "".join(f"proxy-line-{i:02d}-xxxxxxxxxxxx\n" for i in range(5))
+            watchdog_lines = "".join(
+                f"watchdog-line-{i:02d}-xxxxxxxxxxxx\n" for i in range(5)
+            )
+            proxy.write_text(proxy_lines, encoding="utf-8")
+            watchdog.write_text(watchdog_lines, encoding="utf-8")
+            proxy_inode = proxy.stat().st_ino
+            watchdog_inode = watchdog.stat().st_ino
+            with proxy.open("a", encoding="utf-8") as proxy_handle, watchdog.open(
+                "a", encoding="utf-8"
+            ) as watchdog_handle:
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 40):
+                    self.assertEqual(runner.rotate_core_logs(logs), 2)
+                self.assertEqual(proxy.stat().st_ino, proxy_inode)
+                self.assertEqual(watchdog.stat().st_ino, watchdog_inode)
+                self.assertEqual(
+                    (logs / "proxy.log.1").read_text(encoding="utf-8"), proxy_lines
+                )
+                self.assertEqual(
+                    (logs / "watchdog.log.1").read_text(encoding="utf-8"),
+                    watchdog_lines,
+                )
+                self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+                self.assertEqual(watchdog.read_text(encoding="utf-8"), "")
+                # Handles opened before rotation still append to the active path.
+                proxy_handle.write("proxy-after-rotation\n")
+                proxy_handle.flush()
+                watchdog_handle.write("watchdog-after-rotation\n")
+                watchdog_handle.flush()
+                self.assertEqual(
+                    proxy.read_text(encoding="utf-8"), "proxy-after-rotation\n"
+                )
+                self.assertEqual(
+                    watchdog.read_text(encoding="utf-8"), "watchdog-after-rotation\n"
+                )
+
+    def test_rotate_core_logs_waits_for_complete_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            original = "full-line-xxxxxxxxxxxx\npartial-no-newline"
+            proxy.write_text(original, encoding="utf-8")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 10):
+                self.assertEqual(runner.rotate_core_logs(logs), 0)
+            self.assertEqual(proxy.read_text(encoding="utf-8"), original)
+            self.assertFalse((logs / "proxy.log.1").exists())
+            with proxy.open("a", encoding="utf-8") as fh:
+                fh.write("-completed\n")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 10):
+                self.assertEqual(runner.rotate_core_logs(logs), 1)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"),
+                "full-line-xxxxxxxxxxxx\npartial-no-newline-completed\n",
+            )
+            self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+
+    def test_rotate_core_logs_aborts_on_partial_append_without_touching_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            proxy = logs / "proxy.log"
+            proxy.write_text("gen-old-0\n", encoding="utf-8")
+            (logs / "proxy.log.1").write_text("prev-1\n", encoding="utf-8")
+            (logs / "proxy.log.2").write_text("prev-2\n", encoding="utf-8")
+            real_open = pathlib.Path.open
+            appended = {"done": False}
+
+            class _MidLineAppendFile:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def __enter__(self) -> "_MidLineAppendFile":
+                    return self
+
+                def __exit__(self, *exc: Any) -> bool:
+                    self._inner.close()
+                    return False
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+                def read(self, *args: Any) -> bytes:
+                    content = self._inner.read(*args)
+                    if not appended["done"] and self._inner.tell() > 0:
+                        appended["done"] = True
+                        with real_open(proxy, "a", encoding="utf-8") as writer:
+                            writer.write("partial-line-without-newline")
+                    return content
+
+            def hooked_open(self: pathlib.Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(self, mode, *args, **kwargs)
+                if self == proxy and "r+" in mode:
+                    return _MidLineAppendFile(fh)
+                return fh
+
+            with mock.patch.object(pathlib.Path, "open", hooked_open), mock.patch.object(
+                runner, "_LOG_MAX_BYTES", 5
+            ):
+                self.assertEqual(runner.rotate_core_logs(logs), 0)
+            self.assertTrue(appended["done"])
+            expected_active = "gen-old-0\npartial-line-without-newline"
+            self.assertEqual(proxy.read_text(encoding="utf-8"), expected_active)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"), "prev-1\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.2").read_text(encoding="utf-8"), "prev-2\n"
+            )
+            self.assertFalse((logs / "proxy.log.3").exists())
+            self.assertEqual(
+                [p.name for p in logs.iterdir() if p.name.endswith(".tmp")], []
+            )
+            # Once the writer completes the line, rotation shifts without loss/dupes.
+            with proxy.open("a", encoding="utf-8") as fh:
+                fh.write("-completed\n")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 5):
+                self.assertEqual(runner.rotate_core_logs(logs), 1)
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"),
+                expected_active + "-completed\n",
+            )
+            self.assertEqual(
+                (logs / "proxy.log.2").read_text(encoding="utf-8"), "prev-1\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.3").read_text(encoding="utf-8"), "prev-2\n"
+            )
+            self.assertEqual(proxy.read_text(encoding="utf-8"), "")
+
+    def test_rotate_core_logs_bounded_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            for name in ("proxy.log", "watchdog.log"):
+                path = logs / name
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 1):
+                    for i in range(5):
+                        with path.open("a", encoding="utf-8") as fh:
+                            fh.write(f"{name}-gen-{i}\n")
+                        self.assertEqual(runner.rotate_core_logs(logs), 1)
+                self.assertFalse((logs / f"{name}.4").exists())
+                for idx in range(1, 4):
+                    self.assertTrue((logs / f"{name}.{idx}").exists())
+                self.assertEqual(
+                    (logs / f"{name}.1").read_text(encoding="utf-8").strip(),
+                    f"{name}-gen-4",
+                )
+                self.assertEqual(
+                    (logs / f"{name}.3").read_text(encoding="utf-8").strip(),
+                    f"{name}-gen-2",
+                )
+                self.assertEqual(path.read_text(encoding="utf-8"), "")
+
+    def test_log_triggers_aux_log_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            orig_logs = runner.LOGS_DIR
+            runner.LOGS_DIR = t / "logs"
+            runner.LOGS_DIR.mkdir()
+            try:
+                (runner.LOGS_DIR / "proxy.log").write_text(
+                    "proxy-line-xxxxxxxxxxxx\n", encoding="utf-8"
+                )
+                (runner.LOGS_DIR / "watchdog.log").write_text(
+                    "watchdog-line-xxxxxxxxxxxx\n", encoding="utf-8"
+                )
+                with mock.patch.object(runner, "_LOG_MAX_BYTES", 20), mock.patch.dict(
+                    os.environ, {"AO_NO_STDOUT_LOG": "1"}
+                ):
+                    runner.log("trigger-rotation")
+                self.assertEqual(
+                    (runner.LOGS_DIR / "proxy.log.1").read_text(encoding="utf-8"),
+                    "proxy-line-xxxxxxxxxxxx\n",
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "watchdog.log.1").read_text(encoding="utf-8"),
+                    "watchdog-line-xxxxxxxxxxxx\n",
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "proxy.log").read_text(encoding="utf-8"), ""
+                )
+                self.assertEqual(
+                    (runner.LOGS_DIR / "watchdog.log").read_text(encoding="utf-8"), ""
+                )
+            finally:
+                runner.LOGS_DIR = orig_logs
+
+    def test_rotate_core_logs_runner_rename_and_prune_preserves_core_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "runner.log").write_text("runner-old\n", encoding="utf-8")
+            (logs / "proxy.log").write_text("proxy-old\n", encoding="utf-8")
+            (logs / "watchdog.log").write_text("watchdog-old\n", encoding="utf-8")
+            with mock.patch.object(runner, "_LOG_MAX_BYTES", 5):
+                self.assertEqual(runner.rotate_core_logs(logs), 3)
+            self.assertFalse((logs / "runner.log").exists())
+            self.assertEqual(
+                (logs / "runner.log.1").read_text(encoding="utf-8"), "runner-old\n"
+            )
+            self.assertEqual(
+                (logs / "proxy.log.1").read_text(encoding="utf-8"), "proxy-old\n"
+            )
+            self.assertEqual(
+                (logs / "watchdog.log.1").read_text(encoding="utf-8"),
+                "watchdog-old\n",
+            )
+            old_ts = time.time() - (20 * 86400)
+            for path in logs.iterdir():
+                if path.is_file():
+                    os.utime(path, (old_ts, old_ts))
+            removed = runner.prune_old_logs(logs, retention_days=14)
+            self.assertEqual(removed, 0)
+            for name in (
+                "runner.log.1",
+                "proxy.log",
+                "proxy.log.1",
+                "proxy.log.lock",
+                "watchdog.log",
+                "watchdog.log.1",
+                "watchdog.log.lock",
+            ):
+                self.assertTrue((logs / name).exists(), name)
 
     def test_save_json_atomic_concurrent_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

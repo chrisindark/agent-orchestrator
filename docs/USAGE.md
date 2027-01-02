@@ -160,7 +160,7 @@ Exit status is `0` when clean (or after a successful `--apply`) and `1` when dry
 
 ### Maintenance & Disk Cleanup
 
-`runner.py` rotates `logs/runner.log` automatically (5 MB × 3 backups, cross-process safe via `logs/runner.log.lock`) and prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting.
+`runner.py` rotates all core logs automatically at 5 MB × 3 backups: `logs/runner.log` via rename under `logs/runner.log.lock`, and `logs/proxy.log`/`logs/watchdog.log` via copy-truncate in place under their own `.log.lock` files so uvicorn/watchdog append handles remain valid. It also prunes expired per-step logs and `.patch` files at startup and once every 24h while the loop is active (controlled by `log_retention_days`, default `14`; `0` disables pruning). When `--max-tasks`/`max_tasks_per_run` is reached, `runner.py` exits with status `10` and `start.sh`'s watchdog stops cleanly instead of restarting.
 
 #### `cleanup.sh` — Manual maintenance (dry-run by default)
 

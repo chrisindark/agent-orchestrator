@@ -90,6 +90,7 @@ PROTECTED_BRANCHES = {"main", "master", "production", "prod"}
 _LOG_MAX_BYTES = 5 * 1024 * 1024
 _LOG_BACKUP_COUNT = 3
 _CORE_LOG_PREFIXES = ("runner.log", "proxy.log", "watchdog.log")
+_EXTERNAL_CORE_LOG_NAMES = ("proxy.log", "watchdog.log")
 _LOGGER_LOCK = threading.RLock()
 _STATE_MEM_LOCK = threading.RLock()
 _LAST_LOGGED_SKIP_LOCK = threading.Lock()
@@ -174,21 +175,156 @@ def resolve_max_parallel_repos(
     return min(raw, enabled_count)
 
 
-def _rotate_log_if_needed(log_path: pathlib.Path) -> None:
-    try:
-        size = log_path.stat().st_size
-    except FileNotFoundError:
-        return
-    if size < _LOG_MAX_BYTES:
-        return
+def _shift_log_backups(log_path: pathlib.Path) -> None:
+    """Shift ``<log>.N`` backups upward, dropping the oldest."""
     for idx in range(_LOG_BACKUP_COUNT, 1, -1):
         src = log_path.with_name(f"{log_path.name}.{idx - 1}")
         if src.exists():
             os.replace(src, log_path.with_name(f"{log_path.name}.{idx}"))
+
+
+def _rotate_log_if_needed(log_path: pathlib.Path) -> bool:
+    """Rename-rotate a log whose writers reopen it per write (e.g. runner.log).
+
+    Caller must hold the log's lock. Returns True when a rotation happened.
+    """
+    try:
+        size = log_path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size < _LOG_MAX_BYTES:
+        return False
+    _shift_log_backups(log_path)
     if _LOG_BACKUP_COUNT >= 1:
         os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
     else:
         log_path.unlink(missing_ok=True)
+    return True
+
+
+def _rotate_copytruncate_log_if_needed(log_path: pathlib.Path) -> bool:
+    """Copy-truncate rotate a log held open by append-only external writers.
+
+    ``proxy.log`` (uvicorn) and ``watchdog.log`` (start.sh watchdog + runner
+    stderr) are written through long-lived ``O_APPEND`` descriptors. Renaming
+    the active path would leave those descriptors writing to the rotated
+    backup, so this copies complete lines into the newest backup and truncates
+    the original inode in place, keeping every append handle valid. A trailing
+    partial line suppresses rotation until the writer finishes it so lines are
+    never cut. Caller must hold the log's lock.
+    """
+    try:
+        size = log_path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size < _LOG_MAX_BYTES:
+        return False
+    try:
+        fh = log_path.open("r+b")
+    except OSError:
+        return False
+    with fh:
+        fh.seek(0)
+        data = fh.read()
+        if not data or not data.endswith(b"\n"):
+            return False
+        backup = log_path.with_name(f"{log_path.name}.1")
+        tmp = log_path.with_name(
+            f".{log_path.name}.1.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            if _LOG_BACKUP_COUNT >= 1:
+                with tmp.open("wb") as bfh:
+                    bfh.write(data)
+            # Confirm a complete-line snapshot is stable BEFORE touching backups,
+            # so a mid-line append (or write failure) aborts with backups intact.
+            stable = False
+            for _ in range(3):
+                fh.seek(0)
+                latest = fh.read()
+                if not latest or not latest.endswith(b"\n"):
+                    return False
+                if latest == data:
+                    stable = True
+                    break
+                if not latest.startswith(data):
+                    return False
+                if _LOG_BACKUP_COUNT >= 1:
+                    with tmp.open("ab") as bfh:
+                        bfh.write(latest[len(data):])
+                data = latest
+            if not stable:
+                return False
+            _shift_log_backups(log_path)
+            if _LOG_BACKUP_COUNT >= 1:
+                os.replace(tmp, backup)
+            fh.seek(0)
+            fh.truncate(0)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return True
+
+
+def _log_lock_path(log_path: pathlib.Path) -> pathlib.Path:
+    return log_path.with_name(f"{log_path.name}.lock")
+
+
+def _rotate_log_locked(log_path: pathlib.Path, *, copytruncate: bool) -> bool:
+    """Rotate one log under its per-file cross-process ``flock``."""
+    lock_path = _log_lock_path(log_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+", encoding="utf-8")
+    except OSError:
+        return False
+    with lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if copytruncate:
+                return _rotate_copytruncate_log_if_needed(log_path)
+            return _rotate_log_if_needed(log_path)
+        except OSError:
+            return False
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def rotate_core_logs(logs_dir: pathlib.Path | None = None) -> int:
+    """Rotate any oversized core logs (runner.log, proxy.log, watchdog.log).
+
+    ``runner.log`` is rename-rotated (writers reopen it under the shared lock);
+    ``proxy.log`` and ``watchdog.log`` are copy-truncated in place so their
+    long-lived append handles (uvicorn / start.sh watchdog) keep writing to the
+    active path. Returns the number of logs rotated.
+    """
+    target_dir = LOGS_DIR if logs_dir is None else logs_dir
+    rotated = 0
+    with _LOGGER_LOCK:
+        for name in _CORE_LOG_PREFIXES:
+            log_path = target_dir / name
+            if not log_path.exists():
+                continue
+            if _rotate_log_locked(
+                log_path, copytruncate=name in _EXTERNAL_CORE_LOG_NAMES
+            ):
+                rotated += 1
+    return rotated
+
+
+def _maybe_rotate_aux_logs() -> int:
+    """Rotate oversized externally written core logs when runner logs."""
+    rotated = 0
+    with _LOGGER_LOCK:
+        for name in _EXTERNAL_CORE_LOG_NAMES:
+            log_path = LOGS_DIR / name
+            try:
+                if log_path.stat().st_size < _LOG_MAX_BYTES:
+                    continue
+            except OSError:
+                continue
+            if _rotate_log_locked(log_path, copytruncate=True):
+                rotated += 1
+        return rotated
 
 
 def _append_log_line(line: str) -> None:
@@ -197,7 +333,7 @@ def _append_log_line(line: str) -> None:
         if not LOGS_DIR.is_dir():
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = LOGS_DIR / "runner.log"
-        lock_path = LOGS_DIR / "runner.log.lock"
+        lock_path = _log_lock_path(log_path)
         with lock_path.open("a+", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
@@ -214,6 +350,7 @@ def log(msg: str) -> None:
         if os.environ.get("AO_NO_STDOUT_LOG") != "1":
             print(line, flush=True)
         _append_log_line(line)
+        _maybe_rotate_aux_logs()
 
 
 def prune_old_logs(logs_dir: pathlib.Path, retention_days: int = 14) -> int:
@@ -5704,6 +5841,9 @@ def main() -> int:
     cfg = load_json(pathlib.Path(args.config), {})
     retention_days = max(0, _cfg_int(cfg, "log_retention_days", 14))
     if args.prune_logs:
+        rotated = rotate_core_logs(LOGS_DIR)
+        if rotated:
+            log(f"Rotated {rotated} oversized core log(s) in {LOGS_DIR}.")
         if retention_days <= 0:
             log(f"Log pruning disabled (log_retention_days={retention_days}); nothing to prune.")
             return 0
@@ -5822,8 +5962,11 @@ def main() -> int:
     last_prune_at = 0.0
     if not args.dry_run:
         recover_interrupted_state(projects, cfg, state, allow_dirty=args.allow_dirty)
+        rotated = rotate_core_logs(LOGS_DIR)
         removed = prune_old_logs(LOGS_DIR, retention_days)
         last_prune_at = time.monotonic()
+        if rotated:
+            log(f"Startup log rotation: rotated {rotated} oversized core log(s).")
         if removed:
             log(f"Startup log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
 
@@ -5935,8 +6078,11 @@ def main() -> int:
         if not args.dry_run:
             now_m = time.monotonic()
             if (now_m - last_prune_at) >= 86400:
+                rotated = rotate_core_logs(LOGS_DIR)
                 removed = prune_old_logs(LOGS_DIR, retention_days)
                 last_prune_at = now_m
+                if rotated:
+                    log(f"Daily log rotation: rotated {rotated} oversized core log(s).")
                 if removed:
                     log(f"Daily log cleanup: pruned {removed} expired file(s) (> {retention_days}d).")
 
