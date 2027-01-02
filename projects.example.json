@@ -25,6 +25,9 @@
   "queue_only": true,
   "opencode_standalone": false,
   "opencode_timeout_sec": 1800,
+  "coder_timeout_sec": 900,
+  "reviewer_timeout_sec": 300,
+  "orchestrator_timeout_sec": 300,
   "proxy_url": "http://127.0.0.1:47821",
   "projects": [
     {

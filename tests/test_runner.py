@@ -2097,7 +2097,7 @@ class TestRoleModelRouting(unittest.TestCase):
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", side_effect=[rate_limited, rate_limited, ok_proc]
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
                 ok, _, used_model = runner.invoke_opencode(
                     repo, "ao-coder", "prompt", cfg, state, "label-wait-retry"
                 )
@@ -2127,7 +2127,7 @@ class TestRoleModelRouting(unittest.TestCase):
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", return_value=boom
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
                 ok, _, _used = runner.invoke_opencode(
                     repo, "ao-coder", "prompt", cfg, state, "label-no-wait"
                 )
@@ -2204,7 +2204,7 @@ class TestRoleModelRouting(unittest.TestCase):
                 runner, "STATE_PATH", t / "state.json"
             ), mock.patch.object(runner, "STATE_LOCK_PATH", t / "state.lock"), mock.patch.object(
                 runner, "run_cmd", return_value=ok_proc
-            ) as run_mock, mock.patch.object(runner.time, "sleep") as sleep_mock:
+            ) as run_mock, mock.patch.object(runner, "sleep_or_stop", return_value=False) as sleep_mock:
                 ok, out, _used = runner.invoke_opencode(
                     repo,
                     "ao-coder",
@@ -2289,6 +2289,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
             cwd: pathlib.Path,
             timeout: int,
             shell: bool = False,
+            **kwargs: object,
         ) -> subprocess.CompletedProcess[str]:
             if isinstance(cmd, str):
                 rc = test_codes.pop(0) if len(test_codes) > 1 else test_codes[0]
@@ -2299,7 +2300,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
                     raise entry
                 rc, out = entry
                 return subprocess.CompletedProcess(cmd, rc, out, "")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd)
 
@@ -2340,6 +2341,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
             cwd: pathlib.Path,
             timeout: int,
             shell: bool = False,
+            **kwargs: object,
         ) -> subprocess.CompletedProcess[str]:
             if isinstance(cmd, str):
                 return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
@@ -2383,7 +2385,7 @@ class TestRunnerProjectCycle(unittest.TestCase):
                     f"[git-guard] RESULT: {json.dumps(payload)}\n"
                 )
                 return subprocess.CompletedProcess(cmd, initial_rc, out, "")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         return mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd), record
 
@@ -2464,13 +2466,14 @@ class TestRunnerProjectCycle(unittest.TestCase):
             cwd: pathlib.Path,
             timeout: int,
             shell: bool = False,
+            **kwargs: object,
         ) -> subprocess.CompletedProcess[str]:
             if isinstance(cmd, str):
                 return subprocess.CompletedProcess([cmd], 0, "ok\n", "")
             if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
                 seen_guard_timeouts.append(timeout)
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         with (
             mock.patch.object(runner, "run_cmd", side_effect=fake_run_cmd),
@@ -2984,10 +2987,10 @@ class TestRunnerProjectCycle(unittest.TestCase):
 
         orig_run_cmd = runner.run_cmd
 
-        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
             if isinstance(cmd, str):
                 raise RuntimeError("gate exploded")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         with (
             mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
@@ -3045,10 +3048,10 @@ class TestRunnerProjectCycle(unittest.TestCase):
 
         orig_run_cmd = runner.run_cmd
 
-        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
             if cmd and str(cmd[0]) == str(runner.GIT_GUARD):
                 raise RuntimeError("guard exploded")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         with (
             mock.patch.object(runner, "invoke_opencode", side_effect=fake_invoke),
@@ -3074,11 +3077,11 @@ class TestRunnerProjectCycle(unittest.TestCase):
         orig_run_cmd = runner.run_cmd
         orig_write_text = pathlib.Path.write_text
 
-        def fake_run_cmd(cmd, cwd, timeout, shell=False):
+        def fake_run_cmd(cmd, cwd, timeout, shell=False, **kwargs):
             if cmd and str(cmd[0]) == str(runner.OPENCODE_BIN):
                 (pathlib.Path(cwd) / "wip.txt").write_text("wip\n", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "done\n", "")
-            return orig_run_cmd(cmd, cwd, timeout, shell=shell)
+            return orig_run_cmd(cmd, cwd, timeout, shell=shell, **kwargs)
 
         def fake_write_text(self_path, data, *args, **kwargs):
             if self_path.name == "demo-repo-coder-err-step-log-r1.log":
@@ -4989,6 +4992,323 @@ class TestHistoryStats(unittest.TestCase):
                 runner.HISTORY_PATH = orig_history
 
 
+
+
+class TestTimeoutsEarlyAbortAndStopAwareWaits(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.repo = self.tmp / "demo-repo"
+        self.repo.mkdir()
+        self.logs = self.tmp / "logs"
+        self.logs.mkdir()
+        self.orig = (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.OPENCODE_BIN,
+        )
+        runner.LOGS_DIR = self.logs
+        runner.STATE_PATH = self.tmp / "state" / "state.json"
+        runner.STATE_LOCK_PATH = self.tmp / "state" / "state.lock"
+        runner.STOP_SENTINEL = self.tmp / "state" / "stop.requested"
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+        self.addCleanup(self._restore_runner)
+
+    def _restore_runner(self) -> None:
+        (
+            runner.LOGS_DIR,
+            runner.STATE_PATH,
+            runner.STATE_LOCK_PATH,
+            runner.STOP_SENTINEL,
+            runner.OPENCODE_BIN,
+        ) = self.orig
+        runner._STOP_SIGNALED = False
+        runner._STOP_EVENT.clear()
+
+    def _state(self) -> dict:
+        return {"projects": {}, "daily_usage": {}, "model_cooldowns": {}}
+
+    def _fake_opencode_script(self, body: str) -> pathlib.Path:
+        script = self.tmp / "fake-opencode"
+        script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def test_resolve_role_timeout_precedence_and_defaults(self) -> None:
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "coder"), 900)
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "reviewer"), 300)
+        self.assertEqual(runner.resolve_role_timeout_sec({}, "orchestrator"), 300)
+        self.assertEqual(
+            runner.resolve_role_timeout_sec({}, None), runner.DEFAULT_OPENCODE_TIMEOUT_SEC
+        )
+        # Explicit opencode_timeout_sec is the fallback when no role key is set.
+        self.assertEqual(runner.resolve_role_timeout_sec({"opencode_timeout_sec": 42}, "coder"), 42)
+        self.assertEqual(runner.resolve_role_timeout_sec({"opencode_timeout_sec": 42}, "reviewer"), 42)
+        # Role key wins over opencode_timeout_sec; project wins over global.
+        cfg = {
+            "opencode_timeout_sec": 42,
+            "coder_timeout_sec": 11,
+            "reviewer_timeout_sec": 12,
+            "orchestrator_timeout_sec": 13,
+        }
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "coder"), 11)
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "reviewer"), 12)
+        self.assertEqual(runner.resolve_role_timeout_sec(cfg, "orchestrator"), 13)
+        self.assertEqual(
+            runner.resolve_role_timeout_sec(cfg, "coder", {"coder_timeout_sec": 7}), 7
+        )
+        self.assertEqual(runner.resolve_role_timeout_sec({"coder_timeout_sec": 0}, "coder"), 1)
+
+    def test_invoke_opencode_passes_resolved_role_timeout(self) -> None:
+        fake = subprocess.CompletedProcess([], 0, "ok\n", "")
+        cases = [
+            ("ao-coder", {"coder_timeout_sec": 123}, 123),
+            ("ao-reviewer", {"reviewer_timeout_sec": 45}, 45),
+            ("ao-orchestrator", {"orchestrator_timeout_sec": 67}, 67),
+            ("ao-coder", {}, 900),
+            ("ao-reviewer", {}, 300),
+            ("ao-orchestrator", {}, 300),
+            ("ao-coder", {"opencode_timeout_sec": 77}, 77),
+        ]
+        for agent, overrides, expected_timeout in cases:
+            with self.subTest(agent=agent, overrides=overrides):
+                cfg = {"primary_model": "m-primary", "fallback_models": [], **overrides}
+                with mock.patch.object(runner, "run_cmd", return_value=fake) as run_mock:
+                    ok, _, _ = runner.invoke_opencode(
+                        self.repo, agent, "prompt", cfg, self._state(), f"timeout-{agent}"
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(run_mock.call_args.args[2], expected_timeout)
+
+    def test_process_group_timeout_kills_child_processes(self) -> None:
+        pidfile = self.tmp / "child.pid"
+        script = self._fake_opencode_script(
+            f"sleep 60 &\necho $! > {pidfile}\nwait\n"
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            runner.run_cmd([str(script)], self.repo, timeout=0.5)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertTrue(pidfile.exists())
+        child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        alive = True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            except PermissionError:
+                pass
+            time.sleep(0.05)
+        self.assertFalse(alive, f"child process {child_pid} lingered after timeout")
+        self.assertEqual(caught.exception.cmd, [str(script)])
+
+    def test_early_abort_detector_requires_repeated_patterns(self) -> None:
+        self.assertFalse(runner.should_abort_rate_limited_output("HTTP 429 rate limit exceeded"))
+        self.assertTrue(
+            runner.should_abort_rate_limited_output(
+                "HTTP 429 rate limit exceeded\nHTTP 429 rate limit exceeded\nHTTP 429 rate limit exceeded"
+            )
+        )
+        self.assertTrue(runner.should_abort_rate_limited_output("fail-fast\nfail-fast\nfail-fast"))
+        self.assertEqual(runner.count_rate_limit_abort_hits("429\n429\nok"), 2)
+        self.assertTrue(runner.should_abort_rate_limited_output("429\n429", threshold=2))
+
+    def test_run_cmd_early_aborts_on_repeated_rate_limit_output(self) -> None:
+        code = (
+            "import time\n"
+            "for _ in range(30):\n"
+            "    print('HTTP 429 rate limit exceeded', flush=True)\n"
+            "    time.sleep(0.03)\n"
+            "time.sleep(30)\n"
+        )
+        t0 = time.monotonic()
+        proc = runner.run_cmd(
+            [sys.executable, "-c", code],
+            self.repo,
+            timeout=20,
+            early_abort=lambda text: runner.should_abort_rate_limited_output(text, 3),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(getattr(proc, "early_aborted", False))
+        self.assertLess(elapsed, 8.0)
+        self.assertIn("429", proc.stdout)
+
+    def test_invoke_early_abort_falls_back_to_next_model(self) -> None:
+        counter = self.tmp / "calls.txt"
+        script = self._fake_opencode_script(
+            f"counter={counter}\n"
+            "n=0\n"
+            "[ -f \"$counter\" ] && n=$(cat \"$counter\")\n"
+            "n=$((n+1))\n"
+            "echo \"$n\" > \"$counter\"\n"
+            "if [ \"$n\" -eq 1 ]; then\n"
+            "  i=0\n"
+            "  while [ \"$i\" -lt 20 ]; do\n"
+            "    echo 'HTTP 429 rate limit exceeded (fail-fast)' >&2\n"
+            "    i=$((i+1))\n"
+            "    sleep 0.02\n"
+            "  done\n"
+            "  sleep 30\n"
+            "fi\n"
+            "echo ok\n"
+        )
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fallback"],
+            "coder_timeout_sec": 10,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, out, used_model = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "early-fallback"
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(ok)
+        self.assertEqual(used_model, "m-fallback")
+        self.assertIn("ok", out)
+        self.assertLess(elapsed, 5.0)
+
+    def test_invoke_early_abort_writes_step_log(self) -> None:
+        script = self._fake_opencode_script(
+            "i=0\n"
+            "while [ \"$i\" -lt 20 ]; do\n"
+            "  echo 'HTTP 429 rate limit exceeded (fail-fast)' >&2\n"
+            "  i=$((i+1))\n"
+            "  sleep 0.02\n"
+            "done\n"
+            "sleep 30\n"
+        )
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-only",
+            "fallback_models": [],
+            "coder_timeout_sec": 10,
+            "rate_limit_retries": 0,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, _, _ = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "early-log"
+        )
+        self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        step_log = self.logs / "demo-repo-early-log.log"
+        self.assertTrue(step_log.exists())
+        text = step_log.read_text(encoding="utf-8")
+        self.assertIn("AGENT: ao-coder", text)
+        self.assertIn("EARLY_ABORT", text)
+        self.assertIn("429", text)
+
+    def test_invoke_timeout_kills_group_and_writes_step_log(self) -> None:
+        script = self._fake_opencode_script("echo 'partial output before hang'\nsleep 30\n")
+        runner.OPENCODE_BIN = str(script)
+        cfg = {
+            "primary_model": "m-timeout",
+            "fallback_models": [],
+            "coder_timeout_sec": 1,
+            "rate_limit_retries": 0,
+            "fallback_cooldown_sec": 60,
+        }
+        t0 = time.monotonic()
+        ok, out, _ = runner.invoke_opencode(
+            self.repo, "ao-coder", "prompt", cfg, self._state(), "timeout-log"
+        )
+        elapsed = time.monotonic() - t0
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 6.0)
+        self.assertIn("Timed out after 1s", out)
+        step_log = self.logs / "demo-repo-timeout-log.log"
+        self.assertTrue(step_log.exists())
+        text = step_log.read_text(encoding="utf-8")
+        self.assertIn("AGENT: ao-coder", text)
+        self.assertIn("MODEL: m-timeout", text)
+        self.assertIn("RC: timeout", text)
+        self.assertIn("TIMEOUT_SEC: 1", text)
+        self.assertIn("partial output before hang", text)
+
+    def test_invoke_rate_limit_wait_interrupted_by_stop_sentinel(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": [],
+            "coder_timeout_sec": 5,
+            "rate_limit_retries": 3,
+            "rate_limit_wait_max_sec": 600,
+            "fallback_cooldown_sec": 300,
+        }
+        rate_limited = subprocess.CompletedProcess([], 1, "HTTP 429 rate limit exceeded", "")
+        runner.STOP_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with mock.patch.object(runner, "run_cmd", return_value=rate_limited):
+            ok, _, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, self._state(), "stop-wait"
+            )
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 3.0)
+
+    def test_poll_pr_checks_stop_interrupts_sleep_and_poll_is_clamped(self) -> None:
+        self.assertEqual(runner.resolve_pr_ci_config({"ci_poll_sec": 0}, {}, {})["ci_poll_sec"], 1)
+        self.assertEqual(runner.resolve_pr_ci_config({"ci_poll_sec": -5}, {}, {})["ci_poll_sec"], 1)
+        pending = subprocess.CompletedProcess(
+            [], 0, json.dumps([{"name": "tests", "state": "PENDING", "bucket": "pending"}]), ""
+        )
+        # poll_sec=0 is clamped to 1s and passed to the stop-aware wait helper.
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=pending
+        ), mock.patch.object(runner, "sleep_or_stop", return_value=True) as wait_mock:
+            status, detail = runner.poll_pr_checks(self.repo, "feature", 60, 0)
+        self.assertEqual(status, "stopped")
+        self.assertIn("stop", detail)
+        self.assertEqual(wait_mock.call_args.args[0], 1)
+
+        runner.STOP_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            runner, "run_cmd", return_value=pending
+        ):
+            status2, detail2 = runner.poll_pr_checks(self.repo, "feature", 60, 1)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertEqual(status2, "stopped")
+        self.assertIn("stop", detail2)
+        self.assertLess(elapsed, 3.0)
+
+    def test_sleep_or_stop_interruptible_by_event(self) -> None:
+        def set_event() -> None:
+            time.sleep(0.1)
+            runner._STOP_EVENT.set()
+
+        th = threading.Thread(target=set_event, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        stopped = runner.sleep_or_stop(10)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertTrue(stopped)
+        self.assertLess(elapsed, 2.0)
 
 
 if __name__ == "__main__":

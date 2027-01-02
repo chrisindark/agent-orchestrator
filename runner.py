@@ -56,6 +56,11 @@ GIT_GUARD_OUTPUT_MAX_CHARS = 800
 DEFAULT_PUSH_RETRY_MAX_ATTEMPTS = 3
 DEFAULT_PUSH_RETRY_BACKOFF_SEC = 30
 DEFAULT_PUSH_RETRY_MAX_BACKOFF_SEC = 900
+DEFAULT_OPENCODE_TIMEOUT_SEC = 1800
+DEFAULT_ROLE_TIMEOUT_SEC = {"coder": 900, "reviewer": 300, "orchestrator": 300}
+_EARLY_ABORT_RATE_LIMIT_HITS = 3
+_EARLY_ABORT_POLL_SEC = 0.1
+_PROCESS_GROUP_TERM_GRACE_SEC = 0.5
 _GUARD_RESULT_PREFIX = "[git-guard] RESULT:"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _GUARD_HARD_REFUSAL_MARKERS = (
@@ -84,8 +89,8 @@ _LAST_LOGGED_SKIP_LOCK = threading.Lock()
 _QUEUE_THREAD_LOCKS_GUARD = threading.Lock()
 _QUEUE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _GUARD_RECHECK_SEC = 60
-_FALLBACK_POLL_SEC = 1.0
-_STOP_POLL_SEC = 0.25
+_FALLBACK_POLL_SEC = 0.25
+_STOP_POLL_SEC = 0.1
 _WORKER_RESTART_INITIAL_BACKOFF_SEC = 0.5
 _WORKER_RESTART_MAX_BACKOFF_SEC = 30.0
 _WORKER_MAX_RESTARTS = 3
@@ -857,14 +862,189 @@ def wait_for_proxy(proxy_url: str, max_wait_sec: int = 30) -> bool:
     return False
 
 
-def run_cmd(cmd: list[str] | str, cwd: pathlib.Path, timeout: int, shell: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def _decode_process_output(data: Any) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[Any], grace_sec: float = _PROCESS_GROUP_TERM_GRACE_SEC
+) -> None:
+    """Terminate a process and its whole process group (best-effort SIGTERM then SIGKILL)."""
+    if proc is None:
+        return
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    deadline = time.monotonic() + max(0.0, float(grace_sec))
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _drain_nonblocking(
+    streams: dict[int, str],
+    out_bytes: bytearray,
+    err_bytes: bytearray,
+) -> None:
+    """Read all currently-available bytes from non-blocking pipe fds."""
+    for fd in list(streams.keys()):
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                chunk = b""
+            if not chunk:
+                streams.pop(fd, None)
+                break
+            if streams[fd] == "stdout":
+                out_bytes.extend(chunk)
+            else:
+                err_bytes.extend(chunk)
+            if len(chunk) < 65536:
+                break
+
+
+def _run_cmd_with_early_abort(
+    cmd: list[str] | str,
+    cwd: pathlib.Path,
+    timeout: int,
+    shell: bool,
+    early_abort: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in its own process group, streaming output for early abort.
+
+    When ``early_abort(combined_output)`` returns True the process group is
+    terminated and a CompletedProcess with ``early_aborted=True`` is returned.
+    Raises ``subprocess.TimeoutExpired`` (with partial output attached) on timeout.
+    """
+    proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
         shell=shell,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    streams: dict[int, str] = {}
+    for kind, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if pipe is None:
+            continue
+        fd = pipe.fileno()
+        os.set_blocking(fd, False)
+        streams[fd] = kind
+    out_bytes = bytearray()
+    err_bytes = bytearray()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    timed_out = False
+    aborted = False
+    try:
+        while True:
+            fds = list(streams.keys())
+            if fds:
+                try:
+                    ready, _, _ = select.select(fds, [], [], _EARLY_ABORT_POLL_SEC)
+                except OSError:
+                    ready = []
+                if ready:
+                    _drain_nonblocking(streams, out_bytes, err_bytes)
+            else:
+                time.sleep(0.02)
+            if early_abort is not None:
+                combined = (
+                    out_bytes.decode("utf-8", errors="replace")
+                    + "\n"
+                    + err_bytes.decode("utf-8", errors="replace")
+                )
+                if early_abort(combined):
+                    aborted = True
+                    break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            if proc.poll() is not None:
+                _drain_nonblocking(streams, out_bytes, err_bytes)
+                break
+    finally:
+        if timed_out or aborted:
+            _terminate_process_group(proc)
+            _drain_nonblocking(streams, out_bytes, err_bytes)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    out_text = out_bytes.decode("utf-8", errors="replace")
+    err_text = err_bytes.decode("utf-8", errors="replace")
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out_text, stderr=err_text)
+    rc = proc.poll()
+    if rc is None:
+        rc = -signal.SIGTERM
+    result = subprocess.CompletedProcess(cmd, rc, out_text, err_text)
+    if aborted:
+        result.early_aborted = True  # type: ignore[attr-defined]
+    return result
+
+
+def run_cmd(
+    cmd: list[str] | str,
+    cwd: pathlib.Path,
+    timeout: int,
+    shell: bool = False,
+    *,
+    early_abort: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in its own process group, killing the whole group on timeout."""
+    if early_abort is not None:
+        return _run_cmd_with_early_abort(cmd, cwd, timeout, shell, early_abort)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        shell=shell,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            out_b, err_b = b"", b""
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=_decode_process_output(out_b),
+            stderr=_decode_process_output(err_b),
+        )
+    return subprocess.CompletedProcess(
+        cmd,
+        proc.returncode,
+        _decode_process_output(out_b),
+        _decode_process_output(err_b),
     )
 
 
@@ -906,8 +1086,46 @@ def resolve_pr_ci_config(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[s
         "open_pr": pick_bool("open_pr", False),
         "wait_for_ci": pick_bool("wait_for_ci", False),
         "ci_timeout_sec": max(0, pick_int("ci_timeout_sec", 900)),
-        "ci_poll_sec": max(0, pick_int("ci_poll_sec", 30)),
+        "ci_poll_sec": max(1, pick_int("ci_poll_sec", 30)),
     }
+
+
+def _coerce_timeout_sec(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_role_timeout_sec(
+    cfg: dict[str, Any],
+    role: str | None,
+    proj: dict[str, Any] | None = None,
+) -> int:
+    """Resolve the per-invocation model timeout for a role (clamped >= 1s).
+
+    Precedence: project <role>_timeout_sec -> global <role>_timeout_sec ->
+    project opencode_timeout_sec -> global opencode_timeout_sec -> documented
+    per-role default (coder 900s, reviewer/orchestrator 300s), else
+    DEFAULT_OPENCODE_TIMEOUT_SEC (1800s).
+    """
+    role_norm = (role or "").strip().lower() or None
+    if role_norm:
+        for source in (proj, cfg):
+            if isinstance(source, dict):
+                value = _coerce_timeout_sec(source.get(f"{role_norm}_timeout_sec"))
+                if value is not None:
+                    return value
+    for source in (proj, cfg):
+        if isinstance(source, dict):
+            value = _coerce_timeout_sec(source.get("opencode_timeout_sec"))
+            if value is not None:
+                return value
+    if role_norm in DEFAULT_ROLE_TIMEOUT_SEC:
+        return DEFAULT_ROLE_TIMEOUT_SEC[role_norm]
+    return DEFAULT_OPENCODE_TIMEOUT_SEC
 
 
 def resolve_git_guard_timeout(plan: dict[str, Any], proj: dict[str, Any], cfg: dict[str, Any]) -> int:
@@ -1133,12 +1351,14 @@ def poll_pr_checks(
     if not shutil.which("gh"):
         return "unavailable", "gh CLI not found on PATH"
     timeout = max(0, _resolve_opt_int(timeout_sec, 900))
-    poll = max(0, _resolve_opt_int(poll_sec, 30))
+    poll = max(1, _resolve_opt_int(poll_sec, 30))
     deadline = time.monotonic() + timeout
     last_detail = ""
 
     while True:
-        cmd_timeout = min(60, max(10, poll or 10))
+        if stop_requested():
+            return "stopped", "graceful stop requested"
+        cmd_timeout = min(60, max(10, poll))
         try:
             res = run_cmd(["gh", "pr", "checks", ref, "--json", "name,state,bucket,link"], repo, cmd_timeout)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -1182,7 +1402,8 @@ def poll_pr_checks(
 
         if time.monotonic() >= deadline:
             return "timeout", _truncate_detail(last_detail or f"timed out after {timeout}s", 300)
-        time.sleep(poll)
+        if sleep_or_stop(poll):
+            return "stopped", "graceful stop requested"
 
 
 
@@ -2303,6 +2524,40 @@ def is_rate_limit_error(output: str) -> bool:
     )
 
 
+_RATE_LIMIT_ABORT_TOKENS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "rate-limited",
+    "proxy_provider_cooldown",
+    "quota exceeded",
+    "tokens per minute",
+    "request too large for model",
+    "fail-fast",
+    "fail_fast",
+    "hard-429",
+)
+
+
+def count_rate_limit_abort_hits(output: str) -> int:
+    """Count output lines showing a rate-limit/fail-fast pattern."""
+    hits = 0
+    for line in (output or "").splitlines():
+        lower = line.lower()
+        if any(token in lower for token in _RATE_LIMIT_ABORT_TOKENS):
+            hits += 1
+    return hits
+
+
+def should_abort_rate_limited_output(
+    output: str, threshold: int = _EARLY_ABORT_RATE_LIMIT_HITS
+) -> bool:
+    """True when output shows repeated rate-limit/fail-fast patterns."""
+    limit = max(1, int(threshold))
+    return count_rate_limit_abort_hits(output) >= limit
+
+
 AGENT_ROLES = {
     "ao-coder": "coder",
     "ao-reviewer": "reviewer",
@@ -2504,6 +2759,30 @@ def record_model_call(state: dict[str, Any], model: str) -> None:
             state["daily_usage"] = latest["daily_usage"]
 
 
+def _write_opencode_step_log(
+    repo: pathlib.Path,
+    label: str,
+    *,
+    agent: str,
+    role_label: str,
+    model: str,
+    rc: str,
+    output: str,
+    extra_lines: tuple[str, ...] = (),
+) -> None:
+    header = f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {rc}\n"
+    for line in extra_lines:
+        header += f"{line}\n"
+    step_log = LOGS_DIR / f"{repo.name}-{label}.log"
+    step_log.write_text(f"{header}\n{output}", encoding="utf-8")
+
+
+def _timeout_exception_output(exc: subprocess.TimeoutExpired) -> str:
+    out = _decode_process_output(getattr(exc, "output", None))
+    err = _decode_process_output(getattr(exc, "stderr", None))
+    return out + ("\n" + err if err else "")
+
+
 def invoke_opencode(
     repo: pathlib.Path,
     agent: str,
@@ -2516,19 +2795,28 @@ def invoke_opencode(
 ) -> tuple[bool, str, str]:
     """Run OpenCode agent with fallback chain; proxy.py handles transient 429 retries.
 
-    When every candidate model fails with a rate-limit error, wait until the
-    earliest model cooldown expires (capped by ``rate_limit_wait_max_sec``) and
-    retry the chain, up to ``rate_limit_retries`` times, instead of failing the
-    invocation outright. This keeps work flowing through short free-tier 429
-    windows (per-minute/per-hour limits) without manual intervention; daily-cap
-    exhaustion still surfaces as failure once the bounded waits are spent.
+    Per-role timeout precedence: <role>_timeout_sec > opencode_timeout_sec >
+    documented per-role defaults (coder 900s, reviewer/orchestrator 300s).
+    Repeated rate-limit/fail-fast output aborts the current model invocation
+    early so the next fallback is tried promptly. When every candidate model
+    fails with a rate-limit error, wait (stop-aware) until the earliest model
+    cooldown expires (capped by ``rate_limit_wait_max_sec``) and retry the
+    chain, up to ``rate_limit_retries`` times.
     """
-    timeout = max(1, _cfg_int(cfg, "opencode_timeout_sec", 1800))
     role = agent_role(agent)
+    timeout = resolve_role_timeout_sec(cfg, role, proj)
     tier_norm = normalize_task_tier(tier)
     role_label = role or "default"
     max_retries = max(0, _cfg_int(cfg, "rate_limit_retries", 3))
     wait_cap = float(max(1, _cfg_int(cfg, "rate_limit_wait_max_sec", 900)))
+    abort_hits = max(
+        0, _cfg_int(cfg, "early_abort_rate_limit_hits", _EARLY_ABORT_RATE_LIMIT_HITS)
+    )
+    early_abort_fn = (
+        (lambda text: should_abort_rate_limited_output(text, abort_hits))
+        if abort_hits > 0
+        else None
+    )
 
     last_out = ""
     models: list[str] = []
@@ -2558,17 +2846,38 @@ def invoke_opencode(
                 label,
                 prompt,
             ])
-            log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}) for {label}")
+            log(f"[{repo.name}] invoking {agent} (role={role_label}, model={model}, timeout={timeout}s) for {label}")
             try:
-                proc = run_cmd(cmd, repo, timeout)
+                proc = run_cmd(cmd, repo, timeout, early_abort=early_abort_fn)
+                early_aborted = bool(getattr(proc, "early_aborted", False))
                 output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
                 last_out = output
-
-                step_log = LOGS_DIR / f"{repo.name}-{label}.log"
-                step_log.write_text(
-                    f"AGENT: {agent}\nROLE: {role_label}\nMODEL: {model}\nRC: {proc.returncode}\n\n{output}",
-                    encoding="utf-8",
+                rc_text = "early_abort" if early_aborted else str(proc.returncode)
+                extra_lines = (
+                    ("EARLY_ABORT: repeated rate-limit/fail-fast output",)
+                    if early_aborted
+                    else ()
                 )
+                _write_opencode_step_log(
+                    repo,
+                    label,
+                    agent=agent,
+                    role_label=role_label,
+                    model=model,
+                    rc=rc_text,
+                    output=output,
+                    extra_lines=extra_lines,
+                )
+
+                if early_aborted:
+                    rate_limited = True
+                    cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
+                    record_model_cooldown(state, model, cooldown_sec)
+                    log(
+                        f"[{repo.name}] {agent} early-aborted on {model} after repeated "
+                        f"rate-limit/fail-fast output; cooling down {cooldown_sec}s and trying next fallback"
+                    )
+                    continue
 
                 if proc.returncode == 0 and output.strip():
                     return True, output, model
@@ -2583,9 +2892,27 @@ def invoke_opencode(
                     log(f"[{repo.name}] {agent} failed (rc={proc.returncode}) on {model}; trying next fallback if available")
                 if "401" in lower or "invalid api key" in lower or "unauthorized" in lower:
                     log(f"[{repo.name}] auth error detected on {model}")
-            except subprocess.TimeoutExpired:
-                last_out = f"Timed out after {timeout}s on {model}"
-                log(f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s")
+            except subprocess.TimeoutExpired as exc:
+                partial = _timeout_exception_output(exc)
+                last_out = f"Timed out after {timeout}s on {model}" + (
+                    f"\n{partial}" if partial.strip() else ""
+                )
+                _write_opencode_step_log(
+                    repo,
+                    label,
+                    agent=agent,
+                    role_label=role_label,
+                    model=model,
+                    rc="timeout",
+                    output=partial or f"Timed out after {timeout}s on {model}",
+                    extra_lines=(f"TIMEOUT_SEC: {timeout}",),
+                )
+                cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
+                record_model_cooldown(state, model, cooldown_sec)
+                log(
+                    f"[{repo.name}] TIMEOUT on {agent} ({model}) after {timeout}s; "
+                    f"cooling down {cooldown_sec}s"
+                )
             except OSError as exc:
                 last_out = f"Failed to launch {OPENCODE_BIN}: {exc}"
                 log(f"[{repo.name}] could not launch OpenCode ({OPENCODE_BIN}) for {agent}: {exc}")
@@ -2603,7 +2930,9 @@ def invoke_opencode(
             f"waiting {wait_sec:.0f}s for earliest cooldown to expire "
             f"(retry {wait_round + 1}/{max_retries})"
         )
-        time.sleep(wait_sec)
+        if sleep_or_stop(wait_sec):
+            log(f"[{repo.name}] {agent} graceful stop requested during rate-limit wait; aborting invocation")
+            break
         wait_round += 1
 
     return False, last_out, (models[-1] if models else "")
@@ -2677,6 +3006,20 @@ def _handle_stop_signal(_signum: int, _frame: Any) -> None:
 
 def stop_requested() -> bool:
     return _STOP_SIGNALED or _STOP_EVENT.is_set() or STOP_SENTINEL.exists()
+
+
+def sleep_or_stop(seconds: float, *, poll_sec: float = _STOP_POLL_SEC) -> bool:
+    """Sleep up to ``seconds``, returning True promptly if a graceful stop was requested."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    chunk = max(0.01, float(poll_sec))
+    while True:
+        if stop_requested():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _STOP_EVENT.wait(timeout=min(remaining, chunk)):
+            return True
 
 
 def queue_watch_paths(projects: list[dict[str, Any]], cfg: dict[str, Any]) -> list[pathlib.Path]:
@@ -3747,6 +4090,8 @@ def _run_project_cycle_impl(
                         issue = f"{timeout_note}: {ci_detail}" if ci_detail else timeout_note
                         log(f"[{name}] CI TIMEOUT on round {round_no}/{max_rounds}; keeping PR for inspection: {pr_url}")
                         return block_after_push(commit_msg, pr_url, ci_status, [issue]), []
+                    if ci_status == "stopped":
+                        log(f"[{name}] CI wait interrupted by graceful stop; completing push record for {pr_url or target_branch}")
 
         completed_entry: dict[str, Any] = {
             "task_id": task_id,
@@ -4609,7 +4954,7 @@ def _worker_wait_or_stop(delay_sec: float) -> bool:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        if _STOP_EVENT.wait(timeout=min(remaining, 0.2)):
+        if _STOP_EVENT.wait(timeout=min(remaining, _STOP_POLL_SEC)):
             return True
 
 
@@ -5215,7 +5560,10 @@ def main() -> int:
                     log("Graceful stop requested; finished current task cleanly, exiting.")
                     break
                 if outcome not in {"idle", "skip"}:
-                    time.sleep(max(1, _cfg_int(cfg, "pause_between_tasks_sec", 15)))
+                    pause_sec = max(1, _cfg_int(cfg, "pause_between_tasks_sec", 15))
+                    if wait_for_queue_or_stop(pause_sec, [], watch_queues=False):
+                        log("Graceful stop requested during task pause; exiting cleanly.")
+                        break
 
         if guard_paused_reason:
             now_m = time.monotonic()

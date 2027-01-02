@@ -120,8 +120,8 @@ if [[ -n "$WATCHDOG_PID" ]]; then
         LAST_LOG="$(tail -n 1 "$DIR/logs/runner.log" 2>/dev/null || echo '')"
         echo "[stop] Still waiting (${WAITED}s)... ${LAST_LOG}"
       fi
-      sleep 2
-      WAITED=$((WAITED + 2))
+      sleep 1
+      WAITED=$((WAITED + 1))
     done
     rm -f "$DIR/watchdog.pid" "$STOP_SENTINEL"
     echo "[stop] Watchdog exited cleanly after ${WAITED}s."
@@ -155,8 +155,8 @@ elif [[ -n "$RUNNER_PIDS" ]]; then
         LAST_LOG="$(tail -n 1 "$DIR/logs/runner.log" 2>/dev/null || echo '')"
         echo "[stop] Still waiting (${WAITED}s)... ${LAST_LOG}"
       fi
-      sleep 2
-      WAITED=$((WAITED + 2))
+      sleep 1
+      WAITED=$((WAITED + 1))
     done
     if [[ "${ALIVE:-0}" -eq 0 ]]; then rm -f "$STOP_SENTINEL"; fi
     echo "[stop] Runner stop wait finished after ${WAITED}s."
