@@ -278,13 +278,50 @@ class TestRunnerHelpers(unittest.TestCase):
             "rate limit exceeded",
             "RATE_LIMIT hit",
             "provider: proxy_provider_cooldown",
-            "Quota Exceeded for model",
-            "Request too large for model `x` on tokens per minute (TPM): Limit 8000",
+            "tokens per minute limit reached",
         )
         for text in positive:
             self.assertTrue(runner.is_rate_limit_error(text), text)
         for text in ("", "all good", "401 unauthorized"):
             self.assertFalse(runner.is_rate_limit_error(text), text)
+
+        context_error = (
+            "Request too large for model `x` on tokens per minute (TPM): Limit 8000"
+        )
+        self.assertFalse(runner.is_rate_limit_error(context_error))
+        self.assertTrue(runner.is_context_length_error(context_error))
+        self.assertFalse(runner.is_quota_error(context_error))
+        self.assertEqual(runner.count_rate_limit_abort_hits(context_error + "\n" + context_error), 0)
+
+        quota_error = "Quota Exceeded for model"
+        self.assertFalse(runner.is_rate_limit_error(quota_error))
+        self.assertTrue(runner.is_quota_error(quota_error))
+        self.assertFalse(runner.is_context_length_error(quota_error))
+        self.assertFalse(runner.is_rate_limit_error("HTTP 429 quota exceeded"))
+        self.assertEqual(runner.count_rate_limit_abort_hits(quota_error + "\n" + quota_error), 0)
+
+    def test_select_pass_wait_sec_idle_vs_retry_backoff(self) -> None:
+        cfg = {"pause_when_idle_sec": 900, "pause_between_tasks_sec": 15}
+        self.assertEqual(runner.select_pass_wait_sec([], cfg), 900)
+        self.assertEqual(runner.select_pass_wait_sec(["idle", "skip"], cfg), 900)
+        self.assertEqual(runner.select_pass_wait_sec(["retry_later"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["error"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["idle", "retry_later"], cfg), 15)
+        self.assertEqual(runner.select_pass_wait_sec(["idle"], {"pause_when_idle_sec": 5}), 60)
+
+        cfg_backoff = {
+            "pause_when_idle_sec": 900,
+            "pause_between_tasks_sec": 15,
+            "retry_backoff_sec": 5,
+            "retry_backoff_max_sec": 20,
+        }
+        self.assertEqual(runner.select_pass_wait_sec(["retry_later"], cfg_backoff), 5)
+        self.assertEqual(
+            runner.select_pass_wait_sec(["error"], {**cfg_backoff, "retry_backoff_sec": 60}), 20
+        )
+        self.assertEqual(
+            runner.select_pass_wait_sec(["error"], {**cfg_backoff, "retry_backoff_sec": 0}), 1
+        )
 
     def test_stash_find_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2076,6 +2113,22 @@ class TestRoleModelRouting(unittest.TestCase):
         self.assertEqual(
             runner.pick_models(cfg, state), ["m-fb1", "m-fb2", "m-primary"]
         )
+
+    def test_pick_models_quota_exhausted_primary_in_both_maps_not_reinserted(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fb1", "m-fb2"],
+        }
+        future = time.time() + 600
+        state = {
+            "projects": {},
+            "daily_usage": {},
+            "model_cooldowns": {"m-primary": future},
+            "model_quota_cooldowns": {"m-primary": future},
+        }
+        # Quota-exhausted primary must be skipped entirely, and the 429 reorder
+        # must not drop m-fb1 or re-append the removed primary.
+        self.assertEqual(runner.pick_models(cfg, state), ["m-fb1", "m-fb2"])
 
     def test_invoke_waits_for_cooldown_then_retries_chain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4833,6 +4886,102 @@ class TestParallelRepoWorkers(unittest.TestCase):
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(saved["idle_notified"])
 
+    def test_sequential_retry_later_uses_short_backoff_without_idle_notification(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=1,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=2,
+            retry_backoff_max_sec=30,
+        )
+        waits: list[int] = []
+        notifications: list[tuple[str, str]] = []
+
+        def fake_wait(wait_sec, watch_paths, watch_queues=True):
+            waits.append(int(wait_sec))
+            return True
+
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="retry_later"),
+            mock.patch.object(
+                runner, "notify_macos", side_effect=lambda *a: notifications.append(a)
+            ),
+            mock.patch.object(runner, "wait_for_queue_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        # First wait is the between-project active pause (1s); the pass wait is
+        # the short retry backoff (2s), not the 900s idle wait.
+        self.assertEqual(waits, [1, 2])
+        self.assertEqual(notifications, [])
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertFalse(saved.get("idle_notified"))
+
+    def test_sequential_all_idle_uses_idle_wait_and_notifies(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=15,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=2,
+        )
+        waits: list[int] = []
+        notifications: list[tuple[str, str]] = []
+
+        def fake_wait(wait_sec, watch_paths, watch_queues=True):
+            waits.append(int(wait_sec))
+            return True
+
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="skip"),
+            mock.patch.object(
+                runner, "notify_macos", side_effect=lambda *a: notifications.append(a)
+            ),
+            mock.patch.object(runner, "wait_for_queue_or_stop", side_effect=fake_wait),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(waits, [900])
+        self.assertEqual(len(notifications), 1)
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved["idle_notified"])
+
+    def test_sequential_retry_backoff_wakes_promptly_on_stop(self) -> None:
+        cfg_path = self._config(
+            [self._project("alpha")],
+            pause_between_tasks_sec=15,
+            pause_when_idle_sec=900,
+            retry_backoff_sec=60,
+        )
+
+        def request_stop() -> None:
+            time.sleep(0.2)
+            runner.STOP_SENTINEL.write_text("", encoding="utf-8")
+
+        th = threading.Thread(target=request_stop, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(runner, "wait_for_proxy", return_value=True),
+            mock.patch.object(runner, "recover_interrupted_state"),
+            mock.patch.object(runner, "run_project_cycle", return_value="error"),
+            mock.patch.object(runner, "notify_macos"),
+            mock.patch.dict(os.environ, {"AO_NO_STDOUT_LOG": "1"}),
+            mock.patch.object(sys, "argv", ["runner.py", "--config", str(cfg_path)]),
+        ):
+            rc = runner.main()
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2)
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 5.0)
+
 
 class TestHistoryStats(unittest.TestCase):
     def test_append_run_history_writes_single_compact_json_line(self) -> None:
@@ -5261,6 +5410,65 @@ class TestTimeoutsEarlyAbortAndStopAwareWaits(unittest.TestCase):
         th.join(timeout=2)
         self.assertFalse(ok)
         self.assertLess(elapsed, 3.0)
+
+    def test_invoke_quota_and_context_errors_skip_429_cooldown_and_wait(self) -> None:
+        cfg = {
+            "primary_model": "m-primary",
+            "fallback_models": ["m-fb"],
+            "coder_timeout_sec": 5,
+            "rate_limit_retries": 2,
+            "rate_limit_wait_max_sec": 900,
+            "fallback_cooldown_sec": 300,
+            "quota_cooldown_sec": 3600,
+        }
+        quota = subprocess.CompletedProcess([], 1, "Quota Exceeded for model", "")
+        ok_proc = subprocess.CompletedProcess([], 0, "ok\n", "")
+        state = self._state()
+        with mock.patch.object(
+            runner, "run_cmd", side_effect=[quota, ok_proc]
+        ) as run_mock, mock.patch.object(runner, "sleep_or_stop") as sleep_mock:
+            ok, _, used_model = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg, state, "quota-fallback"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(used_model, "m-fb")
+        self.assertEqual(run_mock.call_count, 2)
+        sleep_mock.assert_not_called()
+        self.assertNotIn("m-primary", state.get("model_cooldowns", {}))
+        self.assertIn("m-primary", state.get("model_quota_cooldowns", {}))
+
+        # All models quota-exhausted: no 429 wait/retry loop on the next call.
+        state2 = self._state()
+        state2["model_quota_cooldowns"] = {"m-primary": time.time() + 600}
+        cfg_single = {**cfg, "fallback_models": []}
+        with mock.patch.object(runner, "run_cmd") as run_mock2, mock.patch.object(
+            runner, "sleep_or_stop"
+        ) as sleep_mock2:
+            ok2, out2, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg_single, state2, "quota-exhausted"
+            )
+        self.assertFalse(ok2)
+        self.assertEqual(run_mock2.call_count, 0)
+        self.assertNotIn("429 rate-limit", out2)
+        sleep_mock2.assert_not_called()
+
+        context = subprocess.CompletedProcess(
+            [],
+            1,
+            "Request too large for model `m-primary` on tokens per minute (TPM): Limit 8000",
+            "",
+        )
+        state3 = self._state()
+        with mock.patch.object(runner, "run_cmd", return_value=context) as run_mock3, mock.patch.object(
+            runner, "sleep_or_stop"
+        ) as sleep_mock3:
+            ok3, _, _ = runner.invoke_opencode(
+                self.repo, "ao-coder", "prompt", cfg_single, state3, "context-size"
+            )
+        self.assertFalse(ok3)
+        self.assertEqual(run_mock3.call_count, 1)
+        sleep_mock3.assert_not_called()
+        self.assertEqual(state3.get("model_cooldowns", {}), {})
 
     def test_poll_pr_checks_stop_interrupts_sleep_and_poll_is_clamped(self) -> None:
         self.assertEqual(runner.resolve_pr_ci_config({"ci_poll_sec": 0}, {}, {})["ci_poll_sec"], 1)

@@ -468,8 +468,34 @@ def _parse_total_calls(entry: Any) -> int:
         return 0
 
 
+def _merge_cooldown_map(state: dict[str, Any], latest: dict[str, Any], field: str) -> None:
+    disk_cd = latest.get(field)
+    if not isinstance(disk_cd, dict):
+        return
+    mem_cd = state.get(field)
+    if not isinstance(mem_cd, dict):
+        mem_cd = {}
+    now_ts = time.time()
+    cleaned_cd: dict[str, float] = {}
+    for model_k, until_v in mem_cd.items():
+        try:
+            val = float(until_v or 0)
+        except (TypeError, ValueError):
+            continue
+        if val > now_ts:
+            cleaned_cd[model_k] = val
+    for model_k, until_v in disk_cd.items():
+        try:
+            val = float(until_v or 0)
+        except (TypeError, ValueError):
+            continue
+        if val > now_ts:
+            cleaned_cd[model_k] = max(cleaned_cd.get(model_k, 0.0), val)
+    state[field] = cleaned_cd
+
+
 def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
-    """Merge disk-owned daily_usage/model_cooldowns into in-memory state safely."""
+    """Merge disk-owned daily_usage/cooldowns into in-memory state safely."""
     if not isinstance(latest, dict):
         return
     disk_daily = latest.get("daily_usage")
@@ -484,28 +510,8 @@ def _merge_shared_state(state: dict[str, Any], latest: Any) -> None:
             cur = mem_daily.get(day_k)
             if not isinstance(cur, dict) or _parse_total_calls(day_v) > _parse_total_calls(cur):
                 mem_daily[day_k] = day_v
-    disk_cd = latest.get("model_cooldowns")
-    if isinstance(disk_cd, dict):
-        mem_cd = state.get("model_cooldowns")
-        if not isinstance(mem_cd, dict):
-            mem_cd = {}
-        now_ts = time.time()
-        cleaned_cd: dict[str, float] = {}
-        for model_k, until_v in mem_cd.items():
-            try:
-                val = float(until_v or 0)
-            except (TypeError, ValueError):
-                continue
-            if val > now_ts:
-                cleaned_cd[model_k] = val
-        for model_k, until_v in disk_cd.items():
-            try:
-                val = float(until_v or 0)
-            except (TypeError, ValueError):
-                continue
-            if val > now_ts:
-                cleaned_cd[model_k] = max(cleaned_cd.get(model_k, 0.0), val)
-        state["model_cooldowns"] = cleaned_cd
+    _merge_cooldown_map(state, latest, "model_cooldowns")
+    _merge_cooldown_map(state, latest, "model_quota_cooldowns")
 
 
 _PROGRESS_BASELINE_KEY = "_progress_baseline"
@@ -2507,21 +2513,55 @@ def is_opencode_free_model(model: str) -> bool:
     return model.startswith("opencode/")
 
 
+_RATE_LIMIT_TOKENS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "rate-limited",
+    "proxy_provider_cooldown",
+    "tokens per minute",
+)
+
+_CONTEXT_LENGTH_TOKENS = (
+    "request too large for model",
+    "context length",
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "input is too long",
+)
+
+_QUOTA_TOKENS = (
+    "quota exceeded",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "quota exhausted",
+)
+
+
+def is_context_length_error(output: str) -> bool:
+    """True for prompt/context-size errors (not a rate-limit condition)."""
+    lower = (output or "").lower()
+    return any(token in lower for token in _CONTEXT_LENGTH_TOKENS)
+
+
+def is_quota_error(output: str) -> bool:
+    """True for explicit quota-exhausted errors (separate from a 429 cooldown)."""
+    lower = (output or "").lower()
+    return any(token in lower for token in _QUOTA_TOKENS)
+
+
 def is_rate_limit_error(output: str) -> bool:
-    lower = output.lower()
-    return any(
-        token in lower
-        for token in (
-            "429",
-            "too many requests",
-            "rate limit",
-            "rate_limit",
-            "proxy_provider_cooldown",
-            "quota exceeded",
-            "tokens per minute",
-            "request too large for model",
-        )
-    )
+    """True only for rate-limit/throttling errors.
+
+    Context-size errors (e.g. ``request too large for model``) and explicit
+    quota conditions are excluded so they do not trigger a 429 cooldown loop.
+    """
+    if is_context_length_error(output) or is_quota_error(output):
+        return False
+    lower = (output or "").lower()
+    return any(token in lower for token in _RATE_LIMIT_TOKENS)
 
 
 _RATE_LIMIT_ABORT_TOKENS = (
@@ -2531,9 +2571,7 @@ _RATE_LIMIT_ABORT_TOKENS = (
     "rate_limit",
     "rate-limited",
     "proxy_provider_cooldown",
-    "quota exceeded",
     "tokens per minute",
-    "request too large for model",
     "fail-fast",
     "fail_fast",
     "hard-429",
@@ -2544,6 +2582,8 @@ def count_rate_limit_abort_hits(output: str) -> int:
     """Count output lines showing a rate-limit/fail-fast pattern."""
     hits = 0
     for line in (output or "").splitlines():
+        if is_context_length_error(line) or is_quota_error(line):
+            continue
         lower = line.lower()
         if any(token in lower for token in _RATE_LIMIT_ABORT_TOKENS):
             hits += 1
@@ -2632,6 +2672,17 @@ def _candidate_models(
     return models
 
 
+def _cooldown_active_until(cooldowns: Any, model: str, now_ts: float) -> float:
+    """Return the active cooldown deadline for model, or 0.0 when not cooling down."""
+    if not isinstance(cooldowns, dict):
+        return 0.0
+    try:
+        until = float(cooldowns.get(model, 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return until if until > now_ts else 0.0
+
+
 def _earliest_cooldown_wait_sec(state: dict[str, Any], candidates: list[str]) -> float:
     """Seconds until the earliest candidate model cooldown expires (0 if none active)."""
     with _STATE_MEM_LOCK:
@@ -2640,11 +2691,8 @@ def _earliest_cooldown_wait_sec(state: dict[str, Any], candidates: list[str]) ->
     now_ts = time.time()
     waits: list[float] = []
     for model in candidates:
-        try:
-            until = float(snapshot.get(model, 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if until > now_ts:
+        until = _cooldown_active_until(snapshot, model, now_ts)
+        if until > 0:
             waits.append(until - now_ts)
     return min(waits) if waits else 0.0
 
@@ -2676,29 +2724,34 @@ def pick_models(
         cooldowns = state.get("model_cooldowns")
         if not isinstance(cooldowns, dict):
             cooldowns = {}
+        quota_cooldowns = state.get("model_quota_cooldowns")
+        if not isinstance(quota_cooldowns, dict):
+            quota_cooldowns = {}
         now_ts = time.time()
-        try:
-            primary_cooled = float(cooldowns.get(primary, 0) or 0) > now_ts
-        except (TypeError, ValueError):
-            primary_cooled = False
+        primary_cooled = bool(_cooldown_active_until(cooldowns, primary, now_ts))
 
         for fb in fallbacks:
             if fb in models:
                 continue
             if is_opencode_free_model(fb) and opencode_used >= cap:
                 continue
-            try:
-                until = float(cooldowns.get(fb, 0) or 0)
-            except (TypeError, ValueError):
-                until = 0.0
-            if until > now_ts:
+            if _cooldown_active_until(cooldowns, fb, now_ts) or _cooldown_active_until(
+                quota_cooldowns, fb, now_ts
+            ):
                 continue
             models.append(fb)
 
+        # A quota-exhausted primary is not a transient cooldown: skip it
+        # entirely rather than retrying it as the last fallback.
+        if _cooldown_active_until(quota_cooldowns, primary, now_ts):
+            models = [m for m in models if m != primary]
+
         # A rate-limited primary should not head every new invocation while its
-        # cooldown is active; try healthy fallbacks first, primary last.
-        if primary_cooled and len(models) > 1:
-            models = models[1:] + [primary]
+        # cooldown is active; try healthy fallbacks first, primary last. Only
+        # move primary when it is still in the chain (a quota-exhausted primary
+        # was removed above and must stay out).
+        if primary_cooled and primary in models and len(models) > 1:
+            models = [m for m in models if m != primary] + [primary]
 
         # Architecture-tier tasks must never spill over to smaller models:
         # restrict to the allowlist (role order first, then any allowlisted
@@ -2716,30 +2769,34 @@ def pick_models(
             for m in ordered:
                 if is_opencode_free_model(m) and opencode_used >= cap:
                     continue
-                try:
-                    until = float(cooldowns.get(m, 0) or 0)
-                except (TypeError, ValueError):
-                    until = 0.0
-                if until > now_ts:
+                if _cooldown_active_until(cooldowns, m, now_ts) or _cooldown_active_until(
+                    quota_cooldowns, m, now_ts
+                ):
                     continue
                 models.append(m)
     return models
 
 
-def record_model_cooldown(state: dict[str, Any], model: str, seconds: int) -> None:
+def record_model_cooldown(
+    state: dict[str, Any],
+    model: str,
+    seconds: int,
+    *,
+    field: str = "model_cooldowns",
+) -> None:
     if seconds <= 0:
         return
     until = round(time.time() + seconds, 1)
     with _STATE_MEM_LOCK:
         with state_lock():
             latest = load_json(STATE_PATH, {"projects": {}, "daily_usage": {}, "idle_notified": False})
-            cooldowns = latest.setdefault("model_cooldowns", {})
+            cooldowns = latest.setdefault(field, {})
             cooldowns[model] = max(float(cooldowns.get(model, 0) or 0), until)
             # Prune expired entries
             now_ts = time.time()
-            latest["model_cooldowns"] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
+            latest[field] = {k: v for k, v in cooldowns.items() if float(v or 0) > now_ts}
             save_json_atomic(STATE_PATH, latest)
-            state["model_cooldowns"] = latest["model_cooldowns"]
+            state[field] = latest[field]
 
 
 def record_model_call(state: dict[str, Any], model: str) -> None:
@@ -2823,12 +2880,17 @@ def invoke_opencode(
     wait_round = 0
     while True:
         models = pick_models(cfg, state, role=role, proj=proj, tier=tier_norm)
-        # Empty chain (architecture tier only: every allowlisted model is
-        # cooling down) counts as rate-limited so the wait-and-retry below
-        # pauses instead of failing or spilling over to smaller models.
-        rate_limited = not models
+        # Empty chain: wait-and-retry only when candidate models are cooling
+        # down from 429s. Quota or daily-cap exhaustion must not enter a 429
+        # wait loop.
+        rate_limited = False
         if not models:
-            last_out = "429 rate-limit: no available models (all tier-architecture models cooling down)"
+            candidates = _candidate_models(cfg, role=role, proj=proj, tier=tier_norm)
+            if _earliest_cooldown_wait_sec(state, candidates) > 0:
+                last_out = "429 rate-limit: no available models (all tier-architecture models cooling down)"
+                rate_limited = True
+            else:
+                last_out = "no available models (quota-exhausted or daily cap reached)"
         fatal = False
         for model in models:
             record_model_call(state, model)
@@ -2883,7 +2945,19 @@ def invoke_opencode(
                     return True, output, model
 
                 lower = output.lower()
-                if is_rate_limit_error(output):
+                if is_quota_error(output):
+                    cooldown_sec = _cfg_int(cfg, "quota_cooldown_sec", 3600)
+                    record_model_cooldown(state, model, cooldown_sec, field="model_quota_cooldowns")
+                    log(
+                        f"[{repo.name}] {agent} hit quota limit on {model}; "
+                        f"marking quota-exhausted for {cooldown_sec}s (not a 429 cooldown)"
+                    )
+                elif is_context_length_error(output):
+                    log(
+                        f"[{repo.name}] {agent} hit context/size error on {model}; "
+                        "not rate-limited, trying next fallback if available"
+                    )
+                elif is_rate_limit_error(output):
                     rate_limited = True
                     cooldown_sec = _cfg_int(cfg, "fallback_cooldown_sec", 300)
                     record_model_cooldown(state, model, cooldown_sec)
@@ -3081,6 +3155,32 @@ def _watch_roots(paths: list[pathlib.Path]) -> list[pathlib.Path]:
         if target.is_dir():
             roots.add(target)
     return sorted(roots)
+
+
+_IDLE_PASS_OUTCOMES = frozenset({"idle", "skip"})
+
+
+def pass_is_all_idle(outcomes: list[str]) -> bool:
+    """True when every outcome in the pass is idle/skip."""
+    return all(o in _IDLE_PASS_OUTCOMES for o in outcomes)
+
+
+def select_pass_wait_sec(outcomes: list[str], cfg: dict[str, Any]) -> int:
+    """Choose the post-pass wait: long idle queue-watch vs short retry backoff.
+
+    Only all-idle/skip passes use ``pause_when_idle_sec``. Passes containing
+    ``retry_later``/``error`` retry after a short backoff: ``retry_backoff_sec``
+    when configured, else ``pause_between_tasks_sec``, capped by
+    ``retry_backoff_max_sec`` (and clamped >= 1s).
+    """
+    if pass_is_all_idle(outcomes):
+        return max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+    if cfg.get("retry_backoff_sec") is not None:
+        backoff = _cfg_int(cfg, "retry_backoff_sec", 15)
+    else:
+        backoff = _cfg_int(cfg, "pause_between_tasks_sec", 15)
+    cap = max(1, _cfg_int(cfg, "retry_backoff_max_sec", 300))
+    return max(1, min(backoff, cap))
 
 
 def wait_for_queue_or_stop(
@@ -5588,7 +5688,7 @@ def main() -> int:
 
         if not any_progress:
             # Fire macOS notification once on busy -> idle transition when no tasks remain
-            all_idle_or_skipped = all(o in {"idle", "skip"} for o in outcomes)
+            all_idle_or_skipped = pass_is_all_idle(outcomes)
             should_notify = False
             if all_idle_or_skipped:
                 with _STATE_MEM_LOCK:
@@ -5601,12 +5701,22 @@ def main() -> int:
                 log("Transitioned busy -> idle; sent desktop notification.")
 
             now_m = time.monotonic()
-            wait_sec = max(60, _cfg_int(cfg, "pause_when_idle_sec", 300))
+            wait_sec = select_pass_wait_sec(outcomes, cfg)
             if (now_m - last_idle_log_at) >= idle_log_interval_sec:
-                log(f"No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                if all_idle_or_skipped:
+                    log(f"No progress in pass; waiting up to {wait_sec}s (watch_queues={watch_queues})...")
+                else:
+                    summary = ", ".join(sorted(set(outcomes)))
+                    log(
+                        f"Retryable pass outcomes ({summary}); retrying after up to {wait_sec}s "
+                        f"(watch_queues={watch_queues})..."
+                    )
                 last_idle_log_at = now_m
             if wait_for_queue_or_stop(wait_sec, watch_paths, watch_queues=watch_queues):
-                log("Graceful stop requested during idle sleep; exiting cleanly.")
+                if all_idle_or_skipped:
+                    log("Graceful stop requested during idle sleep; exiting cleanly.")
+                else:
+                    log("Graceful stop requested during retry backoff; exiting cleanly.")
                 return 0
 
     return 0
