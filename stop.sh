@@ -26,6 +26,10 @@ finish all active repo task(s) cleanly before exiting.
              interrupted tasks and safely stashes their WIP changes.
   --no-wait  Request graceful stop and return immediately without waiting for
              the runner. With --all, the proxy is stopped now.
+
+Watchdog/runner/proxy processes are discovered via PID files (validated against
+their command line) and via pgrep, so orphaned processes are stopped even when
+PID files are missing or stale.
 EOF
       exit 0
       ;;
@@ -67,6 +71,37 @@ if [[ -z "${PROXY_PORT:-}" ]]; then
 fi
 PORT="${PROXY_PORT:-47821}"
 
+read_pid_file() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  tr -d '[:space:]' < "$file" 2>/dev/null || true
+}
+
+cmdline_of() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  ps -ww -p "$pid" -o command= 2>/dev/null || true
+}
+
+is_watchdog_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  [[ "$cmd" == *"state/stop.requested"* ]] || return 1
+  [[ "$cmd" == *"logs/watchdog.log"* ]] || return 1
+  [[ "$cmd" == *"$DIR"* ]] || return 1
+  return 0
+}
+
+is_proxy_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  printf '%s' "$cmd" | grep -Eq "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)"
+}
+
 # Catch both the ./runner.sh launcher and the actual runner.py process, including
 # directly started/orphaned instances that have no watchdog.pid/proxy.pid.
 RUNNER_PIDS="$(
@@ -80,42 +115,80 @@ RUNNER_PIDS="$(
 PROXY_PATTERN="uvicorn proxy:app.*--port ${PORT}([^0-9]|$)"
 PROXY_PIDS="$(
   {
-    collect_pids "$PROXY_PATTERN"
+    for pid in $(collect_pids "$PROXY_PATTERN"); do
+      if is_proxy_pid "$pid"; then echo "$pid"; fi
+    done
     if [[ -f "$DIR/proxy.pid" ]]; then
-      PROXY_PID_VALUE="$(cat "$DIR/proxy.pid" 2>/dev/null || true)"
-      if live_pid "$PROXY_PID_VALUE"; then
+      PROXY_PID_VALUE="$(read_pid_file "$DIR/proxy.pid")"
+      if is_proxy_pid "$PROXY_PID_VALUE"; then
         echo "$PROXY_PID_VALUE"
+      else
+        rm -f "$DIR/proxy.pid"
       fi
     fi
   } | sort -u
 )"
 
-WATCHDOG_PID=""
-if [[ -f "$DIR/watchdog.pid" ]]; then
-  CANDIDATE="$(cat "$DIR/watchdog.pid" 2>/dev/null || true)"
-  if live_pid "$CANDIDATE"; then
-    WATCHDOG_PID="$CANDIDATE"
-  fi
+# Discover watchdogs via validated PID file and pgrep (covers orphan watchdogs
+# whose PID file is missing/stale, even when no runner PID is present).
+WATCHDOG_PIDS="$(
+  {
+    if [[ -f "$DIR/watchdog.pid" ]]; then
+      CANDIDATE="$(read_pid_file "$DIR/watchdog.pid")"
+      if is_watchdog_pid "$CANDIDATE"; then
+        echo "$CANDIDATE"
+      else
+        rm -f "$DIR/watchdog.pid"
+      fi
+    fi
+    for pid in $(pgrep -f "state/stop[.]requested" 2>/dev/null || true); do
+      if is_watchdog_pid "$pid"; then echo "$pid"; fi
+    done
+  } | sort -u
+)"
+WATCHDOG_PID="$(printf '%s\n' "$WATCHDOG_PIDS" | head -n 1)"
+WATCHDOG_COUNT=0
+if [[ -n "$WATCHDOG_PIDS" ]]; then
+  WATCHDOG_COUNT="$(printf '%s\n' "$WATCHDOG_PIDS" | wc -l | tr -d '[:space:]')"
 fi
 
 mkdir -p "$DIR/state"
 
-if [[ -n "$WATCHDOG_PID" ]]; then
+if [[ -n "$WATCHDOG_PIDS" ]]; then
   touch "$STOP_SENTINEL"
   if [[ "$FORCE" -eq 1 ]]; then
-    kill_tree "$WATCHDOG_PID" TERM
+    for pid in $WATCHDOG_PIDS; do kill_tree "$pid" TERM; done
     sleep 1
-    if kill -0 "$WATCHDOG_PID" 2>/dev/null; then
-      kill_tree "$WATCHDOG_PID" KILL
-    fi
+    for pid in $WATCHDOG_PIDS; do
+      if kill -0 "$pid" 2>/dev/null; then
+        kill_tree "$pid" KILL
+      fi
+    done
     rm -f "$DIR/watchdog.pid" "$STOP_SENTINEL"
-    echo "[stop] Force-stopped watchdog (PID $WATCHDOG_PID) and its tree."
+    if [[ "$WATCHDOG_COUNT" -eq 1 ]]; then
+      echo "[stop] Force-stopped watchdog (PID $WATCHDOG_PID) and its tree."
+    else
+      echo "[stop] Force-stopped watchdog PID(s): $(echo $WATCHDOG_PIDS) and their trees."
+    fi
   elif [[ "$NO_WAIT" -eq 1 ]]; then
-    echo "[stop] Graceful stop requested ($STOP_SENTINEL); watchdog (PID $WATCHDOG_PID) will exit after active repo task(s) finish."
+    if [[ "$WATCHDOG_COUNT" -eq 1 ]]; then
+      echo "[stop] Graceful stop requested ($STOP_SENTINEL); watchdog (PID $WATCHDOG_PID) will exit after active repo task(s) finish."
+    else
+      echo "[stop] Graceful stop requested ($STOP_SENTINEL); watchdogs (PID(s): $(echo $WATCHDOG_PIDS)) will exit after active repo task(s) finish."
+    fi
   else
-    echo "[stop] Graceful stop requested. Waiting for watchdog (PID $WATCHDOG_PID) to finish all active repo task(s)..."
+    if [[ "$WATCHDOG_COUNT" -eq 1 ]]; then
+      echo "[stop] Graceful stop requested. Waiting for watchdog (PID $WATCHDOG_PID) to finish all active repo task(s)..."
+    else
+      echo "[stop] Graceful stop requested. Waiting for watchdogs (PID(s): $(echo $WATCHDOG_PIDS)) to finish all active repo task(s)..."
+    fi
     WAITED=0
-    while kill -0 "$WATCHDOG_PID" 2>/dev/null; do
+    while true; do
+      ALIVE=0
+      for pid in $WATCHDOG_PIDS; do
+        if kill -0 "$pid" 2>/dev/null; then ALIVE=1; break; fi
+      done
+      [[ "$ALIVE" -eq 0 ]] && break
       if (( WAITED > 0 && WAITED % 15 == 0 )); then
         LAST_LOG="$(tail -n 1 "$DIR/logs/runner.log" 2>/dev/null || echo '')"
         echo "[stop] Still waiting (${WAITED}s)... ${LAST_LOG}"

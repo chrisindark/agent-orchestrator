@@ -42,6 +42,37 @@ if [[ -z "${PROXY_PORT:-}" ]]; then
 fi
 PORT="${PROXY_PORT:-47821}"
 
+read_pid_file() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  tr -d '[:space:]' < "$file" 2>/dev/null || true
+}
+
+cmdline_of() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  ps -ww -p "$pid" -o command= 2>/dev/null || true
+}
+
+is_watchdog_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  [[ "$cmd" == *"state/stop.requested"* ]] || return 1
+  [[ "$cmd" == *"logs/watchdog.log"* ]] || return 1
+  [[ "$cmd" == *"$DIR"* ]] || return 1
+  return 0
+}
+
+is_proxy_pid() {
+  local pid="$1" cmd
+  [[ -n "$pid" ]] || return 1
+  cmd="$(cmdline_of "$pid")"
+  [[ -n "$cmd" ]] || return 1
+  printf '%s' "$cmd" | grep -Eq "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)"
+}
+
 echo "=== PROXY HEALTH ==="
 HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
 if [[ -n "$HEALTH" ]]; then
@@ -51,13 +82,36 @@ else
 fi
 
 echo "=== PROCESSES ==="
-if [[ -f "$DIR/watchdog.pid" ]] && kill -0 "$(cat "$DIR/watchdog.pid" 2>/dev/null)" 2>/dev/null; then
-  echo "watchdog: RUNNING (PID $(cat "$DIR/watchdog.pid"))"
+WATCHDOG_PIDS="$(
+  {
+    if [[ -f "$DIR/watchdog.pid" ]]; then
+      CANDIDATE="$(read_pid_file "$DIR/watchdog.pid")"
+      if is_watchdog_pid "$CANDIDATE"; then
+        echo "$CANDIDATE"
+      fi
+    fi
+    for pid in $(pgrep -f "state/stop[.]requested" 2>/dev/null || true); do
+      if is_watchdog_pid "$pid"; then echo "$pid"; fi
+    done
+  } | sort -u
+)"
+if [[ -n "$WATCHDOG_PIDS" ]]; then
+  echo "watchdog: RUNNING (PID $(echo "$WATCHDOG_PIDS" | head -1))"
 else
   echo "watchdog: STOPPED"
 fi
 
-PROXY_PIDS="$(pgrep -f "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)" 2>/dev/null | sort -u || true)"
+PROXY_PIDS="$(
+  {
+    for pid in $(pgrep -f "uvicorn proxy:app.*--port ${PORT}([^0-9]|$)" 2>/dev/null || true); do
+      if is_proxy_pid "$pid"; then echo "$pid"; fi
+    done
+    if [[ -f "$DIR/proxy.pid" ]]; then
+      CANDIDATE="$(read_pid_file "$DIR/proxy.pid")"
+      if is_proxy_pid "$CANDIDATE"; then echo "$CANDIDATE"; fi
+    fi
+  } | sort -u
+)"
 if [[ -n "$PROXY_PIDS" ]]; then
   echo "proxy: RUNNING (PID $(echo "$PROXY_PIDS" | head -1))"
 else

@@ -195,12 +195,20 @@ du -sh ~/.local/share/opencode/*
 ./start.sh                                 # Start proxy (if stopped) + watchdog loop running runner.py
 ./start.sh --project echo-gate             # Same, passing extra args through to runner.py
 ./start.sh --max-tasks 5                   # One bounded batch; watchdog exits when runner exits 10
+./start.sh --once --no-push                # One-shot foreground pass; no watchdog is started/looped
+./start.sh --stats                         # One-shot stats print (also --dry-run/--prune-logs/--requeue/--reconcile)
 ./status.sh                                # Show proxy /health, PID status, state.json summary, repo hygiene, queue/state reconcile, recent runner log
 ./stop.sh                                  # Graceful stop: wait for active task to finish, keep proxy running
 ./stop.sh --no-wait                        # Request graceful stop and return immediately
 ./stop.sh --force                          # Kill watchdog + runner + child opencode tree (next start auto-recovers)
 ./stop.sh --all                            # Graceful stop, then also stop proxy.py
 ```
+
+**Lifecycle semantics:**
+
+- **One-shot flags:** `--once`, `--dry-run`, `--stats`, `--prune-logs`, `--requeue`, and `--reconcile` run `runner.py` exactly once in the foreground and exit with its exit code; `start.sh` never starts or loops a watchdog for them. If a watchdog is already running, `start.sh` refuses the one-shot invocation (stop it first with `./stop.sh`). `--once` with an active pre-flight guard exits `1` consistently (before or between projects). One-shot flags that do not need the proxy (`--dry-run`, `--stats`, `--prune-logs`, `--requeue`, `--reconcile`) also skip proxy startup.
+- **Watchdog restarts:** `runner.py` exit `10` (`--max-tasks`), exit `0` (clean completion), or `state/stop.requested` stop the watchdog cleanly. Other nonzero exits retry with exponential backoff (default `30s`, doubling, capped at `300s`) and stop after `5` consecutive failures (`AO_WATCHDOG_MAX_RETRIES`); a run lasting at least `AO_WATCHDOG_HEALTHY_RUN_SEC` (default `300s`) resets the failure streak. Override with `AO_WATCHDOG_RETRY_BASE_SEC`, `AO_WATCHDOG_RETRY_MAX_SEC`, `AO_WATCHDOG_MAX_RETRIES`, `AO_WATCHDOG_HEALTHY_RUN_SEC`.
+- **PID validation & orphans:** `start.sh`/`stop.sh`/`status.sh` validate PID files against the process command line (so stale/reused PIDs are ignored and stale files removed) and discover watchdog/runner/proxy processes via `pgrep` even when PID files are missing. `stop.sh` stops orphan watchdogs even when no runner PID is present; the watchdog removes `watchdog.pid` on natural exit.
 
 ### `git_push_staging.sh` — Manual guard invocation
 

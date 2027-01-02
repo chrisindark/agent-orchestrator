@@ -5674,7 +5674,8 @@ def main() -> int:
                 last_guard_reason = guard_paused_reason
                 last_idle_log_at = now_m
             if args.once:
-                break
+                log("Pre-flight guard active with --once; exiting without running tasks.")
+                return 1
             if wait_for_queue_or_stop(_GUARD_RECHECK_SEC, [], watch_queues=False):
                 log("Graceful stop requested during guard sleep; exiting cleanly.")
                 return 0

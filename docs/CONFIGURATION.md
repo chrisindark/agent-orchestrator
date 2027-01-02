@@ -30,6 +30,10 @@ Configuration is split across three files:
 | `REQUEST_TIMEOUT_SEC` | `proxy.py` | `300.0` | `300.0` | `httpx` request timeout in seconds (connect timeout is fixed at `30.0s`). |
 | `OPENCODE_BIN` | `runner.py` | auto (`PATH`, else `~/.opencode/bin/opencode`) | *(not set)* | Override path to the OpenCode CLI executable. |
 | `AO_NO_STDOUT_LOG` | `runner.py` / `start.sh` | *(unset)* | *(not set)* | When `1`, suppresses echoing `runner.log` lines to stdout (used by `start.sh` to avoid duplicating every line in `logs/watchdog.log`; errors/tracebacks still land there via stderr). |
+| `AO_WATCHDOG_RETRY_BASE_SEC` | `start.sh` | `30` | *(not set)* | Base delay (seconds) before the watchdog restarts `runner.py` after an unexpected nonzero exit; doubles per consecutive failure. |
+| `AO_WATCHDOG_RETRY_MAX_SEC` | `start.sh` | `300` | *(not set)* | Upper cap (seconds) on the watchdog's exponential restart backoff. |
+| `AO_WATCHDOG_MAX_RETRIES` | `start.sh` | `5` | *(not set)* | Maximum consecutive retries after runner failures; once exceeded the watchdog gives up and exits instead of restarting forever. |
+| `AO_WATCHDOG_HEALTHY_RUN_SEC` | `start.sh` | `300` | *(not set)* | If a runner run lasts at least this many seconds, the watchdog treats it as healthy and resets its consecutive-failure counter. |
 | `AO_SKIP_GITLEAKS` | `git_push_staging.sh` | *(unset)* | *(not set)* | When `1`, skips the optional `gitleaks protect --staged --no-banner --redact` scan even if `gitleaks` is installed. The filename blocklist and built-in regex secret scan still run. |
 
 ---
